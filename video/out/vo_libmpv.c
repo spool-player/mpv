@@ -110,6 +110,7 @@ struct mpv_render_context {
     // --- All of these can only be accessed from mpv_render_*() API, for
     //     which the user makes sure they're called synchronized.
     struct render_backend *renderer;
+    char *render_api_type;
     struct m_config_cache *vo_opts_cache;
     struct mp_vo_opts *vo_opts;
 };
@@ -187,6 +188,10 @@ int mpv_render_context_create(mpv_render_context **res, mpv_handle *mpv,
 
     if (GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_ADVANCED_CONTROL, int, 0))
         ctx->advanced_control = true;
+
+    char *api_type = get_mpv_render_param(params, MPV_RENDER_PARAM_API_TYPE, NULL);
+    if (api_type && api_type[0])
+        ctx->render_api_type = talloc_strdup(ctx, api_type);
 
     char *renderer = get_mpv_render_param(params, MPV_RENDER_PARAM_RENDERER, NULL);
 
@@ -764,6 +769,9 @@ static int preinit(struct vo *vo)
     ctx->need_update_external = true;
     mp_mutex_unlock(&ctx->lock);
 
+    vo->render_backend_name = ctx->renderer->fns->renderer ?
+                              ctx->renderer->fns->renderer : "sw";
+    vo->render_api_name = ctx->render_api_type;
     vo->hwdec_devs = ctx->hwdec_devs;
     control(vo, VOCTRL_PREINIT, NULL);
 

@@ -32,6 +32,10 @@ API changes
 
 ::
 
+ --- Spool fork ---
+ 2.8    - expose mpv_initialize_opts() to apply command-line overrides after
+          config parsing and before input, script and video initialization.
+        - expose mpv_get_audio_decode_cpu_time_ns() for decoder diagnostics.
  --- mpv 0.43.0 ---
  2.7    - add MPV_RENDER_PARAM_RENDERER to select the renderer
         - use the gpu-next renderer by default

@@ -68,7 +68,10 @@ struct priv {
     // From MPV_RENDER_PARAM_ICC_PROFILE
     bstr icc_profile;
 
-    struct vo *vo;
+    bool has_vo;
+    struct mp_image_params rendered_target_params;
+    struct pl_hdr_metadata rendered_hdr;
+    bool rendered_hdr_valid;
     struct mp_image_params target_params;
 
     // Vulkan and Direct3D 11: the caller's device, imported, and the target
@@ -357,11 +360,6 @@ static void reconfig(struct render_backend *ctx, struct mp_image_params *params)
     if (!params->imgfmt)
         mppl_video_flush(p->renderer);
     mppl_video_config(p->renderer, params);
-    if (p->vo) {
-        mp_mutex_lock(&p->vo->params_mutex);
-        p->vo->target_params = NULL;
-        mp_mutex_unlock(&p->vo->params_mutex);
-    }
 }
 
 static void reset(struct render_backend *ctx)
@@ -382,7 +380,7 @@ static void update_external(struct render_backend *ctx, struct vo *vo)
 {
     struct priv *p = ctx->priv;
 
-    p->vo = vo;
+    p->has_vo = vo != NULL;
     mppl_video_set_osd_source(p->renderer, vo ? vo->osd : NULL);
     mppl_video_reload_options(p->renderer);
     update_icc_profile(p);
@@ -439,7 +437,7 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
                   struct vo_frame *frame)
 {
     struct priv *p = ctx->priv;
-    if (!p->vo)
+    if (!p->has_vo)
         return MPV_ERROR_UNINITIALIZED;
 
     pl_gpu gpu = p->gpu_ctx->gpu;
@@ -472,7 +470,6 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
             },
             .color_space = pl_color_space_monitor,
         };
-
     } else {
 #if defined(MP_LIBMPV_VULKAN)
         if (p->vulkan)
@@ -530,14 +527,8 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
         ok = false;
 
     if (ok) {
-        mp_mutex_lock(&p->vo->params_mutex);
-        p->target_params = target_params;
-        p->vo->target_params = &p->target_params;
-        if (p->vo->params) {
-            p->vo->has_peak_detect_values =
-                mppl_video_get_hdr_metadata(p->renderer, &p->vo->params->color.hdr);
-        }
-        mp_mutex_unlock(&p->vo->params_mutex);
+        p->rendered_target_params = target_params;
+        p->rendered_hdr_valid = mppl_video_get_hdr_metadata(p->renderer, &p->rendered_hdr);
     }
     return ok ? 0 : MPV_ERROR_GENERIC;
 }
@@ -598,7 +589,20 @@ static void destroy(struct render_backend *ctx)
 #endif
         pl_log_destroy(&p->pllog);
     }
+}
 
+static void publish_frame(struct render_backend *ctx, struct vo *vo)
+{
+    struct priv *p = ctx->priv;
+    mp_mutex_lock(&vo->params_mutex);
+    p->target_params = p->rendered_target_params;
+    vo->target_params = &p->target_params;
+    if (vo->params) {
+        vo->has_peak_detect_values = p->rendered_hdr_valid;
+        if (p->rendered_hdr_valid)
+            vo->params->color.hdr = p->rendered_hdr;
+    }
+    mp_mutex_unlock(&vo->params_mutex);
 }
 
 const struct render_backend_fns render_backend_gpu_next = {
@@ -616,5 +620,6 @@ const struct render_backend_fns render_backend_gpu_next = {
     .get_image = get_image,
     .screenshot = screenshot,
     .perfdata = perfdata,
+    .publish_frame = publish_frame,
     .destroy = destroy,
 };

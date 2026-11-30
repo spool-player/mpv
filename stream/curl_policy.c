@@ -27,6 +27,21 @@ static struct mp_curl_policy_decision denied(struct mp_curl_policy_decision deci
     return decision;
 }
 
+bool mp_curl_use_multiple_tcp_connections(int requests, double rtt_ms, double demand_bps,
+                                          uint64_t receive_window, bool h2_head_of_line)
+{
+    if (requests < 2 || !positive(rtt_ms) || rtt_ms < 35)
+        return false;
+    bool window_limited = receive_window && positive(demand_bps)
+        && 1.75 * demand_bps / 8 * (rtt_ms / 1000) > receive_window;
+    return rtt_ms >= 50 || window_limited || h2_head_of_line;
+}
+
+bool mp_curl_slow_response_on_near_path(double rtt_ms, double ttfb_ms)
+{
+    return positive(rtt_ms) && rtt_ms < 35 && ttfb_ms >= 100;
+}
+
 uint64_t mp_curl_udp_receive_bytes(double demand_bps, double scheduling_lateness_p99_ms)
 {
     double stall = positive(scheduling_lateness_p99_ms) ? 2 * scheduling_lateness_p99_ms / 1000 : 0;

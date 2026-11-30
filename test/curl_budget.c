@@ -35,5 +35,15 @@ int main(void)
     // Caller-controlled quantities cannot wrap addition into an admission.
     assert(!mp_curl_budget_reserve_raw(&b, UINT64_MAX));
     assert(!mp_curl_budget_reserve_socket(&b, UINT64_MAX));
+
+    // The near-origin streaming path holds only its ring, regardless of
+    // response length. Other streams can still use the 4 MiB raw budget.
+    struct mp_curl_budget lan = {.baseline = 4 * MIB};
+    assert(mp_curl_budget_reserve_raw(&lan, 256 * 1024));
+    assert(mp_curl_budget_raw_available(&lan) == 4 * MIB - 256 * 1024);
+    assert(mp_curl_budget_reserve_raw(&lan, 3 * MIB));
+    assert(!mp_curl_budget_reserve_raw(&lan, MIB));
+    mp_curl_budget_release_raw(&lan, 256 * 1024);
+    assert(mp_curl_budget_raw_available(&lan) == MIB);
     return 0;
 }

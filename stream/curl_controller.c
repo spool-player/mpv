@@ -74,6 +74,22 @@ int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum)
     return 1;
 }
 
+double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb_ms)
+{
+    if (isfinite(tcp_rtt_ms) && tcp_rtt_ms > 0)
+        return tcp_rtt_ms;
+    if (isfinite(connect_rtt_ms) && connect_rtt_ms > 0)
+        return connect_rtt_ms;
+    return isfinite(ttfb_ms) && ttfb_ms > 0 ? fmin(ttfb_ms, 500) : 0;
+}
+
+// TTFB already includes the request's network time. Allow for a fresh
+// connection on a long path without charging the same round trip twice.
+static double request_setup_ms(double rtt_ms, double ttfb_ms)
+{
+    return fmax(2 * rtt_ms, ttfb_ms);
+}
+
 int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
                                         const struct mp_curl_startup_input *in)
 {
@@ -84,12 +100,7 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
         return bounded_count(in->fixed_requests, maximum);
 
     double demand_bps = isfinite(in->demand_bps) && in->demand_bps > 0 ? in->demand_bps : 0;
-    double tcp_rtt = isfinite(in->rtt_ms) && in->rtt_ms > 0 ? in->rtt_ms : 0;
-    double ttfb = isfinite(in->ttfb_ms) && in->ttfb_ms > 0 ? in->ttfb_ms : 0;
-    // When TCP_INFO reports a tiny local-hop RTT (proxy/tunnel/loopback) while
-    // HTTP TTFB is much larger, use bounded TTFB so startup sees true path RTT.
-    double rtt_ms = tcp_rtt >= 10.0 ? tcp_rtt
-        : (ttfb > 0.0 ? fmax(tcp_rtt, fmin(ttfb, 500.0)) : tcp_rtt);
+    double rtt_ms = mp_curl_path_rtt_ms(in->rtt_ms, 0, in->ttfb_ms);
     double pace_ms = fmax(50.0, rtt_ms);
 
     // Give a proven healthy single request time to open the file when it
@@ -97,7 +108,8 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
     if (c && demand_bps > 0) {
         const struct mp_curl_count_evidence *single = &c->counts[0];
         int64_t sample_now = in->now_ns > 0 ? in->now_ns : c->last_now_ns;
-        double grace_ns = clamp(4 * pace_ms, 250, 500) * (SECOND / 1000);
+        double grace_ns = clamp(fmax(4 * pace_ms, in->ttfb_ms + 2 * pace_ms),
+                                250, 1000) * (SECOND / 1000);
         if (in->prefix_wait_ns < grace_ns
             && confidence(single, sample_now) >= .125
             && compatible_evidence(single, &c->active_profile)
@@ -140,7 +152,8 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
     // Progressive time-based ladder handles unknown-bitrate streams and
     // conservative ramp on shorter paths.
     int64_t age = in->startup_age_ns > 0 ? in->startup_age_ns : 0;
-    int64_t one_rtt_ns = (int64_t)(pace_ms * 1000000.0);
+    double step_ms = rtt_ms < 35 && in->ttfb_ms >= 100 ? in->ttfb_ms : pace_ms;
+    int64_t one_rtt_ns = (int64_t)(clamp(step_ms, 50, 1000) * 1000000.0);
     int ladder = 1;
     if (rtt_ms >= 50) {
         ladder = age >= 2 * one_rtt_ns ? 6 : age >= one_rtt_ns ? 4 : 2;
@@ -254,7 +267,7 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
     double rate = c->counts[lanes - 1].capacity > 0 ? c->counts[lanes - 1].capacity : o->capacity;
     double lane_rate = isfinite(rate) && rate > 0 ? rate / lanes : 0;
     double range_seconds = lane_rate > 0 ? o->profile.range_bytes / lane_rate : 0;
-    double prefix_seconds = fmax(1, 2 * fmax(0, o->rtt_ms) / 1000 + fmax(0, o->ttfb_ms) / 1000
+    double prefix_seconds = fmax(1, request_setup_ms(o->rtt_ms, o->ttfb_ms) / 1000
                                         + 1.5 * range_seconds);
     bool stalled = o->prefix_incomplete && !o->blocked && !o->paused
         && o->now_ns - c->prefix_progress_ns >= prefix_seconds * SECOND;
@@ -376,10 +389,17 @@ static bool shape(struct mp_curl_controller *c, const struct mp_curl_observation
         o->range_limit ? o->range_limit : 16 * MIB, o->profile.range_bytes ? o->profile.range_bytes : 512 * 1024);
     uint64_t smallest = power_floor(minimum(consuming ? 64 * 1024 : 256 * 1024, limit));
     uint64_t range = power_floor(minimum(limit, minimum(cap / (2 * k), o->free_raw_bytes / ((consuming ? 4 : 6) * k))));
+    // Smaller trial ranges penalize the candidate for server waits that
+    // would not occur at the steady-state count.
+    bool keep_range = candidate < o->requests && o->slow_origin;
+    if (keep_range && range < o->profile.range_bytes) {
+        c->reason = MP_CURL_REASON_BATCH;
+        return false;
+    }
     // A trial while playback is waiting must finish within its deadline, so
     // its batches shrink with the path: about a second each at the measured
     // capacity, never below the smallest useful range.
-    if (consuming && isfinite(o->capacity) && o->capacity > 0) {
+    if (consuming && !keep_range && isfinite(o->capacity) && o->capacity > 0) {
         uint64_t units = 1;
         while (units < (uint64_t)(2 * k))
             units *= 2;
@@ -522,8 +542,10 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
             || (fewer && c->candidate_capacity >= reference * .95);
         // Fewer requests are cheaper for both ends. They are kept when they
         // still carry the media with headroom, or, short of that, when they
-        // lose no more than noise.
-        bool accepted = spread <= .15 && recovered
+        // lose no more than noise without dropping below playback demand.
+        double demand = o->demand_bps / 8;
+        bool crosses_demand = fewer && reference >= demand && c->candidate_capacity < demand;
+        bool accepted = spread <= .15 && recovered && !crosses_demand
             && (c->candidate_capacity >= reference * (1 + margin)
                 || (fewer && (adequate || c->candidate_capacity >= reference * .95)));
         int candidate = c->candidate;
@@ -664,7 +686,7 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         pace = fmin(pace, o->demand_bps / 8);
     // Each phase also waits for its new requests' first bytes, which on a
     // far or slow-to-answer server is seconds the byte count cannot show.
-    double setup = fmax(0, o->ttfb_ms) / 1000 + 2 * fmax(0, o->rtt_ms) / 1000;
+    double setup = request_setup_ms(o->rtt_ms, o->ttfb_ms) / 1000;
     double deadline = clamp(2 * (3 * c->batch_bytes + queued) / pace + 6 * setup, 2, recovery ? 16 : 30);
     // Until its first phase starts, the trial may wait out one more deadline
     // for the requests already in flight to drain.

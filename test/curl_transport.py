@@ -322,6 +322,12 @@ class Origin:
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def handle(self):
+                try:
+                    super().handle()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
             def log_message(self, *_args):
                 pass
 
@@ -445,6 +451,7 @@ class Origin:
         if tls:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(tls / "cert.pem", tls / "key.pem")
+            context.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
             self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
@@ -471,10 +478,84 @@ class Origin:
 
 
 LIBRARY = None
+LAN_REPORT = None
 STALL_SECONDS = 30
 
 
+def make_certificate(directory):
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+            directory / "key.pem",
+            "-out",
+            directory / "cert.pem",
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
+def slow_lan_playback(library):
+    demand = 65_000_000
+    with tempfile.TemporaryDirectory() as directory:
+        tls = pathlib.Path(directory)
+        make_certificate(tls)
+        with Origin(size=32 << 20, latency=0.226, per_lane=0, shared=125_000_000,
+                    etag='"lan-fixture"', tls=tls, wav=(8, 256000, 32)) as origin:
+            player = Player(library, delivery_bitrate=demand, **{
+                "tls-ca-file": tls / "cert.pem", "tls-verify": "yes",
+                "curl-max-request-size": "1MiB", "curl-buffer-size": "4MiB",
+            })
+            try:
+                result = player.play(origin.url, timeout=30)
+            finally:
+                player.close()
+            return {
+                "seconds": result["seconds"],
+                "first-progress-seconds": result["first-progress-seconds"],
+                "ttfb-ms": result["metrics"]["ttfb-ms"],
+                "media-megabit-per-second": len(origin.pcm) * 8 / result["seconds"] / 1e6,
+                "peak-physical-connections": max(sample["physical-connections"]
+                                                 for _, sample in result["samples"]),
+                "peak-selected-requests": max(sample["selected-requests"]
+                                              for _, sample in result["samples"]),
+                "peak-allocated-raw-bytes": max(sample["allocated-raw-bytes"]
+                                               for _, sample in result["samples"]),
+                "requests": len(origin.requests),
+                "longest-response-bytes": max(end - start for start, end in origin.requests),
+            }
+
+
 class CurlTransport(unittest.TestCase):
+    def test_slow_lan_origin_keeps_one_streaming_request(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        result = slow_lan_playback(LIBRARY)
+        if LAN_REPORT:
+            LAN_REPORT.parent.mkdir(parents=True, exist_ok=True)
+            LAN_REPORT.write_text(json.dumps(result, indent=2) + "\n")
+        self.assertEqual(result["peak-physical-connections"], 1, result)
+        self.assertEqual(result["peak-selected-requests"], 1, result)
+        self.assertGreater(result["ttfb-ms"], 200, result)
+        self.assertGreater(result["longest-response-bytes"], 16 << 20, result)
+        self.assertLessEqual(result["peak-allocated-raw-bytes"], 4 << 20, result)
+        self.assertLess(result["first-progress-seconds"], 1.25, result)
+        self.assertGreater(result["media-megabit-per-second"], 65, result)
+
     def test_received_wall_rate_and_ordered_pcm(self):
         # This is the primary regression: parallel bytes previously advanced the
         # numerator without advancing the primary-only time denominator.
@@ -1075,30 +1156,7 @@ class CurlTransport(unittest.TestCase):
             self.skipTest("openssl is required to create a test certificate")
         with tempfile.TemporaryDirectory() as directory:
             tls = pathlib.Path(directory)
-            subprocess.run(
-                [
-                    "openssl",
-                    "req",
-                    "-x509",
-                    "-newkey",
-                    "ec",
-                    "-pkeyopt",
-                    "ec_paramgen_curve:P-256",
-                    "-nodes",
-                    "-days",
-                    "1",
-                    "-subj",
-                    "/CN=127.0.0.1",
-                    "-addext",
-                    "subjectAltName=IP:127.0.0.1",
-                    "-keyout",
-                    tls / "key.pem",
-                    "-out",
-                    tls / "cert.pem",
-                ],
-                check=True,
-                capture_output=True,
-            )
+            make_certificate(tls)
             options = {"tls-ca-file": tls / "cert.pem", "tls-verify": "yes",
                        "curl-fixed-requests": "1", "curl-parallel-requests": "1"}
             with Origin(size=1 << 20, tls=tls) as origin:
@@ -1311,8 +1369,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--libmpv", required=True)
     parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--lan-report", type=pathlib.Path)
     args, remaining = parser.parse_known_args()
     LIBRARY = str(pathlib.Path(args.libmpv).resolve())
+    LAN_REPORT = args.lan_report
     if args.benchmark:
         benchmark(LIBRARY)
     else:

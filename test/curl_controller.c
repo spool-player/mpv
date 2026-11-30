@@ -386,6 +386,44 @@ static void trial_range_amortizes_high_rtt_demand(void)
     assert(c.trial_range_bytes >= 1024 * 1024);
 }
 
+static void slow_origin_on_near_path(void)
+{
+    assert(mp_curl_path_rtt_ms(1, 1.5, 226) == 1);
+    assert(mp_curl_path_rtt_ms(0, 1.5, 226) == 1.5);
+    assert(mp_curl_path_rtt_ms(-1, 0, 226) == 226);
+    assert(mp_curl_path_rtt_ms(-1, 0, 600) == 500);
+
+    struct mp_curl_controller c = {0};
+    struct mp_curl_startup_input startup = {
+        .max_requests = 4,
+        .demand_bps = 65000000,
+        .rtt_ms = 1,
+        .ttfb_ms = 226,
+        .receive_window_bytes = 256 * 1024,
+        .startup_age_ns = SECOND / 5,
+    };
+    assert(mp_curl_controller_startup_requests(&c, &startup) == 1);
+    startup.rtt_ms = 300;
+    startup.ttfb_ms = 300;
+    assert(mp_curl_controller_startup_requests(&c, &startup) == 4);
+
+    struct mp_curl_observation o = observation(4);
+    o.demand_bps = 65000000;
+    o.rtt_ms = 1;
+    o.ttfb_ms = 226;
+    o.slow_origin = true;
+    o.capacity = 4000000;
+    o.ordered_ratio = o.capacity * 8 / o.demand_bps;
+    o.buffer_seconds = 1;
+    o.profile.range_bytes = MIB;
+    assert(mp_curl_controller_decide(&c, &o) == 4);
+    assert(c.experiment && c.candidate == 2 && c.trial_range_bytes == MIB);
+    c = (struct mp_curl_controller){0};
+    o.free_raw_bytes = 4 * MIB;
+    assert(mp_curl_controller_decide(&c, &o) == 4);
+    assert(!c.experiment && c.reason == MP_CURL_REASON_BATCH);
+}
+
 int main(void)
 {
     startup_prefers_a_healthy_single_request();
@@ -395,6 +433,7 @@ int main(void)
     hysteresis();
     startup_physics_and_doubling();
     trial_range_amortizes_high_rtt_demand();
+    slow_origin_on_near_path();
     const double lan[4] = { 30000000, 15000000, 12000000, 9000000 };
     const double capped[4] = { 8000000, 20000000, 20500000, 16000000 };
     const double remote[4] = { 8000000, 16000000, 24000000, 30000000 };

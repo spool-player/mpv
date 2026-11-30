@@ -30,16 +30,37 @@ static struct mp_curl_policy_decision denied(struct mp_curl_policy_decision deci
 bool mp_curl_use_multiple_tcp_connections(int requests, double rtt_ms, double demand_bps,
                                           uint64_t receive_window, bool h2_head_of_line)
 {
-    if (requests < 2 || !positive(rtt_ms) || rtt_ms < 35)
+    if (requests < 2)
+        return false;
+    // One shared HTTP/2 connection that measurably falls short of demand
+    // needs its own sockets on any path, e.g. behind a local proxy whose
+    // short TCP hop hides a long or window-capped path.
+    if (h2_head_of_line)
+        return true;
+    if (!positive(rtt_ms) || rtt_ms < 35)
         return false;
     bool window_limited = receive_window && positive(demand_bps)
         && 1.75 * demand_bps / 8 * (rtt_ms / 1000) > receive_window;
-    return rtt_ms >= 50 || window_limited || h2_head_of_line;
+    return rtt_ms >= 50 || window_limited;
 }
 
 bool mp_curl_slow_response_on_near_path(double rtt_ms, double ttfb_ms)
 {
     return positive(rtt_ms) && rtt_ms < 35 && ttfb_ms >= 100;
+}
+
+bool mp_curl_single_request_too_slow(uint64_t bytes, double seconds, double rtt_ms,
+                                     double target_bytes_per_second)
+{
+    if (!bytes || !positive(seconds) || !positive(target_bytes_per_second))
+        return false;
+    // A response on a fresh or idle connection starts from a ten-segment
+    // window that doubles once per round trip, so a short sample is slower
+    // than the connection. Only a sample slower than that ramp plus the
+    // transfer at the target rate shows a per-connection limit.
+    double rounds = ceil(log2(bytes / (10.0 * 1460) + 1));
+    double ramp = positive(rtt_ms) ? rounds * rtt_ms / 1000 : 0;
+    return seconds > ramp + bytes / target_bytes_per_second;
 }
 
 uint64_t mp_curl_udp_receive_bytes(double demand_bps, double scheduling_lateness_p99_ms)

@@ -59,6 +59,10 @@ uint64_t mp_curl_udp_receive_bytes(double demand_bps, double scheduling_lateness
 bool mp_curl_use_multiple_tcp_connections(int requests, double rtt_ms, double demand_bps,
                                           uint64_t receive_window, bool h2_head_of_line);
 bool mp_curl_slow_response_on_near_path(double rtt_ms, double ttfb_ms);
+// Whether a response body of `bytes` that took `seconds` after its headers
+// proves one connection cannot carry the target rate (allowing for slow start).
+bool mp_curl_single_request_too_slow(uint64_t bytes, double seconds, double rtt_ms,
+                                     double target_bytes_per_second);
 struct mp_curl_policy_decision mp_curl_h3_eligible(const struct mp_curl_h3_input *input);
 struct mp_curl_policy_decision mp_curl_window_candidate(const struct mp_curl_window_input *input);
 // Return a numeric revert reason, or NONE. Only independent completed 1-second

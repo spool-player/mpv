@@ -218,9 +218,24 @@ int main(void)
 {
     // A near HTTPS origin can take 226 ms to answer without being TCP-bound.
     assert(mp_curl_slow_response_on_near_path(1, 226));
-    assert(!mp_curl_use_multiple_tcp_connections(4, 1, 65000000, 256 << 10, true));
+    assert(!mp_curl_use_multiple_tcp_connections(4, 1, 65000000, 256 << 10, false));
     assert(!mp_curl_slow_response_on_near_path(300, 300));
     assert(mp_curl_use_multiple_tcp_connections(4, 300, 65000000, 256 << 10, false));
+    // A shared HTTP/2 connection that measurably misses demand escapes on any path.
+    assert(mp_curl_use_multiple_tcp_connections(4, 1, 65000000, 256 << 10, true));
+    assert(!mp_curl_use_multiple_tcp_connections(1, 1, 65000000, 256 << 10, true));
+
+    // 65 Mbit/s needs 14.2 MB/s from one connection. A 256 KiB prefix over
+    // an 8 ms Wi-Fi LAN spends ~5 round trips in slow start (~40 ms), which is
+    // not evidence of a slow connection; 70 ms or a throttled 5 MB/s is.
+    double target = 1.75 * 65000000 / 8;
+    assert(!mp_curl_single_request_too_slow(256 << 10, .040, 8, target));
+    assert(!mp_curl_single_request_too_slow(256 << 10, .010, 1, target));
+    assert(mp_curl_single_request_too_slow(256 << 10, .070, 8, target));
+    assert(mp_curl_single_request_too_slow(256 << 10, (256 << 10) / 5e6, 1, target));
+    // A local proxy hiding a 140 ms window-capped path: the TCP hop is near.
+    assert(mp_curl_single_request_too_slow(256 << 10, .700, .05, target));
+    assert(!mp_curl_single_request_too_slow(0, 1, 1, target));
     h3_eligibility();
     receive_window();
     h3_adoption();

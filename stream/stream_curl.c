@@ -3636,20 +3636,6 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
     return o;
 }
 
-#if HAVE_SOCKET_PROBES
-static bool stream_uses_connection(const struct priv *p, int64_t id)
-{
-    if (!id)
-        return false;
-    if (p->primary_ref.connection_id == id)
-        return true;
-    for (const struct curl_handle_ref *ref = p->ctx->handles; ref; ref = ref->next) {
-        if (ref->p == p && ref->connection_id == id)
-            return true;
-    }
-    return false;
-}
-#endif
 
 static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
                                 uint64_t *out_rcv_wnd, int *out_tcp_conns)
@@ -3660,7 +3646,7 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
 #if HAVE_SOCKET_PROBES
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *socket = &p->ctx->sockets[n];
-        if (socket->fd == CURL_SOCKET_BAD || !socket->tcp || !stream_uses_connection(p, socket->connection_id))
+        if (socket->fd == CURL_SOCKET_BAD || !socket->tcp)
             continue;
         conns++;
         if (socket->rtt_ms >= 0)
@@ -3678,6 +3664,12 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
         *out_tcp_conns = conns;
 }
 
+// Size ordinary ranges to the path: each takes a request's round trip, so a
+// range should carry about eight round trips of a lane's measured rate. On a long,
+// fast path a fixed 512 KiB range spends most of its time waiting for the
+// next response. Bounded by the request limit, 16 MiB and half of the raw
+// budget across all lanes; only ever grown, by factors of two or more, so a
+// short path keeps the small ranges its memory budget was shaped for.
 static void size_ranges(struct priv *p)
 {
     if (p->control_phase || p->transitioning || p->opts->max_request_size <= 0 || p->paused)
@@ -3686,25 +3678,33 @@ static void size_ranges(struct priv *p)
     double tcp_rtt_ms = -1;
     inspect_tcp_sockets(p, &tcp_rtt_ms, NULL, NULL);
     double path_rtt_ms = mp_curl_path_rtt_ms(tcp_rtt_ms, p->connect_rtt_ms, 0);
-    bool high_rtt = path_rtt_ms >= 100;
-    bool slow_response = p->ttfb_ms >= 100;
-    if (!high_rtt && !slow_response)
+    // Grow early during startup or from provisional capacity only on a
+    // measured long path, or on a near origin whose response delay every
+    // range pays. Otherwise high TTFB on a short path can reflect server
+    // queueing/serialization rather than BDP.
+    bool real_high_rtt = path_rtt_ms >= 100.0;
+    bool provisional = real_high_rtt || p->slow_origin;
+    if (p->startup && !provisional)
         return;
+    double rtt = (real_high_rtt ? path_rtt_ms : MPMAX(p->ttfb_ms, 0.0)) / 1000.0;
     double capacity = p->controller.counts[lanes - 1].capacity;
-    double target_rate = MPMAX(p->ctx->capacity, 1.75 * p->ctx->media_bitrate / 8);
-    capacity = MPMAX(capacity, target_rate);
-    if (!(capacity > 0))
+    if (provisional) {
+        if (!(capacity > 0) && p->ctx->capacity > 0)
+            capacity = (double)p->ctx->capacity;
+        if (!(capacity > 0) && p->ctx->media_bitrate > 0)
+            capacity = p->ctx->media_bitrate / 8.0 * 1.75;
+    }
+    // Short paths keep the compact ranges the queue and its memory were shaped for.
+    if (!(capacity > 0) || !(rtt >= .1))
         return;
-    // Reserve room for two sets of ranges. A long path needs enough bytes
-    // for TCP to ramp up. A slow response needs enough to amortize setup.
-    uint64_t budget = p->queue_allocation + mp_curl_budget_raw_available(&p->ctx->budget);
+    uint64_t budget = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
+    uint64_t denom_lanes = real_high_rtt ? MPMAX(2, lanes) : (uint64_t)p->opts->parallel_requests;
     uint64_t upper = MPMIN(MPMIN((uint64_t)p->opts->max_request_size, 16ULL << 20),
-                           budget / (2 * (uint64_t)MPMAX(2, lanes)));
+                           budget / (2 * denom_lanes));
     uint64_t lower = MPMAX(p->segment_size, 1);
     if (upper <= lower)
         return;
-    double amortization_ms = MPMAX(high_rtt ? 8 * path_rtt_ms : 0, 2 * p->ttfb_ms);
-    uint64_t target = (uint64_t)MPCLAMP(capacity / lanes * amortization_ms / 1000, lower, upper);
+    uint64_t target = (uint64_t)MPCLAMP(capacity / lanes * rtt * 8.0, lower, upper);
     uint64_t size = lower;
     while (size * 2 <= target)
         size *= 2;
@@ -3764,7 +3764,9 @@ static void evaluate_auto_transport(struct priv *p, int64_t now)
         int effective_proto = p->evidence_http ? p->evidence_http : p->primary_ref.http_version;
         bool deficit = ctx->media_bitrate > 0 && ctx->capacity > 0
             && (double)ctx->capacity < 1.75 * ctx->media_bitrate / 8.0;
-        bool h2_hol = effective_proto == 20 && tcp_conns <= 1 && deficit && p->hol_ns > p->phase_hol_ns;
+        // A measured shortfall, not response delay: a slow server answers
+        // every request late whatever socket carries it.
+        bool h2_hol = effective_proto == 20 && tcp_conns <= 1 && deficit;
         bool multi_socket_needed = mp_curl_use_multiple_tcp_connections(
             p->selected_requests, effective_rtt_ms, ctx->media_bitrate, rcv_wnd, h2_hol);
 
@@ -4046,7 +4048,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     }
 #endif
     double remaining = head->end - head->start - head->received;
-    double replacement = MPMAX(2 * rtt, p->ttfb_ms / 1000) + remaining / rates[count / 2];
+    double replacement = 2 * rtt + p->ttfb_ms / 1000 + remaining / rates[count / 2];
     double quiet = MP_TIME_NS_TO_S(now - request->ref.last_progress_ns);
     if (quiet < MPMAX(1, replacement))
         return;
@@ -4460,16 +4462,18 @@ static void start_dynamic(struct priv *p)
         inspect_tcp_sockets(p, &tcp_rtt_ms, NULL, NULL);
         double path_rtt_ms = mp_curl_path_rtt_ms(tcp_rtt_ms, p->connect_rtt_ms, 0);
         double ttfb_ms = MP_TIME_NS_TO_S(p->primary_response_ns - ref->started_ns) * 1000;
-        if (mp_curl_slow_response_on_near_path(path_rtt_ms, ttfb_ms)) {
+        p->slow_origin = mp_curl_slow_response_on_near_path(path_rtt_ms, ttfb_ms);
+        if (p->slow_origin) {
             // Wait for the bounded prefix to measure body throughput. A
             // healthy TCP lane can stream through the existing ring without
-            // paying the server's response delay on each queued range.
-            p->slow_origin = true;
+            // paying the server's response delay on each queued range. Only
+            // a prefix slower than slow start explains, e.g. a throttled
+            // server or a proxy hiding a long path, needs parallel ranges.
             if (!p->primary_done)
                 return;
             double body_seconds = MP_TIME_NS_TO_S(ref->last_progress_ns - p->primary_response_ns);
-            if (!ref->blocked && body_seconds > 0 &&
-                ref->received / body_seconds >= 1.75 * p->ctx->media_bitrate / 8)
+            if (ref->blocked || !mp_curl_single_request_too_slow(ref->received, body_seconds,
+                    path_rtt_ms, 1.75 * p->ctx->media_bitrate / 8))
             {
                 p->long_request = true;
                 p->dynamic_supported = false;

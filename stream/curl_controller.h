@@ -96,6 +96,7 @@ struct mp_curl_observation {
     double capacity, ordered_ratio, demand_bps, buffer_seconds;
     double hol_ratio, worker_cpu, network_wait_ratio, storage_ratio;
     double phase_seconds, rtt_ms, ttfb_ms;
+    bool slow_origin;
     bool worker_cpu_available, network_wait_available;
     bool foreign, blocked, paused, explore, seeking, eof, retrying, overlap;
     bool memory_pressure, underrun, buffer_valid, cache_target_reached;
@@ -125,6 +126,7 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
 // is applied only after its raw/descriptor shape is admitted by the worker.
 int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl_observation *o);
 int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum);
+double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb_ms);
 // Physics-based initial/seek lane count: stays at 1 when a proven, healthy
 // single-request prior satisfies demand without a stalled prefix; otherwise
 // sizes immediately to clear TCP IW10 slow-start and per-socket receive-window

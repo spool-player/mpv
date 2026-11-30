@@ -216,6 +216,11 @@ static void h3_adoption(void)
 
 int main(void)
 {
+    // A near HTTPS origin can take 226 ms to answer without being TCP-bound.
+    assert(mp_curl_slow_response_on_near_path(1, 226));
+    assert(!mp_curl_use_multiple_tcp_connections(4, 1, 65000000, 256 << 10, true));
+    assert(!mp_curl_slow_response_on_near_path(300, 300));
+    assert(mp_curl_use_multiple_tcp_connections(4, 300, 65000000, 256 << 10, false));
     h3_eligibility();
     receive_window();
     h3_adoption();

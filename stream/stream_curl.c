@@ -509,11 +509,15 @@ struct priv {
     uint64_t next_schedule;
     bool dynamic_started;
     bool dynamic_supported;
+    bool long_request;
+    bool slow_origin;
     bool primary_done;
     int selected_requests;
     int64_t stream_id;
     size_t segment_size;
     double ttfb_ms;
+    double connect_rtt_ms;
+    int64_t primary_response_ns;
     uint64_t phase_bytes;
     uint64_t phase_delivered;
     int phase_completed;
@@ -839,6 +843,11 @@ static void request_failed(struct priv *p);
 static void update_adaptation(struct priv *p);
 static void clear_warm_requests(struct priv *p);
 static void rescue_stalled_range(struct priv *p, int64_t now);
+static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
+                                uint64_t *out_rcv_wnd, int *out_tcp_conns);
+#if HAVE_SOCKET_PROBES
+static void sample_tcp_socket(struct curl_socket_info *info);
+#endif
 // All shared queue observations require p->mtx. A gap may exist while the
 // consumer still has a readable prefix; only its demanded-empty subset is HOL.
 static uint64_t stream_readable(struct priv *p)
@@ -926,6 +935,19 @@ static void refresh_handle(struct curl_handle_ref *ref)
         : version == CURL_HTTP_VERSION_2_0               ? 20
         : version == CURL_HTTP_VERSION_3                 ? 30
                                                          : 0;
+    if (ref->kind == CURL_HANDLE_PRIMARY && ref->http_version > 0 && ref->http_version < 30) {
+        long connects = 0, redirects = 0;
+        curl_off_t connected = 0, resolved = 0;
+        curl_easy_getinfo(ref->handle, CURLINFO_NUM_CONNECTS, &connects);
+        curl_easy_getinfo(ref->handle, CURLINFO_REDIRECT_COUNT, &redirects);
+        if (connects > 0 && !redirects &&
+            curl_easy_getinfo(ref->handle, CURLINFO_CONNECT_TIME_T, &connected) == CURLE_OK &&
+            curl_easy_getinfo(ref->handle, CURLINFO_NAMELOOKUP_TIME_T, &resolved) == CURLE_OK &&
+            connected > resolved)
+        {
+            ref->p->connect_rtt_ms = (connected - resolved) / 1000.0;
+        }
+    }
     if (ref->http_version) {
         char *effective = NULL;
         char origin[512];
@@ -945,6 +967,10 @@ static void refresh_handle(struct curl_handle_ref *ref)
         if (socket->fd != CURL_SOCKET_BAD && matches) {
             socket->connection_id = ref->connection_id;
             socket->http_version = ref->http_version;
+#if HAVE_SOCKET_PROBES
+            if (socket->tcp && socket->rtt_ms <= 0)
+                sample_tcp_socket(socket);
+#endif
             break;
         }
     }
@@ -1539,12 +1565,13 @@ static void run_cmd(void *arg)
         c->p->phase_active_ns = 0;
         c->p->learning_updated_ns = 0;
         // Keep rejection and capacity evidence across seek.
-        c->p->startup = c->p->opts->fixed_requests == 0 &&
+        c->p->startup = !c->p->long_request && c->p->opts->fixed_requests == 0 &&
                          c->p->opts->max_request_size > 0;
         c->p->startup_ns = mp_time_ns();
         c->p->seek_probe = true;
         int best = mp_curl_controller_best(&c->p->controller, c->p->opts->parallel_requests);
-        c->p->selected_requests = c->p->opts->fixed_requests ? c->p->opts->fixed_requests : best;
+        c->p->selected_requests = c->p->long_request ? 1
+            : c->p->opts->fixed_requests ? c->p->opts->fixed_requests : best;
         c->p->urgency = 1;
         c->p->generation++;
         start_request(c->p);
@@ -1946,6 +1973,42 @@ static void sample_udp_drops(struct curl_ctx *ctx)
 #endif
 }
 
+static void sample_tcp_socket(struct curl_socket_info *info)
+{
+    info->rtt_ms = -1;
+    info->receive_window = -1;
+#if defined(__linux__) && defined(TCP_INFO)
+    // Old SDKs have a shorter struct; trust only fields the kernel filled.
+    struct tcp_info tcp = {0};
+    socklen_t len = sizeof(tcp);
+    if (getsockopt(info->fd, IPPROTO_TCP, TCP_INFO, &tcp, &len) == 0) {
+        if (len >= offsetof(struct tcp_info, tcpi_rtt) + sizeof(tcp.tcpi_rtt))
+            info->rtt_ms = tcp.tcpi_rtt / 1000.0;
+        if (len >= offsetof(struct tcp_info, tcpi_rcv_space) + sizeof(tcp.tcpi_rcv_space) &&
+            tcp.tcpi_rcv_space > 0)
+            info->receive_window = tcp.tcpi_rcv_space;
+    }
+#elif defined(__APPLE__) && defined(TCP_CONNECTION_INFO)
+    struct tcp_connection_info tcp = {0};
+    socklen_t len = sizeof(tcp);
+    if (getsockopt(info->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &tcp, &len) == 0)
+        info->rtt_ms = tcp.tcpi_srtt;
+#elif defined(_WIN32) && defined(SIO_TCP_INFO)
+    ULONG version = 0;
+    TCP_INFO_v0 tcp = { 0 };
+    DWORD returned = 0;
+    if (WSAIoctl(info->fd, SIO_TCP_INFO, &version, sizeof(version), &tcp, sizeof(tcp), &returned, NULL, NULL)
+        == 0) {
+        if (returned >= offsetof(TCP_INFO_v0, RttUs) + sizeof(tcp.RttUs))
+            info->rtt_ms = tcp.RttUs / 1000.0;
+        if (returned >= offsetof(TCP_INFO_v0, RcvWnd) + sizeof(tcp.RcvWnd))
+            info->receive_window = tcp.RcvWnd;
+        if (returned >= offsetof(TCP_INFO_v0, RcvBuf) + sizeof(tcp.RcvBuf))
+            info->receive_buffer = tcp.RcvBuf;
+    }
+#endif
+}
+
 static void sample_sockets(struct curl_ctx *ctx)
 {
     sample_udp_drops(ctx);
@@ -1990,40 +2053,8 @@ static void sample_sockets(struct curl_ctx *ctx)
                 info->endpoints_valid = true;
             }
         }
-        info->rtt_ms = -1;
-        info->receive_window = -1;
-        if (!info->tcp)
-            continue;
-#if defined(__linux__) && defined(TCP_INFO)
-        // Old SDKs have a shorter struct; trust only fields the kernel filled.
-        struct tcp_info tcp = {0};
-        len = sizeof(tcp);
-        if (getsockopt(info->fd, IPPROTO_TCP, TCP_INFO, &tcp, &len) == 0) {
-            if (len >= offsetof(struct tcp_info, tcpi_rtt) + sizeof(tcp.tcpi_rtt))
-                info->rtt_ms = tcp.tcpi_rtt / 1000.0;
-            if (len >= offsetof(struct tcp_info, tcpi_rcv_space) + sizeof(tcp.tcpi_rcv_space) &&
-                tcp.tcpi_rcv_space > 0)
-                info->receive_window = tcp.tcpi_rcv_space;
-        }
-#elif defined(__APPLE__) && defined(TCP_CONNECTION_INFO)
-        struct tcp_connection_info tcp = {0};
-        len = sizeof(tcp);
-        if (getsockopt(info->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &tcp, &len) == 0)
-            info->rtt_ms = tcp.tcpi_srtt;
-#elif defined(_WIN32) && defined(SIO_TCP_INFO)
-        ULONG version = 0;
-        TCP_INFO_v0 tcp = { 0 };
-        DWORD returned = 0;
-        if (WSAIoctl(info->fd, SIO_TCP_INFO, &version, sizeof(version), &tcp, sizeof(tcp), &returned, NULL, NULL)
-            == 0) {
-            if (returned >= offsetof(TCP_INFO_v0, RttUs) + sizeof(tcp.RttUs))
-                info->rtt_ms = tcp.RttUs / 1000.0;
-            if (returned >= offsetof(TCP_INFO_v0, RcvWnd) + sizeof(tcp.RcvWnd))
-                info->receive_window = tcp.RcvWnd;
-            if (returned >= offsetof(TCP_INFO_v0, RcvBuf) + sizeof(tcp.RcvBuf))
-                info->receive_buffer = tcp.RcvBuf;
-        }
-#endif
+        if (info->tcp)
+            sample_tcp_socket(info);
     }
 }
 #endif
@@ -3181,6 +3212,10 @@ static void probe_http(struct priv *p, struct bstr line)
                        range_start == p->request_start &&
                        p->opts->max_request_size > 0;
     p->dynamic_supported = schedule_dynamic;
+    if (schedule_dynamic) {
+        p->primary_response_ns = mp_time_ns();
+        refresh_handle(&p->primary_ref);
+    }
 done:
     finalize_probe(p);
     if (p->stream_ok && schedule_dynamic)
@@ -3267,6 +3302,8 @@ static void validate_http_response(struct priv *p, struct bstr line)
         // later ranges only after learning the actual primary reply end;
         // using the planned end here would leave a permanent byte gap.
         p->primary_end = end;
+        p->primary_response_ns = mp_time_ns();
+        refresh_handle(&p->primary_ref);
         cmd_async(p, CMD_START_DYNAMIC);
     }
 }
@@ -3435,7 +3472,7 @@ static void start_request(struct priv *p)
     uint64_t start = p->request_start;
 
     bool ranged = !p->probed || p->seekable;
-    bool chunked = ranged && p->opts->max_request_size > 0;
+    bool chunked = ranged && p->opts->max_request_size > 0 && !p->long_request;
     bool capped = ranged && p->request_end > 0;
 
     bool past_size = p->seekable && p->content_size >= 0 && start >= p->content_size;
@@ -3478,6 +3515,7 @@ static void start_request(struct priv *p)
         curl_easy_setopt(p->curl, CURLOPT_RANGE, NULL);
     }
     p->primary_done = false;
+    p->primary_response_ns = 0;
     p->response_ok = false;
     p->reply_ranged = false;
     p->reply_eof = false;
@@ -3548,7 +3586,7 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
         .blocked = p->phase_blocked || p->phase_invalid,
         .ordered_bytes = p->total_ordered, .next_offset = p->next_schedule,
         .playable_progress = ctx->buffer_seconds > 0,
-        .rtt_ms = -1, .ttfb_ms = p->ttfb_ms,
+        .rtt_ms = -1, .ttfb_ms = p->ttfb_ms, .slow_origin = p->slow_origin,
         .resources_valid = !ctx->experiment_stream || ctx->experiment_stream == p->stream_id,
         .free_raw_bytes = mp_curl_budget_raw_available(&ctx->budget),
         .range_limit = p->opts->max_request_size,
@@ -3583,13 +3621,8 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
         .receive_bytes = p->receive_mode == 2 ? p->receive_bytes : 0,
         .range_bytes = p->segment_size, .udp_receive_bytes = p->udp_requested,
     };
-#if HAVE_SOCKET_PROBES
-    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
-        const struct curl_socket_info *socket = &ctx->sockets[n];
-        if (socket->fd != CURL_SOCKET_BAD && socket->tcp && socket->rtt_ms >= 0)
-            o.rtt_ms = MPMAX(o.rtt_ms, socket->rtt_ms);
-    }
-#endif
+    inspect_tcp_sockets(p, &o.rtt_ms, NULL, NULL);
+    o.rtt_ms = mp_curl_path_rtt_ms(o.rtt_ms, p->connect_rtt_ms, 0);
     if (p->control_phase) {
         o.phase_start = p->control_start;
         o.phase_bytes = p->ordered_pos > p->control_start
@@ -3603,20 +3636,20 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
     return o;
 }
 
-// Size ordinary ranges to the path: each takes a request's round trip, so a
-// range should carry about eight round trips of a lane's measured rate. On a long,
-// fast path a fixed 512 KiB range spends most of its time waiting for the
-// next response. Bounded by the request limit, 16 MiB and half of the raw
-// budget across all lanes; only ever grown, by factors of two or more, so a
-// short path keeps the small ranges its memory budget was shaped for.
-static double effective_path_rtt_ms(double tcp_rtt_ms, double ttfb_ms)
+#if HAVE_SOCKET_PROBES
+static bool stream_uses_connection(const struct priv *p, int64_t id)
 {
-    if (tcp_rtt_ms >= 10.0)
-        return tcp_rtt_ms;
-    if (ttfb_ms > 0.0)
-        return MPMAX(tcp_rtt_ms > 0.0 ? tcp_rtt_ms : 0.0, MPMIN(ttfb_ms, 500.0));
-    return tcp_rtt_ms;
+    if (!id)
+        return false;
+    if (p->primary_ref.connection_id == id)
+        return true;
+    for (const struct curl_handle_ref *ref = p->ctx->handles; ref; ref = ref->next) {
+        if (ref->p == p && ref->connection_id == id)
+            return true;
+    }
+    return false;
 }
+#endif
 
 static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
                                 uint64_t *out_rcv_wnd, int *out_tcp_conns)
@@ -3627,7 +3660,7 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
 #if HAVE_SOCKET_PROBES
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *socket = &p->ctx->sockets[n];
-        if (socket->fd == CURL_SOCKET_BAD || !socket->tcp)
+        if (socket->fd == CURL_SOCKET_BAD || !socket->tcp || !stream_uses_connection(p, socket->connection_id))
             continue;
         conns++;
         if (socket->rtt_ms >= 0)
@@ -3652,37 +3685,32 @@ static void size_ranges(struct priv *p)
     int lanes = MPCLAMP(p->selected_requests, 1, 16);
     double tcp_rtt_ms = -1;
     inspect_tcp_sockets(p, &tcp_rtt_ms, NULL, NULL);
-    // Only grow ranges early during startup or from provisional capacity when
-    // kernel socket telemetry confirms a genuinely high-RTT path; high TTFB on
-    // a short path can reflect server queueing/serialization rather than BDP.
-    bool real_high_rtt = tcp_rtt_ms >= 100.0;
-    if (p->startup && !real_high_rtt)
+    double path_rtt_ms = mp_curl_path_rtt_ms(tcp_rtt_ms, p->connect_rtt_ms, 0);
+    bool high_rtt = path_rtt_ms >= 100;
+    bool slow_response = p->ttfb_ms >= 100;
+    if (!high_rtt && !slow_response)
         return;
-    double rtt = (real_high_rtt ? tcp_rtt_ms : MPMAX(p->ttfb_ms, 0.0)) / 1000.0;
     double capacity = p->controller.counts[lanes - 1].capacity;
-    if (real_high_rtt) {
-        if (!(capacity > 0) && p->ctx->capacity > 0)
-            capacity = (double)p->ctx->capacity;
-        if (!(capacity > 0) && p->ctx->media_bitrate > 0)
-            capacity = p->ctx->media_bitrate / 8.0 * 1.75;
-    }
-    // Short paths keep the compact ranges the queue and its memory were shaped for.
-    if (!(capacity > 0) || !(rtt >= .1) || p->paused)
+    double target_rate = MPMAX(p->ctx->capacity, 1.75 * p->ctx->media_bitrate / 8);
+    capacity = MPMAX(capacity, target_rate);
+    if (!(capacity > 0))
         return;
-    uint64_t budget = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
-    uint64_t denom_lanes = real_high_rtt ? MPMAX(2, lanes) : (uint64_t)p->opts->parallel_requests;
+    // Reserve room for two sets of ranges. A long path needs enough bytes
+    // for TCP to ramp up. A slow response needs enough to amortize setup.
+    uint64_t budget = p->queue_allocation + mp_curl_budget_raw_available(&p->ctx->budget);
     uint64_t upper = MPMIN(MPMIN((uint64_t)p->opts->max_request_size, 16ULL << 20),
-                           budget / (2 * denom_lanes));
+                           budget / (2 * (uint64_t)MPMAX(2, lanes)));
     uint64_t lower = MPMAX(p->segment_size, 1);
     if (upper <= lower)
         return;
-    uint64_t target = (uint64_t)MPCLAMP(capacity / lanes * rtt * 8.0, lower, upper);
+    double amortization_ms = MPMAX(high_rtt ? 8 * path_rtt_ms : 0, 2 * p->ttfb_ms);
+    uint64_t target = (uint64_t)MPCLAMP(capacity / lanes * amortization_ms / 1000, lower, upper);
     uint64_t size = lower;
     while (size * 2 <= target)
         size *= 2;
     if (size >= p->segment_size * 2) {
-        MP_VERBOSE(p, "range size %zu -> %" PRIu64 " (rtt %.0f ms)\n",
-                   p->segment_size, size, rtt * 1000);
+        MP_VERBOSE(p, "range size %zu -> %" PRIu64 " (rtt %.0f ms, ttfb %.0f ms)\n",
+                   p->segment_size, size, path_rtt_ms, p->ttfb_ms);
         p->segment_size = size;
     }
 }
@@ -3697,7 +3725,7 @@ static void evaluate_auto_transport(struct priv *p, int64_t now)
     uint64_t rcv_wnd = 0;
     int tcp_conns = 0;
     inspect_tcp_sockets(p, &tcp_rtt_ms, &rcv_wnd, &tcp_conns);
-    double effective_rtt_ms = effective_path_rtt_ms(tcp_rtt_ms, p->ttfb_ms);
+    double effective_rtt_ms = mp_curl_path_rtt_ms(tcp_rtt_ms, p->connect_rtt_ms, p->ttfb_ms);
     bool tls = !strncmp(p->url, "https://", 8);
 
     // 1. Guard active automatic HTTP/3 with mp_curl_h3_revert().
@@ -3734,19 +3762,11 @@ static void evaluate_auto_transport(struct priv *p, int64_t now)
     if (p->http_mode == 0 && tls && p->opts->http_version == CURL_HTTP_VERSION_NONE
         && !p->control_phase) {
         int effective_proto = p->evidence_http ? p->evidence_http : p->primary_ref.http_version;
-        bool h2_active = effective_proto == 20;
-        bool single_socket_bound = false;
-        if (effective_rtt_ms >= 35 && ctx->media_bitrate > 0 && rcv_wnd > 0) {
-            double single_rate = (double)rcv_wnd / (effective_rtt_ms / 1000.0);
-            if (1.75 * ctx->media_bitrate / 8.0 > single_rate)
-                single_socket_bound = true;
-        }
         bool deficit = ctx->media_bitrate > 0 && ctx->capacity > 0
             && (double)ctx->capacity < 1.75 * ctx->media_bitrate / 8.0;
-        bool h2_hol = h2_active && tcp_conns <= 1 && p->selected_requests >= 2
-            && (p->ttfb_ms > 2.5 * MPMAX(25.0, effective_rtt_ms) || deficit);
-        bool multi_socket_needed = p->selected_requests >= 2
-            && (effective_rtt_ms >= 50 || single_socket_bound || h2_hol);
+        bool h2_hol = effective_proto == 20 && tcp_conns <= 1 && deficit && p->hol_ns > p->phase_hol_ns;
+        bool multi_socket_needed = mp_curl_use_multiple_tcp_connections(
+            p->selected_requests, effective_rtt_ms, ctx->media_bitrate, rcv_wnd, h2_hol);
 
         // Check whether Alt-Svc HTTP/3 is eligible via curl_policy.
         if (multi_socket_needed && !p->auto_h3_active && p->h3_advertised && !p->udp_limited) {
@@ -4026,7 +4046,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     }
 #endif
     double remaining = head->end - head->start - head->received;
-    double replacement = 2 * rtt + p->ttfb_ms / 1000 + remaining / rates[count / 2];
+    double replacement = MPMAX(2 * rtt, p->ttfb_ms / 1000) + remaining / rates[count / 2];
     double quiet = MP_TIME_NS_TO_S(now - request->ref.last_progress_ns);
     if (quiet < MPMAX(1, replacement))
         return;
@@ -4175,13 +4195,14 @@ static void fill_dynamic(struct priv *p)
         // When a high-RTT path has not yet reported a kernel receive window
         // (e.g. first RTT before sample_sockets), assume a conservative 256 KiB
         // ceiling so startup opens enough parallel sockets immediately.
-        double eff_rtt_ms = effective_path_rtt_ms(tcp_rtt_ms, p->ttfb_ms);
+        double measured_rtt_ms = mp_curl_path_rtt_ms(tcp_rtt_ms, p->connect_rtt_ms, 0);
+        double eff_rtt_ms = mp_curl_path_rtt_ms(measured_rtt_ms, 0, p->ttfb_ms);
         uint64_t est_wnd = rcv_wnd > 0 ? rcv_wnd : (eff_rtt_ms >= 50 ? (256ULL << 10) : 0);
         struct mp_curl_startup_input sin = {
             .max_requests = p->opts->parallel_requests,
             .fixed_requests = p->opts->fixed_requests,
             .demand_bps = p->ctx->media_bitrate,
-            .rtt_ms = tcp_rtt_ms,
+            .rtt_ms = measured_rtt_ms,
             .ttfb_ms = p->ttfb_ms,
             .receive_window_bytes = est_wnd,
             .now_ns = now,
@@ -4429,6 +4450,39 @@ static void start_dynamic(struct priv *p)
     }
     if (p->primary_end >= dynamic_limit(p))
         return;
+    if (!p->opts->fixed_requests && p->http_mode == 0 &&
+        p->opts->http_version == CURL_HTTP_VERSION_NONE && p->primary_response_ns &&
+        p->primary_ref.http_version > 0 && p->primary_ref.http_version < 30 &&
+        p->ctx->media_bitrate > 0)
+    {
+        const struct curl_handle_ref *ref = &p->primary_ref;
+        double tcp_rtt_ms = -1;
+        inspect_tcp_sockets(p, &tcp_rtt_ms, NULL, NULL);
+        double path_rtt_ms = mp_curl_path_rtt_ms(tcp_rtt_ms, p->connect_rtt_ms, 0);
+        double ttfb_ms = MP_TIME_NS_TO_S(p->primary_response_ns - ref->started_ns) * 1000;
+        if (mp_curl_slow_response_on_near_path(path_rtt_ms, ttfb_ms)) {
+            // Wait for the bounded prefix to measure body throughput. A
+            // healthy TCP lane can stream through the existing ring without
+            // paying the server's response delay on each queued range.
+            p->slow_origin = true;
+            if (!p->primary_done)
+                return;
+            double body_seconds = MP_TIME_NS_TO_S(ref->last_progress_ns - p->primary_response_ns);
+            if (!ref->blocked && body_seconds > 0 &&
+                ref->received / body_seconds >= 1.75 * p->ctx->media_bitrate / 8)
+            {
+                p->long_request = true;
+                p->dynamic_supported = false;
+                p->startup = false;
+                p->selected_requests = 1;
+                if (p->ctx->stream_id == p->stream_id)
+                    p->ctx->selected_requests = 1;
+                MP_VERBOSE(p, "keeping one streaming request (rtt %.1f ms, ttfb %.0f ms)\n",
+                           path_rtt_ms, ttfb_ms);
+                return;
+            }
+        }
+    }
     if (mp_curl_budget_raw_available(&p->ctx->budget) < CURL_MAX_WRITE_SIZE) {
         p->last_reason = 26;
         p->dynamic_supported = false;

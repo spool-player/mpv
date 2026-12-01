@@ -3718,7 +3718,8 @@ static void size_ranges(struct priv *p)
 // Wire curl_policy decisions for auto HTTP version selection (escaping the
 // HTTP/2 single-socket multiplexing trap or promoting eligible HTTP/3) and
 // measured TCP receive-window overrides.
-static void evaluate_auto_transport(struct priv *p, int64_t now)
+static void evaluate_auto_transport(struct priv *p, int64_t now,
+                                    bool h2_prefix_shortfall)
 {
     struct curl_ctx *ctx = p->ctx;
     double tcp_rtt_ms = -1;
@@ -3766,9 +3767,11 @@ static void evaluate_auto_transport(struct priv *p, int64_t now)
             && (double)ctx->capacity < 1.75 * ctx->media_bitrate / 8.0;
         // A measured shortfall, not response delay: a slow server answers
         // every request late whatever socket carries it.
-        bool h2_hol = effective_proto == 20 && tcp_conns <= 1 && deficit;
+        bool h2_hol = h2_prefix_shortfall ||
+            (effective_proto == 20 && tcp_conns <= 1 && deficit);
+        int requests = h2_prefix_shortfall ? p->opts->parallel_requests : p->selected_requests;
         bool multi_socket_needed = mp_curl_use_multiple_tcp_connections(
-            p->selected_requests, effective_rtt_ms, ctx->media_bitrate, rcv_wnd, h2_hol);
+            requests, effective_rtt_ms, ctx->media_bitrate, rcv_wnd, h2_hol);
 
         // Check whether Alt-Svc HTTP/3 is eligible via curl_policy.
         if (multi_socket_needed && !p->auto_h3_active && p->h3_advertised && !p->udp_limited) {
@@ -3820,8 +3823,8 @@ static void evaluate_auto_transport(struct priv *p, int64_t now)
         // switch dynamic transfers to parallel HTTP/1.1 connections.
         if (!p->auto_h3_active && multi_socket_needed && !p->auto_prefer_h1) {
             MP_INFO(p, "switching auto HTTPS stream to multi-socket HTTP/1.1 "
-                       "(requests=%d rtt=%.0fms ttfb=%.0fms tcp_conns=%d)\n",
-                    p->selected_requests, effective_rtt_ms, p->ttfb_ms, tcp_conns);
+                       "(requests=%d rtt=%.0fms ttfb=%.0fms tcp_conns=%d prefix_shortfall=%d)\n",
+                    requests, effective_rtt_ms, p->ttfb_ms, tcp_conns, h2_prefix_shortfall);
             p->auto_prefer_h1 = true;
             p->last_reason = MP_CURL_REASON_PROTOCOL;
             int active_dynamic = 0;
@@ -4223,7 +4226,7 @@ static void fill_dynamic(struct priv *p)
             reset_phase(p, now);
         }
     }
-    evaluate_auto_transport(p, now);
+    evaluate_auto_transport(p, now, false);
     {
         mp_mutex_lock(&p->mtx);
         for (int n = p->range_count; n < p->num_ranges; n++) {
@@ -4452,6 +4455,7 @@ static void start_dynamic(struct priv *p)
     }
     if (p->primary_end >= dynamic_limit(p))
         return;
+    bool h2_prefix_shortfall = false;
     if (!p->opts->fixed_requests && p->http_mode == 0 &&
         p->opts->http_version == CURL_HTTP_VERSION_NONE && p->primary_response_ns &&
         p->primary_ref.http_version > 0 && p->primary_ref.http_version < 30 &&
@@ -4485,6 +4489,10 @@ static void start_dynamic(struct priv *p)
                            path_rtt_ms, ttfb_ms);
                 return;
             }
+            // The completed prefix already shows that this shared HTTP/2
+            // socket is too slow. Pick the parallel pool before it carries
+            // any more ranges or starts a request-count trial.
+            h2_prefix_shortfall = ref->http_version == 20 && !p->auto_h3_active;
         }
     }
     if (mp_curl_budget_raw_available(&p->ctx->budget) < CURL_MAX_WRITE_SIZE) {
@@ -4555,6 +4563,8 @@ static void start_dynamic(struct priv *p)
         curl_easy_setopt(request->curl, CURLOPT_XFERINFODATA, request);
     }
 
+    if (h2_prefix_shortfall)
+        evaluate_auto_transport(p, mp_time_ns(), true);
     fill_dynamic(p);
 
     MP_VERBOSE(p, "parallel ranged streaming enabled: %d requests, "

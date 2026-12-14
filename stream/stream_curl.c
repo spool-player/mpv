@@ -755,6 +755,21 @@ void mp_curl_get_capabilities(struct mp_curl_capabilities *c)
     };
 }
 
+// libcurl's OpenSSL backend has a native CA store on Windows and Apple only.
+// Elsewhere the option adds nothing, and asking for it switches off libcurl's
+// cache of the parsed CA file, so every new connection reads the whole bundle
+// again. Other TLS backends take their system trust from this option.
+static bool native_ca_store_helps(void)
+{
+#if defined(_WIN32) || defined(__APPLE__)
+    return true;
+#else
+    struct mp_curl_capabilities cap;
+    mp_curl_get_capabilities(&cap);
+    return strcmp(cap.tls_backend, "openssl") != 0;
+#endif
+}
+
 static void apply_http_policy(struct priv *p, CURL *curl)
 {
     // Explicit raw curl version retains its documented precedence.
@@ -4902,7 +4917,8 @@ static void setup_curl(struct priv *p, CURL *c)
     if (p->net_opts->http_proxy && p->net_opts->http_proxy[0])
         curl_easy_setopt(c, CURLOPT_PROXY, p->net_opts->http_proxy);
 
-    curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA);
+    if (native_ca_store_helps())
+        curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, p->net_opts->tls_verify ? 1L : 0L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, p->net_opts->tls_verify ? 2L : 0L);
     if (p->net_opts->tls_ca_file) {

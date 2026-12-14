@@ -13,6 +13,7 @@ import ctypes
 import hashlib
 import http.server
 import json
+import os
 import pathlib
 import platform
 import re
@@ -307,6 +308,7 @@ class Origin:
         self.fault_start = fault_start  # or only a request starting exactly here
         self.replaced = False
         self.resumed: list[bool] = []  # per TLS request: did the handshake resume a session
+        self.peers: list[tuple[str, int]] = []  # per GET: the client end of its connection
         self.fault_range = None
         self.pause_started = threading.Event()
         self.pause_window = None
@@ -348,6 +350,7 @@ class Origin:
                 if origin.cap and match:
                     end = min(end, start + origin.cap)
                 with origin.lock:
+                    origin.peers.append(self.client_address)
                     if origin.tls:
                         origin.resumed.append(self.connection.session_reused)
                     inject = bool(
@@ -1175,6 +1178,47 @@ class CurlTransport(unittest.TestCase):
             self.assertFalse(origin.resumed[0])
             self.assertGreater(len(origin.resumed), handshakes)
             self.assertTrue(origin.resumed[handshakes])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "opens are counted with inotify")
+    def test_one_core_parses_the_ca_file_once(self):
+        # The CA file is the app's whole trust store, hundreds of
+        # certificates, and parsing it costs tens of milliseconds on a slow
+        # device. A core that opens several TLS connections must read it for
+        # the first and reuse the parsed store for the rest.
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        libc = ctypes.CDLL(None, use_errno=True)
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            make_certificate(tls)
+            # The origin reads cert.pem itself; the client gets its own copy.
+            ca = shutil.copy(tls / "cert.pem", tls / "ca.pem")
+            with Origin(size=4 << 20, tls=tls) as origin:
+                player = Player(LIBRARY, **{"tls-ca-file": ca, "tls-verify": "yes",
+                                           "curl-fixed-requests": "4"})
+                try:
+                    if (player.get("curl-transport-capabilities") or {}).get("tls-backend") != "openssl":
+                        self.skipTest("the cached store is libcurl's OpenSSL backend's")
+                    watch = libc.inotify_init1(0o4000)  # IN_NONBLOCK
+                    self.assertGreaterEqual(watch, 0)
+                    try:
+                        # IN_OPEN | IN_CLOSE_NOWRITE: the queue merges an event
+                        # into an identical unread one, and a close between
+                        # two opens keeps them apart.
+                        self.assertGreaterEqual(libc.inotify_add_watch(watch, str(ca).encode(), 0x30), 0)
+                        player.play(origin.url)
+                        opens = 0
+                        with contextlib.suppress(BlockingIOError):
+                            while True:
+                                events = os.read(watch, 4096)
+                                opens += sum(struct.unpack_from("iIII", events, at)[1] == 0x20
+                                             for at in range(0, len(events), 16))
+                    finally:
+                        os.close(watch)
+                finally:
+                    player.close()
+            self.assertGreater(len(set(origin.peers)), 1, "the fixture must have seen several connections")
+            self.assertEqual(opens, 1)
 
     def test_capped_and_unsized_replies_are_continued(self):
         # Servers may answer a range with less than was asked, and may not

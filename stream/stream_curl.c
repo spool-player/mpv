@@ -287,6 +287,10 @@ struct curl_ctx {
     int64_t retired_consumer_wait_ns, retired_hol_ns, retired_gap_ns;
     struct priv *streams; // worker-owned intrusive registry, no playback cap
     struct warm_request *warm;
+    struct preconnect *preconnects;
+    // What the last preconnect measured, for the load that reuses its socket.
+    char preconnect_origin[512];
+    double preconnect_rtt_ms;
     struct curl_handle_ref *handles; // active handles, no libcurl enumeration
     int64_t experiment_stream;
     int64_t raw_epoch;
@@ -358,6 +362,7 @@ enum curl_handle_kind {
     CURL_HANDLE_PRIMARY,
     CURL_HANDLE_DYNAMIC,
     CURL_HANDLE_WARM,
+    CURL_HANDLE_PRECONNECT, // no stream; see struct preconnect
 };
 
 struct curl_handle_ref {
@@ -387,6 +392,14 @@ struct warm_request {
     struct curl_slist *headers;
     struct curl_handle_ref ref;
     struct warm_request *next;
+};
+
+// A connection opened before the load that will use it. No stream owns the
+// request: when it completes, its connection stays in the core's pool.
+struct preconnect {
+    struct curl_handle_ref ref; // kind and handle only
+    struct preconnect *next;
+    char origin[512];
 };
 
 #define MP_CURL_MAX_RANGES 32
@@ -770,6 +783,48 @@ static bool native_ca_store_helps(void)
 #endif
 }
 
+// Everything libcurl compares before it lets a transfer use a connection
+// another one opened: the proxy and the whole TLS configuration. A preconnect
+// sets exactly what the stream after it will, or its connection goes unused.
+static void apply_connection_identity(CURL *c, void *ta_parent, struct mpv_global *global,
+                                      struct mp_network_opts *net, int hw_aes)
+{
+    if (hw_aes == 0)
+        curl_easy_setopt(c, CURLOPT_TLS13_CIPHERS,
+            "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384");
+    if (net->useragent && net->useragent[0])
+        curl_easy_setopt(c, CURLOPT_USERAGENT, net->useragent);
+    if (net->http_proxy && net->http_proxy[0])
+        curl_easy_setopt(c, CURLOPT_PROXY, net->http_proxy);
+
+    if (native_ca_store_helps())
+        curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, net->tls_verify ? 1L : 0L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, net->tls_verify ? 2L : 0L);
+    if (net->tls_ca_file) {
+        char *path = mp_get_user_path(ta_parent, global, net->tls_ca_file);
+        curl_easy_setopt(c, CURLOPT_CAINFO, path);
+    }
+    if (net->tls_cert_file) {
+        char *path = mp_get_user_path(ta_parent, global, net->tls_cert_file);
+        curl_easy_setopt(c, CURLOPT_SSLCERT, path);
+    }
+    if (net->tls_key_file) {
+        char *path = mp_get_user_path(ta_parent, global, net->tls_key_file);
+        curl_easy_setopt(c, CURLOPT_SSLKEY, path);
+    }
+}
+
+// The version a transfer to an origin starts with when nothing about its
+// stream says otherwise. A preconnect has only this to go on.
+static long base_http_version(const char *url, int limit)
+{
+    struct mp_curl_capabilities cap;
+    mp_curl_get_capabilities(&cap);
+    bool tls = !strncmp(url, "https://", 8);
+    return !tls || limit == 11 || !cap.http2 ? CURL_HTTP_VERSION_1_1 : CURL_HTTP_VERSION_2TLS;
+}
+
 static void apply_http_policy(struct priv *p, CURL *curl)
 {
     // Explicit raw curl version retains its documented precedence.
@@ -781,7 +836,7 @@ static void apply_http_policy(struct priv *p, CURL *curl)
         int limit = origin_limit(p->origin, 0);
         if (p->http_limit && (!limit || p->http_limit < limit))
             limit = p->http_limit;
-        bool want_h1 = !tls || p->http_mode == 2 || limit == 11 || !cap.http2
+        bool want_h1 = base_http_version(p->url, limit) == CURL_HTTP_VERSION_1_1 || p->http_mode == 2
             || (p->http_mode == 0 && p->auto_prefer_h1);
         version = want_h1 ? CURL_HTTP_VERSION_1_1 : CURL_HTTP_VERSION_2TLS;
         bool want_h3 = tls && !limit && cap.http3 && !p->udp_limited
@@ -962,6 +1017,9 @@ static void refresh_handle(struct curl_handle_ref *ref)
         {
             ref->p->connect_rtt_ms = (connected - resolved) / 1000.0;
         }
+        if (!connects && ref->p->connect_rtt_ms <= 0 &&
+            !strcmp(ref->p->origin, ref->p->ctx->preconnect_origin))
+            ref->p->connect_rtt_ms = ref->p->ctx->preconnect_rtt_ms;
     }
     if (ref->http_version) {
         char *effective = NULL;
@@ -1386,6 +1444,16 @@ static bool select_stream_pool(struct priv *p)
     return true;
 }
 
+#define MAX_HOST_CONNECTIONS 18L
+
+static struct preconnect *find_preconnect(struct curl_ctx *ctx, const char *origin)
+{
+    struct preconnect *pre = ctx->preconnects;
+    while (pre && strcmp(pre->origin, origin))
+        pre = pre->next;
+    return pre;
+}
+
 static void run_cmd(void *arg)
 {
     struct cmd *c = arg;
@@ -1484,7 +1552,11 @@ static void run_cmd(void *arg)
         c->p->grant_seen = ctx->budget.desired_extra;
         c->p->startup_ns = mp_time_ns();
         curl_multi_setopt(ctx->multi, CURLMOPT_MAXCONNECTS, 64L);
-        curl_multi_setopt(ctx->multi, CURLMOPT_MAX_HOST_CONNECTIONS, 18L);
+        // While a preconnect to this origin is in flight, the first request
+        // may not open a connection beside it: libcurl holds the request
+        // until it can multiplex onto that connection or take it over idle.
+        curl_multi_setopt(ctx->multi, CURLMOPT_MAX_HOST_CONNECTIONS,
+                          find_preconnect(ctx, c->p->origin) ? 1L : MAX_HOST_CONNECTIONS);
         ctx->stream_id = c->p->stream_id;
         ctx->selected_requests = c->p->selected_requests;
         // Seed only the summary; learned concurrency points require real data.
@@ -1783,6 +1855,40 @@ static void probe_host_limits(struct curl_ctx *ctx)
 }
 
 #if HAVE_SOCKET_PROBES
+static void register_socket(struct curl_ctx *ctx, curl_socket_t fd, bool tcp, int receive_buffer,
+                            int receive_requested, int receive_status, uint64_t charge)
+{
+    ctx->sockets_opened++;
+    ctx->open_socket_count++;
+    bool registered = false;
+    // A full table only loses observation, never the connection.
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        struct curl_socket_info *info = &ctx->sockets[n];
+        if (info->fd == CURL_SOCKET_BAD) {
+            *info = (struct curl_socket_info) {
+                .fd = fd,
+                .tcp = tcp,
+                .receive_buffer = receive_buffer,
+                .receive_requested = receive_requested,
+                .receive_status = receive_status,
+                .charge = charge,
+                .udp_drops = -1,
+                .rtt_ms = -1,
+                .generation = ctx->sockets_opened,
+                .receive_window = -1,
+            };
+#if defined(__linux__)
+            struct stat stat;
+            if (fstat(fd, &stat) == 0)
+                info->inode = stat.st_ino;
+#endif
+            registered = true;
+            break;
+        }
+    }
+    ctx->socket_snapshot_truncated |= !registered;
+}
+
 static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
                                     struct curl_sockaddr *address)
 {
@@ -1851,35 +1957,23 @@ static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
             return CURL_SOCKET_BAD;
         }
     }
-    ctx->sockets_opened++;
-    ctx->open_socket_count++;
-    bool registered = false;
-    // A full table only loses observation, never the connection.
-    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
-        struct curl_socket_info *info = &ctx->sockets[n];
-        if (info->fd == CURL_SOCKET_BAD) {
-            *info = (struct curl_socket_info) {
-                .fd = fd,
-                .tcp = kind == SOCK_STREAM,
-                .receive_buffer = kind == SOCK_DGRAM ? udp_effective : -1,
-                .receive_requested = udp_wanted,
-                .receive_status = udp_status,
-                .charge = udp_charge,
-                .udp_drops = -1,
-                .rtt_ms = -1,
-                .generation = ctx->sockets_opened,
-                .receive_window = -1,
-            };
-#if defined(__linux__)
-            struct stat stat;
-            if (fstat(fd, &stat) == 0)
-                info->inode = stat.st_ino;
+    register_socket(ctx, fd, kind == SOCK_STREAM, kind == SOCK_DGRAM ? udp_effective : -1,
+                    udp_wanted, udp_status, udp_charge);
+    return fd;
+}
+
+// A preconnect has no stream to size a socket for, and never uses UDP.
+static curl_socket_t open_preconnect_socket_cb(void *clientp, curlsocktype purpose,
+                                               struct curl_sockaddr *address)
+{
+    struct curl_ctx *ctx = clientp;
+    int type = address->socktype;
+#ifdef SOCK_CLOEXEC
+    type |= SOCK_CLOEXEC;
 #endif
-            registered = true;
-            break;
-        }
-    }
-    ctx->socket_snapshot_truncated |= !registered;
+    curl_socket_t fd = socket(address->family, type, address->protocol);
+    if (fd != CURL_SOCKET_BAD)
+        register_socket(ctx, fd, true, -1, 0, 0, 0);
     return fd;
 }
 
@@ -2139,6 +2233,29 @@ static void measurement_tick(struct curl_ctx *ctx, int64_t now)
         rate_current(&ctx->lanes[n], now);
 }
 
+static void finish_preconnect(struct curl_ctx *ctx, struct preconnect *pre, bool connected)
+{
+    struct preconnect **link = &ctx->preconnects;
+    while (*link && *link != pre)
+        link = &(*link)->next;
+    if (*link)
+        *link = pre->next;
+    curl_off_t connect = 0, resolved = 0;
+    if (connected &&
+        curl_easy_getinfo(pre->ref.handle, CURLINFO_CONNECT_TIME_T, &connect) == CURLE_OK &&
+        curl_easy_getinfo(pre->ref.handle, CURLINFO_NAMELOOKUP_TIME_T, &resolved) == CURLE_OK &&
+        connect > resolved)
+    {
+        snprintf(ctx->preconnect_origin, sizeof(ctx->preconnect_origin), "%s", pre->origin);
+        ctx->preconnect_rtt_ms = (connect - resolved) / 1000.0;
+    }
+    curl_multi_remove_handle(ctx->multi, pre->ref.handle);
+    curl_easy_cleanup(pre->ref.handle);
+    talloc_free(pre);
+    if (!ctx->preconnects)
+        curl_multi_setopt(ctx->multi, CURLMOPT_MAX_HOST_CONNECTIONS, MAX_HOST_CONNECTIONS);
+}
+
 static MP_THREAD_VOID curl_thread(void *arg)
 {
     mp_thread_set_name("curl");
@@ -2215,6 +2332,10 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 continue;
             struct curl_handle_ref *ref = NULL;
             curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &ref);
+            if (ref && ref->kind == CURL_HANDLE_PRECONNECT) {
+                finish_preconnect(ctx, (struct preconnect *)ref, msg->data.result == CURLE_OK);
+                continue;
+            }
             mp_assert(ref && ref->p);
             refresh_handle(ref);
             if (ref->requested_h3 && ref->http_version > 0 && ref->http_version < 30 &&
@@ -2340,6 +2461,8 @@ static MP_THREAD_VOID curl_thread(void *arg)
         }
     }
 
+    while (ctx->preconnects)
+        finish_preconnect(ctx, ctx->preconnects, false);
     if (ctx->trial)
         curl_multi_cleanup(ctx->trial);
     if (ctx->multi) {
@@ -2777,6 +2900,83 @@ bool mp_curl_set_control(struct mpv_global *global,
     struct curl_control call = { .ctx = global->curl, .control = *control };
     mp_dispatch_run(global->curl->dispatch, set_control, &call);
     return call.ok;
+}
+
+struct preconnect_call {
+    struct curl_ctx *ctx;
+    struct mpv_global *global;
+    char origin[512];
+};
+
+static void start_preconnect(void *arg)
+{
+    struct preconnect_call *call = arg;
+    struct curl_ctx *ctx = call->ctx;
+    if (ctx->exit || !ctx->multi || atomic_load_explicit(&ctx->failed, memory_order_relaxed))
+        return;
+    // The first request of a load can use one connection, so one is opened.
+    if (find_preconnect(ctx, call->origin))
+        return;
+    CURL *c = curl_easy_init();
+    if (!c)
+        return;
+    struct preconnect *pre = talloc_zero(NULL, struct preconnect);
+    pre->ref.kind = CURL_HANDLE_PRECONNECT;
+    pre->ref.handle = c;
+    snprintf(pre->origin, sizeof(pre->origin), "%s", call->origin);
+    struct mp_network_opts *net = mp_get_config_group(pre, call->global, &mp_network_conf);
+    struct curl_opts *opts = mp_get_config_group(pre, call->global, &curl_conf);
+
+    // libcurl never reuses a connection made by CURLOPT_CONNECT_ONLY, so this
+    // is a real request: a HEAD for the origin's root, whose reply is dropped.
+    curl_easy_setopt(c, CURLOPT_URL, pre->origin);
+    curl_easy_setopt(c, CURLOPT_NOBODY, 1L);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_PRIVATE, &pre->ref);
+    long version = opts->http_version;
+    if (version == CURL_HTTP_VERSION_NONE)
+        version = base_http_version(pre->origin, origin_limit(pre->origin, 0));
+    curl_easy_setopt(c, CURLOPT_HTTP_VERSION, version);
+    curl_easy_setopt(c, CURLOPT_ALTSVC_CTRL, 0L);
+    curl_easy_setopt(c, CURLOPT_HSTS_CTRL, (long)CURLHSTS_ENABLE);
+    curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
+    // A load for this origin waits for this request, so it gives up sooner
+    // than a load would: the load then connects for itself, with its own limits.
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS,
+                     (long)(MPMIN(opts->connect_timeout, 10) * 1000));
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 5L);
+    apply_connection_identity(c, pre, call->global, net, ctx->hw_aes);
+#if HAVE_SOCKET_PROBES
+    curl_easy_setopt(c, CURLOPT_OPENSOCKETFUNCTION, open_preconnect_socket_cb);
+    curl_easy_setopt(c, CURLOPT_OPENSOCKETDATA, ctx);
+    curl_easy_setopt(c, CURLOPT_CLOSESOCKETFUNCTION, close_socket_cb);
+    curl_easy_setopt(c, CURLOPT_CLOSESOCKETDATA, ctx);
+#endif
+    if (ctx->share)
+        curl_easy_setopt(c, CURLOPT_SHARE, ctx->share);
+    if (curl_multi_add_handle(ctx->multi, c) != CURLM_OK) {
+        curl_easy_cleanup(c);
+        talloc_free(pre);
+        return;
+    }
+    pre->next = ctx->preconnects;
+    ctx->preconnects = pre;
+}
+
+bool mp_curl_preconnect(struct mpv_global *global, const char *url)
+{
+    if (!global || !global->curl)
+        return false;
+    struct preconnect_call *call = talloc_zero(NULL, struct preconnect_call);
+    call->ctx = global->curl;
+    call->global = global;
+    if (!canonical_origin(url, call->origin, sizeof(call->origin))) {
+        talloc_free(call);
+        return false;
+    }
+    mp_dispatch_enqueue_autofree(global->curl->dispatch, start_preconnect, call);
+    return true;
 }
 
 // Curl callbacks
@@ -4894,9 +5094,6 @@ static void setup_curl(struct priv *p, CURL *c)
     curl_easy_setopt(c, CURLOPT_ALTSVC_CTRL, 0L);
     curl_easy_setopt(c, CURLOPT_HSTS_CTRL, (long)CURLHSTS_ENABLE);
     curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
-    if (p->ctx->hw_aes == 0)
-        curl_easy_setopt(c, CURLOPT_TLS13_CIPHERS,
-            "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384");
     // Larger reads may reduce receive calls. Curl still splits body output
     // at CURL_MAX_WRITE_SIZE; this does not enlarge write callbacks.
     curl_easy_setopt(c, CURLOPT_BUFFERSIZE, (long)p->opts->read_size);
@@ -4912,27 +5109,7 @@ static void setup_curl(struct priv *p, CURL *c)
                          (long)MPMAX(1, ceil(p->net_opts->timeout)));
     }
 
-    if (p->net_opts->useragent && p->net_opts->useragent[0])
-        curl_easy_setopt(c, CURLOPT_USERAGENT, p->net_opts->useragent);
-    if (p->net_opts->http_proxy && p->net_opts->http_proxy[0])
-        curl_easy_setopt(c, CURLOPT_PROXY, p->net_opts->http_proxy);
-
-    if (native_ca_store_helps())
-        curl_easy_setopt(c, CURLOPT_SSL_OPTIONS, (long)CURLSSLOPT_NATIVE_CA);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, p->net_opts->tls_verify ? 1L : 0L);
-    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, p->net_opts->tls_verify ? 2L : 0L);
-    if (p->net_opts->tls_ca_file) {
-        char *path = mp_get_user_path(p, p->global, p->net_opts->tls_ca_file);
-        curl_easy_setopt(c, CURLOPT_CAINFO, path);
-    }
-    if (p->net_opts->tls_cert_file) {
-        char *path = mp_get_user_path(p, p->global, p->net_opts->tls_cert_file);
-        curl_easy_setopt(c, CURLOPT_SSLCERT, path);
-    }
-    if (p->net_opts->tls_key_file) {
-        char *path = mp_get_user_path(p, p->global, p->net_opts->tls_key_file);
-        curl_easy_setopt(c, CURLOPT_SSLKEY, path);
-    }
+    apply_connection_identity(c, p, p->global, p->net_opts, p->ctx->hw_aes);
 
     if (p->net_opts->cookies_enabled) {
         curl_easy_setopt(c, CURLOPT_COOKIEFILE, "");

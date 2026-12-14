@@ -309,6 +309,7 @@ class Origin:
         self.replaced = False
         self.resumed: list[bool] = []  # per TLS request: did the handshake resume a session
         self.peers: list[tuple[str, int]] = []  # per GET: the client end of its connection
+        self.heads: list[tuple[str, int]] = []  # the same, per HEAD
         self.fault_range = None
         self.pause_started = threading.Event()
         self.pause_window = None
@@ -332,6 +333,13 @@ class Origin:
 
             def log_message(self, *_args):
                 pass
+
+            def do_HEAD(self):
+                with origin.lock:
+                    origin.heads.append(self.client_address)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
 
             def do_GET(self):
                 match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
@@ -1178,6 +1186,34 @@ class CurlTransport(unittest.TestCase):
             self.assertFalse(origin.resumed[0])
             self.assertGreater(len(origin.resumed), handshakes)
             self.assertTrue(origin.resumed[handshakes])
+
+    def test_a_preconnect_carries_the_first_request(self):
+        # The app knows the server before it knows the file. The connection it
+        # asks for then must be the one the load's first request goes out on,
+        # with and without TLS, or the handshake is paid twice.
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            schemes = [None]
+            if shutil.which("openssl"):
+                make_certificate(tls)
+                schemes.append(tls)
+            for scheme in schemes:
+                options = {"curl-fixed-requests": "1", "curl-parallel-requests": "1"}
+                if scheme:
+                    options |= {"tls-ca-file": tls / "cert.pem", "tls-verify": "yes"}
+                with self.subTest(tls=bool(scheme)), Origin(size=1 << 20, tls=scheme) as origin:
+                    player = Player(LIBRARY, **options)
+                    try:
+                        with self.assertRaises(RuntimeError):
+                            player.command("curl-preconnect", "file:///fixture.wav")
+                        # The load does not wait here for the connection:
+                        # it finds it ready, or still being made.
+                        player.command("curl-preconnect", origin.url)
+                        player.play(origin.url)
+                    finally:
+                        player.close()
+                    self.assertEqual(len(origin.heads), 1)
+                    self.assertEqual(origin.peers[0], origin.heads[0])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "opens are counted with inotify")
     def test_one_core_parses_the_ca_file_once(self):

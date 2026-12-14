@@ -875,8 +875,14 @@ static void wakeup(struct vo *vo)
 
 static void wait_events(struct vo *vo, int64_t until_time_ns)
 {
-    if (vo->wl)
+    if (vo->wl) {
         vo_wayland_wait_events(vo, until_time_ns);
+    } else {
+        // An application-owned window has no Wayland connection to poll.
+        // Returning at once would make the VO thread spin whenever no frame
+        // is queued, which is all the time playback is paused.
+        vo_wait_default(vo, until_time_ns);
+    }
 }
 
 #define OPT_BASE_STRUCT struct priv

@@ -658,6 +658,22 @@ Playlist Manipulation
 ``playlist-clear``
     Clear the playlist, except the currently played file.
 
+``curl-preconnect <url>``
+    Start connecting to the origin of an ``http://`` or ``https://`` URL and
+    return at once, without waiting for the connection. Only the scheme, host
+    and port of the URL are used. The connection (name lookup, TCP and TLS
+    handshake, with the HTTP version a first request would negotiate) waits in
+    this core's pool, where the first request of a later ``loadfile`` for the
+    same origin takes it instead of opening its own. A load that starts while
+    the connection is still being made waits for it. Send the command as soon
+    as the origin of the next file is known, for example when playback is
+    requested but the file's URL is still being resolved.
+
+    The origin sees one ``HEAD /`` request with the configured user agent and
+    none of ``--http-header-fields``. Nothing is reported if the connection
+    fails; the load then connects as usual. Only the curl transport has this
+    command.
+
 ``playlist-remove <index>``
     Remove the playlist entry at the given index. Index values start counting
     with 0. The special value ``current`` removes the current entry. Note that

@@ -7160,6 +7160,14 @@ static void cmd_loadlist(void *p)
     }
 }
 
+#if HAVE_LIBCURL
+static void cmd_curl_preconnect(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    cmd->success = mp_curl_preconnect(cmd->mpctx->global, cmd->args[0].v.s);
+}
+#endif
+
 static void cmd_playlist_clear(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
@@ -8464,6 +8472,9 @@ const struct mp_cmd_def mp_cmds[] = {
         .can_abort = true,
     },
     { "playlist-clear", cmd_playlist_clear },
+#if HAVE_LIBCURL
+    { "curl-preconnect", cmd_curl_preconnect, { {"url", OPT_STRING(v.s)} } },
+#endif
     { "playlist-remove", cmd_playlist_remove, {
         {"index", OPT_CHOICE(v.i, {"current", -1}),
             M_RANGE(0, INT_MAX)}, }},

@@ -29,6 +29,9 @@ struct demuxer;
 
 // Initialize libcurl state, must be called before stream_curl is used.
 void mp_curl_global_init(struct mpv_global *global);
+// Ends the transport thread. The requests it still holds, a preconnect for
+// one, hold option caches, so this runs while the options exist.
+void mp_curl_global_uninit(struct mpv_global *global);
 
 struct mp_curl_capabilities {
     bool http2, http3, alt_svc, quic_batching;

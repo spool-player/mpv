@@ -402,6 +402,8 @@ struct preconnect {
     struct preconnect *next;
     char origin[512];
     int64_t started_ns;
+    int64_t ready_ns; // its connection was up and its request went out
+    bool awaited; // a load's first request is held back for its connection
     bool inherited; // a stream rode it while its own reply was still due
 };
 
@@ -1591,9 +1593,13 @@ static void run_cmd(void *arg)
         curl_multi_setopt(ctx->multi, CURLMOPT_MAXCONNECTS, 64L);
         // While a preconnect to this origin is in flight, the first request
         // may not open a connection beside it: libcurl holds the request
-        // until it can multiplex onto that connection or take it over idle.
+        // until it can multiplex onto that connection or take it over idle,
+        // or until the preconnect has kept it waiting too long.
+        struct preconnect *pre = find_preconnect(ctx, c->p->origin);
+        if (pre)
+            pre->awaited = true;
         curl_multi_setopt(ctx->multi, CURLMOPT_MAX_HOST_CONNECTIONS,
-                          find_preconnect(ctx, c->p->origin) ? 1L : MAX_HOST_CONNECTIONS);
+                          pre ? 1L : MAX_HOST_CONNECTIONS);
         ctx->stream_id = c->p->stream_id;
         ctx->selected_requests = c->p->selected_requests;
         // Seed only the summary; learned concurrency points require real data.
@@ -2296,6 +2302,34 @@ static void finish_preconnect(struct curl_ctx *ctx, struct preconnect *pre, bool
         curl_multi_setopt(ctx->multi, CURLMOPT_MAX_HOST_CONNECTIONS, MAX_HOST_CONNECTIONS);
 }
 
+// When a load stops waiting for a preconnect. While the connection is being
+// set up, the load would be setting up the same one. Then an HTTP/1.1
+// connection is free only once the request's reply is in, and the load waits
+// for that as long again as the setup took: past it, a connection of its own
+// would have been the quicker one. The reply also takes the server's time,
+// which a quick setup says nothing about, so the wait is at least a tenth of
+// a second. A server that never answers the request costs the load that
+// wait, where it used to cost the request's five-second limit.
+static int64_t preconnect_wait_end(const struct preconnect *pre)
+{
+    if (!pre->awaited || !pre->ready_ns)
+        return INT64_MAX;
+    return pre->ready_ns + MPMAX(pre->ready_ns - pre->started_ns, MP_TIME_MS_TO_NS(100));
+}
+
+static void release_overdue_preconnects(struct curl_ctx *ctx, int64_t now)
+{
+    struct preconnect *pre = ctx->preconnects;
+    while (pre) {
+        struct preconnect *next = pre->next;
+        // Removing the request frees its connection, or closes it, and
+        // libcurl lets the held request go.
+        if (now >= preconnect_wait_end(pre))
+            finish_preconnect(ctx, pre, false);
+        pre = next;
+    }
+}
+
 static MP_THREAD_VOID curl_thread(void *arg)
 {
     mp_thread_set_name("curl");
@@ -2437,6 +2471,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
         }
         ctx->in_completions = false;
         int64_t service_now = mp_time_ns();
+        release_overdue_preconnects(ctx, service_now);
         for (struct priv *p = ctx->streams; p; p = p->metric_next) {
             if (p->dynamic_started && service_now >= p->next_service_ns) {
                 p->next_service_ns = service_now + RATE_BUCKET_NS;
@@ -2465,6 +2500,11 @@ static MP_THREAD_VOID curl_thread(void *arg)
         next = MPMIN(next, ctx->next_socket_sample_ns);
 #endif
         timeout = MPMIN(timeout, MPMAX(0, (next - poll_start) / 1000000));
+        for (struct preconnect *pre = ctx->preconnects; pre; pre = pre->next) {
+            int64_t wait = preconnect_wait_end(pre) - poll_start;
+            // Rounded up: a wait that ends early only spins until the end.
+            timeout = MPMIN(timeout, MPMAX(0, wait / 1000000 + 1));
+        }
         int64_t deadline = poll_start + timeout * INT64_C(1000000);
         int ready = 0;
         struct curl_waitfd trial_fds[MP_CURL_MAX_SOCKETS];
@@ -2948,6 +2988,14 @@ struct preconnect_call {
     char origin[512];
 };
 
+static int preconnect_ready_cb(void *clientp, char *primary_ip, char *local_ip,
+                               int primary_port, int local_port)
+{
+    struct preconnect *pre = clientp;
+    pre->ready_ns = mp_time_ns();
+    return CURL_PREREQFUNC_OK;
+}
+
 static void start_preconnect(void *arg)
 {
     struct preconnect_call *call = arg;
@@ -2957,16 +3005,19 @@ static void start_preconnect(void *arg)
     // The first request of a load can use one connection, so one is opened.
     if (find_preconnect(ctx, call->origin))
         return;
-    CURL *c = curl_easy_init();
-    if (!c)
-        return;
     struct preconnect *pre = talloc_zero(NULL, struct preconnect);
+    struct mp_network_opts *net = mp_get_config_group(pre, call->global, &mp_network_conf);
+    struct curl_opts *opts = mp_get_config_group(pre, call->global, &curl_conf);
+    // Without this stream, loads are FFmpeg's and never look in this pool.
+    CURL *c = opts->enabled ? curl_easy_init() : NULL;
+    if (!c) {
+        talloc_free(pre);
+        return;
+    }
     pre->ref.kind = CURL_HANDLE_PRECONNECT;
     pre->ref.handle = c;
     snprintf(pre->origin, sizeof(pre->origin), "%s", call->origin);
     pre->started_ns = mp_time_ns();
-    struct mp_network_opts *net = mp_get_config_group(pre, call->global, &mp_network_conf);
-    struct curl_opts *opts = mp_get_config_group(pre, call->global, &curl_conf);
 
     // libcurl never reuses a connection made by CURLOPT_CONNECT_ONLY, so this
     // is a real request: a HEAD for the origin's root, whose reply is dropped.
@@ -2974,6 +3025,8 @@ static void start_preconnect(void *arg)
     curl_easy_setopt(c, CURLOPT_NOBODY, 1L);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_PRIVATE, &pre->ref);
+    curl_easy_setopt(c, CURLOPT_PREREQFUNCTION, preconnect_ready_cb);
+    curl_easy_setopt(c, CURLOPT_PREREQDATA, pre);
     long version = opts->http_version;
     if (version == CURL_HTTP_VERSION_NONE)
         version = base_http_version(pre->origin, origin_limit(pre->origin, 0));

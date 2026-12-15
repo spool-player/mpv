@@ -291,6 +291,7 @@ struct curl_ctx {
     // What the last preconnect measured, for the load that reuses its socket.
     char preconnect_origin[512];
     double preconnect_rtt_ms;
+    int64_t preconnect_started_ns, preconnect_ready_ns;
     struct curl_handle_ref *handles; // active handles, no libcurl enumeration
     int64_t experiment_stream;
     int64_t raw_epoch;
@@ -400,6 +401,8 @@ struct preconnect {
     struct curl_handle_ref ref; // kind and handle only
     struct preconnect *next;
     char origin[512];
+    int64_t started_ns;
+    bool inherited; // a stream rode it while its own reply was still due
 };
 
 #define MP_CURL_MAX_RANGES 32
@@ -530,6 +533,7 @@ struct priv {
     size_t segment_size;
     double ttfb_ms;
     double connect_rtt_ms;
+    bool preconnect_inherited;
     int64_t primary_response_ns;
     uint64_t phase_bytes;
     uint64_t phase_delivered;
@@ -975,6 +979,8 @@ static int protocol_index(int version)
     return version == 11 ? 0 : version == 20 ? 1 : version == 30 ? 2 : 3;
 }
 
+static void inherit_preconnect(struct curl_handle_ref *ref);
+
 static void refresh_handle(struct curl_handle_ref *ref)
 {
     curl_off_t id = -1;
@@ -1017,9 +1023,8 @@ static void refresh_handle(struct curl_handle_ref *ref)
         {
             ref->p->connect_rtt_ms = (connected - resolved) / 1000.0;
         }
-        if (!connects && ref->p->connect_rtt_ms <= 0 &&
-            !strcmp(ref->p->origin, ref->p->ctx->preconnect_origin))
-            ref->p->connect_rtt_ms = ref->p->ctx->preconnect_rtt_ms;
+        if (!connects)
+            inherit_preconnect(ref);
     }
     if (ref->http_version) {
         char *effective = NULL;
@@ -1452,6 +1457,38 @@ static struct preconnect *find_preconnect(struct curl_ctx *ctx, const char *orig
     while (pre && strcmp(pre->origin, origin))
         pre = pre->next;
     return pre;
+}
+
+// A stream that rides a preconnected connection did not pay for its setup,
+// but everything downstream reads a first request as one that did: its time
+// to first byte decides whether the origin is slow, and its rate is a
+// capacity sample. So the request is timed from where its connection's
+// setup began, less any time the finished connection sat idle. One stream
+// inherits a preconnect.
+static void inherit_preconnect(struct curl_handle_ref *ref)
+{
+    struct priv *p = ref->p;
+    struct curl_ctx *ctx = p->ctx;
+    if (p->preconnect_inherited)
+        return;
+    int64_t begun, ready = INT64_MAX;
+    struct preconnect *pre = find_preconnect(ctx, p->origin);
+    if (pre && !pre->inherited) {
+        pre->inherited = true;
+        begun = pre->started_ns;
+    } else if (!pre && !strcmp(p->origin, ctx->preconnect_origin)) {
+        begun = ctx->preconnect_started_ns;
+        ready = ctx->preconnect_ready_ns;
+        if (p->connect_rtt_ms <= 0)
+            p->connect_rtt_ms = ctx->preconnect_rtt_ms;
+        ctx->preconnect_origin[0] = '\0';
+    } else {
+        return;
+    }
+    p->preconnect_inherited = true;
+    int64_t until = MPMIN(ready, ref->started_ns);
+    if (until > begun)
+        ref->started_ns -= until - begun;
 }
 
 static void run_cmd(void *arg)
@@ -2240,14 +2277,17 @@ static void finish_preconnect(struct curl_ctx *ctx, struct preconnect *pre, bool
         link = &(*link)->next;
     if (*link)
         *link = pre->next;
-    curl_off_t connect = 0, resolved = 0;
-    if (connected &&
+    curl_off_t connect = 0, resolved = 0, ready = 0;
+    if (connected && !pre->inherited &&
         curl_easy_getinfo(pre->ref.handle, CURLINFO_CONNECT_TIME_T, &connect) == CURLE_OK &&
         curl_easy_getinfo(pre->ref.handle, CURLINFO_NAMELOOKUP_TIME_T, &resolved) == CURLE_OK &&
+        curl_easy_getinfo(pre->ref.handle, CURLINFO_PRETRANSFER_TIME_T, &ready) == CURLE_OK &&
         connect > resolved)
     {
         snprintf(ctx->preconnect_origin, sizeof(ctx->preconnect_origin), "%s", pre->origin);
         ctx->preconnect_rtt_ms = (connect - resolved) / 1000.0;
+        ctx->preconnect_started_ns = pre->started_ns;
+        ctx->preconnect_ready_ns = pre->started_ns + ready * 1000;
     }
     curl_multi_remove_handle(ctx->multi, pre->ref.handle);
     curl_easy_cleanup(pre->ref.handle);
@@ -2924,6 +2964,7 @@ static void start_preconnect(void *arg)
     pre->ref.kind = CURL_HANDLE_PRECONNECT;
     pre->ref.handle = c;
     snprintf(pre->origin, sizeof(pre->origin), "%s", call->origin);
+    pre->started_ns = mp_time_ns();
     struct mp_network_opts *net = mp_get_config_group(pre, call->global, &mp_network_conf);
     struct curl_opts *opts = mp_get_config_group(pre, call->global, &curl_conf);
 

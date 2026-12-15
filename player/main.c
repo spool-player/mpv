@@ -209,6 +209,11 @@ void mp_destroy(struct MPContext *mpctx)
     mp_clipboard_destroy(mpctx->clipboard);
 
     uninit_libav(mpctx->global);
+#if HAVE_LIBCURL
+    // Before the options go: a preconnect that is still in flight holds
+    // caches of them, and the transport thread frees those as it ends.
+    mp_curl_global_uninit(mpctx->global);
+#endif
 
     mp_msg_uninit(mpctx->global);
     mp_assert(!mpctx->num_abort_list);

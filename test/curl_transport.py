@@ -1279,6 +1279,25 @@ class CurlTransport(unittest.TestCase):
                         self.assertEqual(origin.peers[0], origin.heads[0],
                                          "a reply that is on its way is waited for")
 
+    def test_a_core_closes_with_a_preconnect_in_flight(self):
+        # The app builds a core for a play and connects ahead; if the play
+        # never starts, the core goes while the handshake is still running.
+        # The transport thread then frees a request that holds option caches,
+        # and the options have to be there still. Freed too late, that is a
+        # use after free: Android's libc aborts on it, glibc says nothing, so
+        # here only a sanitizer build fails on it.
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            make_certificate(tls)
+            with Origin(size=1 << 20, tls=tls, handshake_delay=1) as origin:
+                player = Player(LIBRARY, **{"tls-ca-file": tls / "cert.pem", "tls-verify": "yes"})
+                player.command("curl-preconnect", origin.url)
+                time.sleep(0.3)
+                player.close()
+                self.assertEqual(origin.heads, [], "the core went before the handshake finished")
+
     def test_a_refused_preconnect_leaves_the_load_to_fail_for_itself(self):
         # Nothing listens there. The load that follows is refused as promptly
         # as one that was never preconnected, and the core then plays from a

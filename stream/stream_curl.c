@@ -2573,6 +2573,11 @@ void mp_curl_global_init(struct mpv_global *global)
     mp_require(!mp_thread_create(&ctx->thread, curl_thread, ctx));
 }
 
+void mp_curl_global_uninit(struct mpv_global *global)
+{
+    TA_FREEP(&global->curl);
+}
+
 struct metrics_snapshot {
     struct curl_ctx *ctx;
     struct mp_curl_metrics *metrics;

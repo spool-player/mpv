@@ -13,11 +13,13 @@ import ctypes
 import hashlib
 import http.server
 import json
+import math
 import os
 import pathlib
 import platform
 import re
 import shutil
+import socket
 import ssl
 import struct
 import subprocess
@@ -271,7 +273,7 @@ class Origin:
                  shared=0, serialized=False, reorder=False, fault=None,
                  cap=0, unknown_size=False, contention=False, etag=None,
                  changed=False, pause=None, fault_after=1, fault_start=None, tls=None,
-                 wav=(2, 48000, 16), handshake_delay=0):
+                 wav=(2, 48000, 16), handshake_delay=0, head_delay=0):
         # A frame counter, never periodic: a duplicated, dropped or reordered
         # range of any alignment changes the PCM, not only its length.
         frames = array.array("I", range(size // 4))
@@ -307,10 +309,12 @@ class Origin:
         self.fault_after = fault_after  # first request start eligible for the fault
         self.fault_start = fault_start  # or only a request starting exactly here
         self.handshake_delay = handshake_delay  # seconds a TLS connection waits to be accepted
+        self.head_delay = head_delay  # seconds before a HEAD is answered; math.inf: never
         self.replaced = False
         self.resumed: list[bool] = []  # per TLS request: did the handshake resume a session
         self.peers: list[tuple[str, int]] = []  # per GET: the client end of its connection
         self.heads: list[tuple[str, int]] = []  # the same, per HEAD
+        self.authorizations: list[tuple[str, str | None]] = []  # per request: method, credentials
         self.fault_range = None
         self.pause_started = threading.Event()
         self.pause_window = None
@@ -344,6 +348,15 @@ class Origin:
             def do_HEAD(self):
                 with origin.lock:
                     origin.heads.append(self.client_address)
+                    origin.authorizations.append(("HEAD", self.headers.get("Authorization")))
+                if origin.head_delay == math.inf:
+                    # The handler leaves when the client gives the connection up.
+                    self.close_connection = True
+                    with contextlib.suppress(OSError):
+                        while self.connection.recv(65536):
+                            pass
+                    return
+                time.sleep(origin.head_delay)
                 self.send_response(200)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -366,6 +379,7 @@ class Origin:
                     end = min(end, start + origin.cap)
                 with origin.lock:
                     origin.peers.append(self.client_address)
+                    origin.authorizations.append(("GET", self.headers.get("Authorization")))
                     if origin.tls:
                         origin.resumed.append(self.connection.session_reused)
                     inject = bool(
@@ -1206,7 +1220,8 @@ class CurlTransport(unittest.TestCase):
                 make_certificate(tls)
                 schemes.append(tls)
             for scheme in schemes:
-                options = {"curl-fixed-requests": "1", "curl-parallel-requests": "1"}
+                options = {"curl-fixed-requests": "1", "curl-parallel-requests": "1",
+                           "http-header-fields": "Authorization: Bearer fixture"}
                 if scheme:
                     options |= {"tls-ca-file": tls / "cert.pem", "tls-verify": "yes"}
                 with self.subTest(tls=bool(scheme)), Origin(size=1 << 20, tls=scheme) as origin:
@@ -1222,6 +1237,85 @@ class CurlTransport(unittest.TestCase):
                         player.close()
                     self.assertEqual(len(origin.heads), 1)
                     self.assertEqual(origin.peers[0], origin.heads[0])
+                    # It is sent for a server, before any file is named: the
+                    # headers a load carries stay with the load.
+                    self.assertEqual(set(origin.authorizations),
+                                     {("HEAD", None), ("GET", "Bearer fixture")})
+
+    def test_a_load_waits_for_a_preconnect_no_longer_than_its_setup_took(self):
+        # The preconnect is a request, and an HTTP/1.1 connection is free for
+        # the load only once its reply is in. The load waits for that reply
+        # about as long as the connection took to set up. A server that never
+        # sends one costs it a connection of its own, not the request's limit.
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            make_certificate(tls)
+            options = {"tls-ca-file": tls / "cert.pem", "tls-verify": "yes",
+                       "curl-fixed-requests": "1", "curl-parallel-requests": "1"}
+            # Half a second of setup. The load is named while that runs, or
+            # once the request has gone unanswered for three times as long.
+            for head_delay, late in ((0.3, False), (math.inf, False), (math.inf, True)):
+                fixture = Origin(size=1 << 20, tls=tls, handshake_delay=0.5, head_delay=head_delay)
+                with self.subTest(head_delay=head_delay, late=late), fixture as origin:
+                    player = Player(LIBRARY, **options)
+                    try:
+                        player.command("curl-preconnect", origin.url)
+                        if late:
+                            deadline = time.monotonic() + 10
+                            while not origin.heads and time.monotonic() < deadline:
+                                time.sleep(0.02)
+                            time.sleep(1.5)
+                        result = player.play(origin.url)
+                    finally:
+                        player.close()
+                    self.assertEqual(len(origin.heads), 1)
+                    if head_delay == math.inf:
+                        self.assertNotEqual(origin.peers[0], origin.heads[0])
+                        self.assertLess(result["first-progress-seconds"], 3,
+                                        "the load waited for a reply that never came")
+                    else:
+                        self.assertEqual(origin.peers[0], origin.heads[0],
+                                         "a reply that is on its way is waited for")
+
+    def test_a_refused_preconnect_leaves_the_load_to_fail_for_itself(self):
+        # Nothing listens there. The load that follows is refused as promptly
+        # as one that was never preconnected, and the core then plays from a
+        # server that answers.
+        refusals = []
+        with socket.socket() as unheard, Origin(size=1 << 20) as origin:
+            unheard.bind(("127.0.0.1", 0))
+            dead = f"http://127.0.0.1:{unheard.getsockname()[1]}/fixture.wav"
+            for preconnect in (False, True):
+                player = Player(LIBRARY, **{"curl-fixed-requests": "1",
+                                           "curl-parallel-requests": "1"})
+                try:
+                    if preconnect:
+                        player.command("curl-preconnect", dead)
+                    started = time.monotonic()
+                    with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+                        player.play(dead)
+                    refusals.append(time.monotonic() - started)
+                    if preconnect:
+                        player.play(origin.url)
+                finally:
+                    player.close()
+            self.assertTrue(origin.peers)
+        self.assertLess(refusals[1], refusals[0] + 1)
+
+    def test_a_core_that_loads_without_this_stream_preconnects_nothing(self):
+        # With the stream off, FFmpeg fetches the file over connections of its
+        # own, and one opened here would be a stray request to the server.
+        with Origin(size=1 << 20) as origin:
+            player = Player(LIBRARY, **{"curl-enabled": "no"})
+            try:
+                player.command("curl-preconnect", origin.url)
+                player.play(origin.url)
+            finally:
+                player.close()
+            self.assertTrue(origin.peers, "the file was fetched from this origin")
+            self.assertEqual(origin.heads, [])
 
     def test_a_preconnected_stream_is_timed_as_if_it_had_connected(self):
         # The transport reads a stream's first reply time as including its

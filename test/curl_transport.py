@@ -271,7 +271,7 @@ class Origin:
                  shared=0, serialized=False, reorder=False, fault=None,
                  cap=0, unknown_size=False, contention=False, etag=None,
                  changed=False, pause=None, fault_after=1, fault_start=None, tls=None,
-                 wav=(2, 48000, 16)):
+                 wav=(2, 48000, 16), handshake_delay=0):
         # A frame counter, never periodic: a duplicated, dropped or reordered
         # range of any alignment changes the PCM, not only its length.
         frames = array.array("I", range(size // 4))
@@ -306,6 +306,7 @@ class Origin:
         self.etag, self.changed, self.pause = etag, changed, pause
         self.fault_after = fault_after  # first request start eligible for the fault
         self.fault_start = fault_start  # or only a request starting exactly here
+        self.handshake_delay = handshake_delay  # seconds a TLS connection waits to be accepted
         self.replaced = False
         self.resumed: list[bool] = []  # per TLS request: did the handshake resume a session
         self.peers: list[tuple[str, int]] = []  # per GET: the client end of its connection
@@ -324,6 +325,12 @@ class Origin:
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                if origin.handshake_delay:
+                    time.sleep(origin.handshake_delay)
+                    self.request.do_handshake()
+                super().setup()
 
             def handle(self):
                 try:
@@ -463,7 +470,8 @@ class Origin:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(tls / "cert.pem", tls / "key.pem")
             context.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
-            self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+            self.server.socket = context.wrap_socket(
+                self.server.socket, server_side=True, do_handshake_on_connect=not handshake_delay)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
     def representation(self):
@@ -1214,6 +1222,33 @@ class CurlTransport(unittest.TestCase):
                         player.close()
                     self.assertEqual(len(origin.heads), 1)
                     self.assertEqual(origin.peers[0], origin.heads[0])
+
+    def test_a_preconnected_stream_is_timed_as_if_it_had_connected(self):
+        # The transport reads a stream's first reply time as including its
+        # connection setup: that is what tells a slow origin from a near one.
+        # A stream that finds its connection made must report the same time,
+        # and none of the time the connection then sat idle.
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            make_certificate(tls)
+            with Origin(size=1 << 20, tls=tls, handshake_delay=0.6) as origin:
+                player = Player(LIBRARY, **{"tls-ca-file": tls / "cert.pem", "tls-verify": "yes",
+                                           "curl-fixed-requests": "1", "curl-parallel-requests": "1"})
+                try:
+                    player.command("curl-preconnect", origin.url)
+                    deadline = time.monotonic() + 10
+                    while not origin.heads and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    time.sleep(2)
+                    result = player.play(origin.url)
+                finally:
+                    player.close()
+                self.assertEqual(origin.peers[0], origin.heads[0])
+                ttfb = max(sample["ttfb-ms"] for _, sample in result["samples"])
+                self.assertGreater(ttfb, 600, "the connection's setup is part of the first reply time")
+                self.assertLess(ttfb, 1500, "the idle connection's wait is not")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "opens are counted with inotify")
     def test_one_core_parses_the_ca_file_once(self):

@@ -5893,6 +5893,13 @@ Network
 
     This is a string list option. See `List Options`_ for details.
 
+    With the curl stream, the fields go only to the origin (scheme, host and
+    port) of the URL being played. A redirect from it to another origin is
+    followed without them, and every later request for the file goes straight
+    to the redirect target, so the fields are not sent there either. A later
+    request that is redirected to another origin, after the first one was
+    not, fails instead of sending them.
+
     .. admonition:: Example
 
         ::

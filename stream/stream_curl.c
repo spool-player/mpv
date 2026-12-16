@@ -492,6 +492,10 @@ struct priv {
     struct curl_slist *range_headers; // shared by dynamic handles; owns If-Range
     char *url;
     const struct curl_scheme *scheme;
+    // Requests still carry --http-header-fields: none has left the origin.
+    bool credentialed;
+    char *redirect; // a cross-origin Location the opening request stopped at
+    int redirects;
 
     // Stream parameters
     bool seekable;
@@ -906,6 +910,7 @@ struct cmd {
 };
 
 static void start_request(struct priv *p);
+static struct curl_slist *build_header_list(struct priv *p, bool custom);
 static void on_done(struct priv *p, CURLcode code);
 static void start_dynamic(struct priv *p);
 static void fill_dynamic(struct priv *p);
@@ -3331,6 +3336,64 @@ static bool identity_encoding(CURL *c)
 }
 
 
+// --http-header-fields carry what an application adds for the server it
+// named, such as account tokens, and curl sends them to every redirect
+// target. So a request that carries them stops at a redirect to another
+// origin. Returns the target (talloc'd on p, empty if it is not an absolute
+// http(s) URL) for a Location line of a 3xx leading elsewhere, else NULL.
+static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
+{
+    if (!p->credentialed || !bstr_case_startswith(line, bstr0("Location:")))
+        return NULL;
+    long resp = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &resp);
+    if (resp < 300 || resp >= 400 || resp == 304)
+        return NULL;
+    char *current = NULL;
+    curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &current);
+    char *location = bstrto0(NULL, bstr_strip(bstr_cut(line, 9)));
+    CURLU *u = curl_url();
+    char *resolved = NULL;
+    // A relative Location resolves against the URL that answered with it.
+    if (u && current && location && !curl_url_set(u, CURLUPART_URL, current, 0) &&
+        !curl_url_set(u, CURLUPART_URL, location, 0))
+        curl_url_get(u, CURLUPART_URL, &resolved, 0);
+    curl_url_cleanup(u);
+    talloc_free(location);
+    char origin[512];
+    bool known = resolved && canonical_origin(resolved, origin, sizeof(origin));
+    char *target = NULL;
+    if (!known || strcmp(origin, p->origin) != 0)
+        target = talloc_strdup(p, known ? resolved : "");
+    curl_free(resolved);
+    return target;
+}
+
+// Sends the stream's requests to the redirect target its opening request
+// stopped at, without --http-header-fields. Ranges, retries and reconnects
+// all start there, so none of them carries the fields elsewhere either.
+static bool follow_cross_origin(struct priv *p, char *target)
+{
+    char origin[512];
+    if (!target[0] || !canonical_origin(target, origin, sizeof(origin))) {
+        MP_ERR(p, "Redirect to a URL that is not HTTP(S) refused\n");
+        return false;
+    }
+    if (++p->redirects > p->opts->max_redirects) {
+        MP_ERR(p, "Too many redirects\n");
+        return false;
+    }
+    MP_VERBOSE(p, "Redirected to %s, which gets no http-header-fields\n", origin);
+    struct curl_slist *headers = build_header_list(p, false);
+    curl_easy_setopt(p->curl, CURLOPT_URL, target);
+    curl_easy_setopt(p->curl, CURLOPT_HTTPHEADER, headers);
+    curl_slist_free_all(p->headers);
+    p->headers = headers;
+    p->url = target;
+    p->credentialed = false;
+    return true;
+}
+
 static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
                                       void *userdata)
 {
@@ -3338,6 +3401,13 @@ static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
     struct priv *p = request->ref.p;
     size_t bytes = size * nitems;
     struct bstr line = bstr_strip_linebreaks((bstr){buffer, bytes});
+    char *redirect = cross_origin_location(p, request->curl, line);
+    if (redirect) {
+        MP_WARN(p, "Redirect to another origin refused: the parallel range "
+                   "carries http-header-fields\n");
+        talloc_free(redirect);
+        return 0;
+    }
     if (line.len > 0)
         return bytes;
 
@@ -3628,6 +3698,20 @@ static size_t header_callback(char *buffer, size_t size, size_t nitems, void *us
     struct priv *p = userdata;
     size_t bytes = size * nitems;
     struct bstr line = bstr_strip_linebreaks((bstr){buffer, bytes});
+
+    char *redirect = cross_origin_location(p, p->curl, line);
+    if (redirect) {
+        // The opening request follows it without the fields; a later one
+        // to the same file is refused rather than leak them.
+        if (!p->probed) {
+            p->redirect = redirect;
+        } else {
+            MP_WARN(p, "Redirect to another origin refused: the request "
+                       "carries http-header-fields\n");
+            talloc_free(redirect);
+        }
+        return 0;
+    }
 
     if (p->probed) {
         if (p->scheme->proto == MP_CURL_PROTO_HTTP)
@@ -5014,6 +5098,21 @@ static void on_done(struct priv *p, CURLcode code)
 {
     bool aborted = atomic_load_explicit(&p->aborted, memory_order_relaxed);
 
+    char *redirect = p->redirect;
+    p->redirect = NULL;
+    if (redirect && !aborted) {
+        if (follow_cross_origin(p, redirect)) {
+            start_request(p);
+            return;
+        }
+        // follow_cross_origin() said why the open fails.
+        mp_mutex_lock(&p->mtx);
+        p->probed = true;
+        mp_cond_broadcast(&p->cond);
+        mp_mutex_unlock(&p->mtx);
+        return;
+    }
+
     if (!p->probed && !aborted && downgrade_http(p, &p->primary_ref, code)) {
         start_request(p);
         return;
@@ -5156,7 +5255,7 @@ static void on_cancel(void *ctx)
 
 // Configuration and initial setup
 
-static struct curl_slist *build_header_list(struct priv *p)
+static struct curl_slist *build_header_list(struct priv *p, bool custom)
 {
     struct curl_slist *list = NULL;
     if (p->net_opts->referrer && p->net_opts->referrer[0]) {
@@ -5164,7 +5263,7 @@ static struct curl_slist *build_header_list(struct priv *p)
         list = curl_slist_append(list, h);
         talloc_free(h);
     }
-    if (p->net_opts->http_header_fields) {
+    if (custom && p->net_opts->http_header_fields) {
         for (int i = 0; p->net_opts->http_header_fields[i]; i++)
             list = curl_slist_append(list, p->net_opts->http_header_fields[i]);
     }
@@ -5510,7 +5609,9 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
         return STREAM_NO_MATCH;
     }
 
-    p->headers = build_header_list(p);
+    p->headers = build_header_list(p, true);
+    p->credentialed = p->net_opts->http_header_fields &&
+                      p->net_opts->http_header_fields[0];
     p->primary_ref = (struct curl_handle_ref) {
         .kind = CURL_HANDLE_PRIMARY,
         .p = p,

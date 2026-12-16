@@ -315,6 +315,8 @@ class Origin:
         self.peers: list[tuple[str, int]] = []  # per GET: the client end of its connection
         self.heads: list[tuple[str, int]] = []  # the same, per HEAD
         self.authorizations: list[tuple[str, str | None]] = []  # per request: method, credentials
+        self.redirects: dict[str, str] = {}  # request path: the Location a GET of it answers
+        self.tokens: list[tuple[str, str | None]] = []  # per GET: redirect or media, X-Fixture-Token
         self.fault_range = None
         self.pause_started = threading.Event()
         self.pause_window = None
@@ -362,6 +364,16 @@ class Origin:
                 self.end_headers()
 
             def do_GET(self):
+                location = origin.redirects.get(self.path)
+                with origin.lock:
+                    origin.tokens.append(
+                        ("redirect" if location else "media", self.headers.get("X-Fixture-Token")))
+                if location:
+                    self.send_response(302)
+                    self.send_header("Location", location)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
                 start = int(match[1]) if match else 0
                 end = min(
@@ -1241,6 +1253,31 @@ class CurlTransport(unittest.TestCase):
                     # headers a load carries stay with the load.
                     self.assertEqual(set(origin.authorizations),
                                      {("HEAD", None), ("GET", "Bearer fixture")})
+
+    def test_a_redirect_to_another_origin_gets_no_custom_headers(self):
+        # http-header-fields carry what the app adds for the server it named,
+        # such as account tokens. A redirect within that origin keeps them. One
+        # to another origin gets none, on the first request or on any range,
+        # retry or reconnect after it, which all go straight to the target.
+        options = {"http-header-fields": "X-Fixture-Token: secret"}
+        with Origin(size=1 << 20) as entry, Origin(etag='"v1"') as media:
+            entry.redirects = {"/fixture.wav": "/moved.wav", "/moved.wav": media.url}
+            player = Player(LIBRARY, **options)
+            try:
+                player.play(entry.url)
+            finally:
+                player.close()
+        self.assertGreater(len(media.requests), 1)
+        self.assertEqual(set(media.tokens), {("media", None)})
+        self.assertEqual(entry.tokens, [("redirect", "secret")] * 2)
+        with Origin(size=1 << 20) as entry:
+            entry.redirects = {"/fixture.wav": "/moved.wav"}
+            player = Player(LIBRARY, **options)
+            try:
+                player.play(entry.url)
+            finally:
+                player.close()
+        self.assertEqual(set(entry.tokens), {("redirect", "secret"), ("media", "secret")})
 
     def test_a_load_waits_for_a_preconnect_no_longer_than_its_setup_took(self):
         # The preconnect is a request, and an HTTP/1.1 connection is free for

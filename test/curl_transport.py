@@ -1516,6 +1516,22 @@ class CurlTransport(unittest.TestCase):
                     f"requests={origin.requests[:20]}",
                 )
 
+    def test_parallel_ranges_start_while_a_load_finishes_opening(self):
+        # The reply's headers wake the loading thread and start the parallel
+        # ranges on the curl thread, so both run at once on one stream. With
+        # tls-ca-file set, every range expands that path. They once shared
+        # an allocation tree there, which has no lock, and libmpv aborted.
+        # The window is tiny: a ThreadSanitizer libmpv sees it on any load.
+        with tempfile.NamedTemporaryFile() as ca, \
+                Origin(size=1 << 20, latency=0, per_lane=0, etag='"v1"') as origin:
+            player = Player(LIBRARY, **{"tls-ca-file": ca.name, "curl-parallel-requests": "8"})
+            try:
+                for _ in range(20):
+                    player.play(origin.url)
+            finally:
+                player.close()
+        self.assertGreater(len(origin.requests), 20)
+
     def test_stalled_transfer_is_retried_after_network_timeout(self):
         with (
             Origin(size=2 << 20, fault="stall") as origin,

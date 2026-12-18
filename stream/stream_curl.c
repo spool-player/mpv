@@ -492,7 +492,7 @@ struct priv {
     struct curl_slist *range_headers; // shared by dynamic handles; owns If-Range
     char *url;
     const struct curl_scheme *scheme;
-    // Requests still carry --http-header-fields: none has left the origin.
+    // Requests still carry --http-header-fields or --referrer.
     bool credentialed;
     char *redirect; // a cross-origin Location the opening request stopped at
     int redirects;
@@ -796,9 +796,13 @@ static bool native_ca_store_helps(void)
 // Everything libcurl compares before it lets a transfer use a connection
 // another one opened: the proxy and the whole TLS configuration. A preconnect
 // sets exactly what the stream after it will, or its connection goes unused.
-static void apply_connection_identity(CURL *c, void *ta_parent, struct mpv_global *global,
+static void apply_connection_identity(CURL *c, struct mpv_global *global,
                                       struct mp_network_opts *net, int hw_aes)
 {
+    // libcurl copies the strings. Never allocate on a stream here: talloc has
+    // no locks, and while the curl thread sets up a stream's ranges, the
+    // thread that opened it still allocates on the parent of its priv.
+    void *tmp = talloc_new(NULL);
     if (hw_aes == 0)
         curl_easy_setopt(c, CURLOPT_TLS13_CIPHERS,
             "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384");
@@ -812,17 +816,18 @@ static void apply_connection_identity(CURL *c, void *ta_parent, struct mpv_globa
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, net->tls_verify ? 1L : 0L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, net->tls_verify ? 2L : 0L);
     if (net->tls_ca_file) {
-        char *path = mp_get_user_path(ta_parent, global, net->tls_ca_file);
+        char *path = mp_get_user_path(tmp, global, net->tls_ca_file);
         curl_easy_setopt(c, CURLOPT_CAINFO, path);
     }
     if (net->tls_cert_file) {
-        char *path = mp_get_user_path(ta_parent, global, net->tls_cert_file);
+        char *path = mp_get_user_path(tmp, global, net->tls_cert_file);
         curl_easy_setopt(c, CURLOPT_SSLCERT, path);
     }
     if (net->tls_key_file) {
-        char *path = mp_get_user_path(ta_parent, global, net->tls_key_file);
+        char *path = mp_get_user_path(tmp, global, net->tls_key_file);
         curl_easy_setopt(c, CURLOPT_SSLKEY, path);
     }
+    talloc_free(tmp);
 }
 
 // The version a transfer to an origin starts with when nothing about its
@@ -3050,7 +3055,7 @@ static void start_preconnect(void *arg)
                      (long)(MPMIN(opts->connect_timeout, 10) * 1000));
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 5L);
-    apply_connection_identity(c, pre, call->global, net, ctx->hw_aes);
+    apply_connection_identity(c, call->global, net, ctx->hw_aes);
 #if HAVE_SOCKET_PROBES
     curl_easy_setopt(c, CURLOPT_OPENSOCKETFUNCTION, open_preconnect_socket_cb);
     curl_easy_setopt(c, CURLOPT_OPENSOCKETDATA, ctx);
@@ -3336,14 +3341,19 @@ static bool identity_encoding(CURL *c)
 }
 
 
-// --http-header-fields carry what an application adds for the server it
-// named, such as account tokens, and curl sends them to every redirect
+// --http-header-fields and --referrer can carry account tokens, and
+// curl sends these explicit headers to every redirect
 // target. So a request that carries them stops at a redirect to another
-// origin. Returns the target (talloc'd on p, empty if it is not an absolute
-// http(s) URL) for a Location line of a 3xx leading elsewhere, else NULL.
+// origin. Returns the target (empty if it is not an absolute http(s) URL) for
+// a Location line of a 3xx leading elsewhere, else NULL. The caller frees it:
+// like all the curl thread allocates, it has no parent another thread touches.
 static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
 {
-    if (!p->credentialed || !bstr_case_startswith(line, bstr0("Location:")))
+    // Once stripped, keep tracking the opening chain so ranges start
+    // at the final origin and use its protocol policy.
+    if (!p->credentialed && (!p->redirects || p->probed))
+        return NULL;
+    if (!bstr_case_startswith(line, bstr0("Location:")))
         return NULL;
     long resp = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &resp);
@@ -3364,14 +3374,15 @@ static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
     bool known = resolved && canonical_origin(resolved, origin, sizeof(origin));
     char *target = NULL;
     if (!known || strcmp(origin, p->origin) != 0)
-        target = talloc_strdup(p, known ? resolved : "");
+        target = talloc_strdup(NULL, known ? resolved : "");
     curl_free(resolved);
     return target;
 }
 
 // Sends the stream's requests to the redirect target its opening request
-// stopped at, without --http-header-fields. Ranges, retries and reconnects
+// stopped at, without origin-specific headers. Ranges, retries and reconnects
 // all start there, so none of them carries the fields elsewhere either.
+// Takes ownership of target if it succeeds.
 static bool follow_cross_origin(struct priv *p, char *target)
 {
     char origin[512];
@@ -3383,13 +3394,16 @@ static bool follow_cross_origin(struct priv *p, char *target)
         MP_ERR(p, "Too many redirects\n");
         return false;
     }
-    MP_VERBOSE(p, "Redirected to %s, which gets no http-header-fields\n", origin);
+    MP_VERBOSE(p, "Redirected to %s, which gets no origin-specific headers\n", origin);
     struct curl_slist *headers = build_header_list(p, false);
     curl_easy_setopt(p->curl, CURLOPT_URL, target);
     curl_easy_setopt(p->curl, CURLOPT_HTTPHEADER, headers);
     curl_slist_free_all(p->headers);
     p->headers = headers;
+    talloc_free(p->url);
     p->url = target;
+    snprintf(p->origin, sizeof(p->origin), "%s", origin);
+    p->http_limit = 0;
     p->credentialed = false;
     return true;
 }
@@ -3404,7 +3418,7 @@ static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
     char *redirect = cross_origin_location(p, request->curl, line);
     if (redirect) {
         MP_WARN(p, "Redirect to another origin refused: the parallel range "
-                   "carries http-header-fields\n");
+                   "carries origin-specific headers\n");
         talloc_free(redirect);
         return 0;
     }
@@ -3707,7 +3721,7 @@ static size_t header_callback(char *buffer, size_t size, size_t nitems, void *us
             p->redirect = redirect;
         } else {
             MP_WARN(p, "Redirect to another origin refused: the request "
-                       "carries http-header-fields\n");
+                       "carries origin-specific headers\n");
             talloc_free(redirect);
         }
         return 0;
@@ -5106,12 +5120,14 @@ static void on_done(struct priv *p, CURLcode code)
             return;
         }
         // follow_cross_origin() said why the open fails.
+        talloc_free(redirect);
         mp_mutex_lock(&p->mtx);
         p->probed = true;
         mp_cond_broadcast(&p->cond);
         mp_mutex_unlock(&p->mtx);
         return;
     }
+    talloc_free(redirect);
 
     if (!p->probed && !aborted && downgrade_http(p, &p->primary_ref, code)) {
         start_request(p);
@@ -5258,7 +5274,7 @@ static void on_cancel(void *ctx)
 static struct curl_slist *build_header_list(struct priv *p, bool custom)
 {
     struct curl_slist *list = NULL;
-    if (p->net_opts->referrer && p->net_opts->referrer[0]) {
+    if (custom && p->net_opts->referrer && p->net_opts->referrer[0]) {
         char *h = talloc_asprintf(NULL, "Referer: %s", p->net_opts->referrer);
         list = curl_slist_append(list, h);
         talloc_free(h);
@@ -5307,7 +5323,7 @@ static void setup_curl(struct priv *p, CURL *c)
                          (long)MPMAX(1, ceil(p->net_opts->timeout)));
     }
 
-    apply_connection_identity(c, p, p->global, p->net_opts, p->ctx->hw_aes);
+    apply_connection_identity(c, p->global, p->net_opts, p->ctx->hw_aes);
 
     if (p->net_opts->cookies_enabled) {
         curl_easy_setopt(c, CURLOPT_COOKIEFILE, "");
@@ -5522,6 +5538,8 @@ static void priv_destructor(void *ptr)
     if (p->headers)
         curl_slist_free_all(p->headers);
     unregister_curl_stream(p);
+    talloc_free(p->url);
+    talloc_free(p->redirect);
     talloc_free(p->probe_mime_type);
     talloc_free(p->probe_effective_url);
     talloc_free(p->server_filename);
@@ -5572,7 +5590,7 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     p->receive_bytes = opts->receive_bytes;
     p->http_mode = opts->http_mode;
     p->net_opts = mp_get_config_group(p, s->global, &mp_network_conf);
-    p->url = talloc_strdup(p, s->url);
+    p->url = talloc_strdup(NULL, s->url);
     p->scheme = curl_scheme_lookup(bstr0(p->url));
     canonical_origin(p->url, p->origin, sizeof(p->origin));
     // Only supported URLs are supposed to reach here.
@@ -5610,8 +5628,8 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     }
 
     p->headers = build_header_list(p, true);
-    p->credentialed = p->net_opts->http_header_fields &&
-                      p->net_opts->http_header_fields[0];
+    p->credentialed = (p->net_opts->referrer && p->net_opts->referrer[0]) ||
+                      (p->net_opts->http_header_fields && p->net_opts->http_header_fields[0]);
     p->primary_ref = (struct curl_handle_ref) {
         .kind = CURL_HANDLE_PRIMARY,
         .p = p,

@@ -1322,11 +1322,8 @@ class CurlTransport(unittest.TestCase):
             entry.redirect_ranges = media.url
             player = Player(LIBRARY, referrer=entry.url)
             try:
-                # The player may reach EOF on a truncated response.
-                try:
-                    player.play(entry.url, timeout=10)
-                except AssertionError as error:
-                    self.assertNotIn("did not reach EOF", str(error))
+                with self.assertRaisesRegex(AssertionError, "reason=4, error="):
+                    player.play(entry.url, timeout=20)
             finally:
                 player.close()
         self.assertIn(("redirect", None), entry.tokens)

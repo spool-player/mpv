@@ -316,6 +316,9 @@ class Origin:
         self.heads: list[tuple[str, int]] = []  # the same, per HEAD
         self.authorizations: list[tuple[str, str | None]] = []  # per request: method, credentials
         self.redirects: dict[str, str] = {}  # request path: the Location a GET of it answers
+        self.redirect_status = 302
+        self.redirect_ranges = None
+        self.referrers = []
         self.tokens: list[tuple[str, str | None]] = []  # per GET: redirect or media, X-Fixture-Token
         self.fault_range = None
         self.pause_started = threading.Event()
@@ -366,10 +369,13 @@ class Origin:
             def do_GET(self):
                 location = origin.redirects.get(self.path)
                 with origin.lock:
+                    if origin.requests and origin.redirect_ranges:
+                        location = origin.redirect_ranges
+                    origin.referrers.append(self.headers.get("Referer"))
                     origin.tokens.append(
                         ("redirect" if location else "media", self.headers.get("X-Fixture-Token")))
                 if location:
-                    self.send_response(302)
+                    self.send_response(origin.redirect_status)
                     self.send_header("Location", location)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
@@ -1278,6 +1284,53 @@ class CurlTransport(unittest.TestCase):
             finally:
                 player.close()
         self.assertEqual(set(entry.tokens), {("redirect", "secret"), ("media", "secret")})
+
+    def test_redirect_strips_referrer(self):
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status), Origin(size=1 << 20) as entry, Origin(size=1 << 20) as media:
+                entry.redirect_status = status
+                target = media.url.removeprefix("http:") if status == 307 else media.url
+                entry.redirects = {"/fixture.wav": target}
+                referrer = entry.url + "?key=fixture"
+                options = {"referrer": referrer}
+                if status != 302:
+                    options["http-header-fields"] = "X-Fixture-Token: secret"
+                player = Player(LIBRARY, **options)
+                try:
+                    player.play(entry.url)
+                finally:
+                    player.close()
+                self.assertEqual(entry.referrers, [referrer])
+                self.assertEqual(set(media.referrers), {None})
+                self.assertEqual(set(media.tokens), {("media", None)})
+
+    def test_redirect_chain_ranges_start_at_final_origin(self):
+        with Origin(size=1 << 20) as entry, Origin(size=1 << 20) as relay, Origin(etag='"v1"') as media:
+            entry.redirects = {"/fixture.wav": relay.url}
+            relay.redirects = {"/fixture.wav": "/moved.wav", "/moved.wav": media.url}
+            player = Player(LIBRARY, referrer=entry.url)
+            try:
+                player.play(entry.url)
+            finally:
+                player.close()
+        self.assertGreater(len(media.requests), 1)
+        self.assertEqual(relay.referrers, [None, None])
+        self.assertEqual(set(media.referrers), {None})
+
+    def test_redirect_after_probe_refuses_credentialed_ranges(self):
+        with Origin(etag='"v1"') as entry, Origin(size=1 << 20) as media:
+            entry.redirect_ranges = media.url
+            player = Player(LIBRARY, referrer=entry.url)
+            try:
+                # The player may reach EOF on a truncated response.
+                try:
+                    player.play(entry.url, timeout=10)
+                except AssertionError as error:
+                    self.assertNotIn("did not reach EOF", str(error))
+            finally:
+                player.close()
+        self.assertIn(("redirect", None), entry.tokens)
+        self.assertEqual(media.referrers, [])
 
     def test_a_load_waits_for_a_preconnect_no_longer_than_its_setup_took(self):
         # The preconnect is a request, and an HTTP/1.1 connection is free for

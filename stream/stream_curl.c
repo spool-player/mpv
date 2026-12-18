@@ -492,7 +492,7 @@ struct priv {
     struct curl_slist *range_headers; // shared by dynamic handles; owns If-Range
     char *url;
     const struct curl_scheme *scheme;
-    // Requests still carry --http-header-fields: none has left the origin.
+    // Requests still carry --http-header-fields or --referrer.
     bool credentialed;
     char *redirect; // a cross-origin Location the opening request stopped at
     int redirects;
@@ -3336,14 +3336,18 @@ static bool identity_encoding(CURL *c)
 }
 
 
-// --http-header-fields carry what an application adds for the server it
-// named, such as account tokens, and curl sends them to every redirect
+// --http-header-fields and --referrer can carry account tokens, and
+// curl sends these explicit headers to every redirect
 // target. So a request that carries them stops at a redirect to another
 // origin. Returns the target (talloc'd on p, empty if it is not an absolute
 // http(s) URL) for a Location line of a 3xx leading elsewhere, else NULL.
 static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
 {
-    if (!p->credentialed || !bstr_case_startswith(line, bstr0("Location:")))
+    // Once stripped, keep tracking the opening chain so ranges start
+    // at the final origin and use its protocol policy.
+    if (!p->credentialed && (!p->redirects || p->probed))
+        return NULL;
+    if (!bstr_case_startswith(line, bstr0("Location:")))
         return NULL;
     long resp = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &resp);
@@ -3370,7 +3374,7 @@ static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
 }
 
 // Sends the stream's requests to the redirect target its opening request
-// stopped at, without --http-header-fields. Ranges, retries and reconnects
+// stopped at, without origin-specific headers. Ranges, retries and reconnects
 // all start there, so none of them carries the fields elsewhere either.
 static bool follow_cross_origin(struct priv *p, char *target)
 {
@@ -3383,13 +3387,15 @@ static bool follow_cross_origin(struct priv *p, char *target)
         MP_ERR(p, "Too many redirects\n");
         return false;
     }
-    MP_VERBOSE(p, "Redirected to %s, which gets no http-header-fields\n", origin);
+    MP_VERBOSE(p, "Redirected to %s, which gets no origin-specific headers\n", origin);
     struct curl_slist *headers = build_header_list(p, false);
     curl_easy_setopt(p->curl, CURLOPT_URL, target);
     curl_easy_setopt(p->curl, CURLOPT_HTTPHEADER, headers);
     curl_slist_free_all(p->headers);
     p->headers = headers;
     p->url = target;
+    snprintf(p->origin, sizeof(p->origin), "%s", origin);
+    p->http_limit = 0;
     p->credentialed = false;
     return true;
 }
@@ -3404,7 +3410,7 @@ static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
     char *redirect = cross_origin_location(p, request->curl, line);
     if (redirect) {
         MP_WARN(p, "Redirect to another origin refused: the parallel range "
-                   "carries http-header-fields\n");
+                   "carries origin-specific headers\n");
         talloc_free(redirect);
         return 0;
     }
@@ -3707,7 +3713,7 @@ static size_t header_callback(char *buffer, size_t size, size_t nitems, void *us
             p->redirect = redirect;
         } else {
             MP_WARN(p, "Redirect to another origin refused: the request "
-                       "carries http-header-fields\n");
+                       "carries origin-specific headers\n");
             talloc_free(redirect);
         }
         return 0;
@@ -5258,7 +5264,7 @@ static void on_cancel(void *ctx)
 static struct curl_slist *build_header_list(struct priv *p, bool custom)
 {
     struct curl_slist *list = NULL;
-    if (p->net_opts->referrer && p->net_opts->referrer[0]) {
+    if (custom && p->net_opts->referrer && p->net_opts->referrer[0]) {
         char *h = talloc_asprintf(NULL, "Referer: %s", p->net_opts->referrer);
         list = curl_slist_append(list, h);
         talloc_free(h);
@@ -5610,8 +5616,8 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     }
 
     p->headers = build_header_list(p, true);
-    p->credentialed = p->net_opts->http_header_fields &&
-                      p->net_opts->http_header_fields[0];
+    p->credentialed = (p->net_opts->referrer && p->net_opts->referrer[0]) ||
+                      (p->net_opts->http_header_fields && p->net_opts->http_header_fields[0]);
     p->primary_ref = (struct curl_handle_ref) {
         .kind = CURL_HANDLE_PRIMARY,
         .p = p,

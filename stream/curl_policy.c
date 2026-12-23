@@ -149,6 +149,10 @@ struct mp_curl_policy_decision mp_curl_window_candidate(const struct mp_curl_win
         return denied(result, MP_CURL_REASON_UNSUPPORTED);
     if (result.requested_bytes > i->manual_ceiling_bytes)
         return denied(result, MP_CURL_REASON_RECEIVE_CLAMP);
+    // A manual lock cannot raise the ceiling if even its doubled kernel
+    // accounting fits inside the autotuning budget.
+    if (result.requested_bytes * 2 <= i->autotune_ceiling_bytes)
+        return denied(result, MP_CURL_REASON_AUTOTUNE);
     bool short_range = i->range_bytes > 0 && (double)i->range_bytes < 8 * bdp;
     if (i->windows && !i->slow_connection_ramp)
         return denied(result, MP_CURL_REASON_AUTOTUNE);

@@ -102,6 +102,8 @@ struct mp_curl_connection_metrics {
     int64_t receive_requested;
     int receive_status; // 0 untouched, 1 applied, 2 clamped, 3 denied
     int64_t receive_buffer, receive_window; // -1 unavailable
+    int64_t unread_bytes, tcp_bytes_received, tcp_out_of_order; // -1 unavailable
+    int idle_reason; // 0 active, 1 awaiting body, 2 gap, 3 full ring, 4 warm
     double rtt_ms; // -1 unavailable
 };
 

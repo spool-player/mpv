@@ -1868,6 +1868,10 @@ static int mp_property_curl_transport_metrics(void *ctx,
         node_map_add_flag(entry, "socket-receive-buffer-available", connection->receive_buffer >= 0);
         node_map_add_int64(entry, "receive-window-bytes", connection->receive_window);
         node_map_add_flag(entry, "receive-window-available", connection->receive_window >= 0);
+        node_map_add_int64(entry, "unread-bytes", connection->unread_bytes);
+        node_map_add_int64(entry, "tcp-bytes-received", connection->tcp_bytes_received);
+        node_map_add_int64(entry, "tcp-out-of-order-packets", connection->tcp_out_of_order);
+        node_map_add_int64(entry, "idle-reason", connection->idle_reason);
         node_map_add_double(entry, "tcp-rtt-ms", connection->rtt_ms);
         node_map_add_flag(entry, "tcp-rtt-available", connection->rtt_ms >= 0);
         node_map_add_flag(entry, "http-version-available", connection->http_version != 0);

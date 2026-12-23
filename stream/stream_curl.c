@@ -254,17 +254,17 @@ struct curl_ctx {
     // Set when libcurl cannot be used anymore.
     const char *error;
     atomic_bool failed;
-    atomic_int active_requests;
-    atomic_int peak_active_requests;
+    int active_requests;
+    int peak_active_requests;
     atomic_int active_streams;
     atomic_int peak_active_streams;
     atomic_int requests_per_stream;
     atomic_int_fast64_t range_bytes;
     atomic_int_fast64_t ring_bytes;
-    atomic_uint_fast64_t started_requests;
-    atomic_uint_fast64_t finished_requests;
-    atomic_uint_fast64_t failed_requests;
-    atomic_uint_fast64_t retry_attempts;
+    uint64_t started_requests;
+    uint64_t finished_requests;
+    uint64_t failed_requests;
+    uint64_t retry_attempts;
     struct curl_rate traffic;
     int64_t thread_started_ns;
     int64_t thread_cpu_started_ns;
@@ -321,7 +321,7 @@ struct curl_ctx {
     int64_t reorder_bytes, peak_reorder_bytes;
     // Worker wake-up lateness past its own deadline; recent is since the
     // last metrics snapshot. Both owned by the curl thread.
-    atomic_int_fast64_t recent_lateness_ns;
+    int64_t recent_lateness_ns;
     int64_t peak_lateness_ns;
     // 0 then power-of-two microsecond upper bounds; no allocation/sorting.
     uint64_t lateness_bins[32], lateness_samples;
@@ -375,7 +375,6 @@ struct curl_handle_ref {
     bool requested_h3;
     bool fresh_connection;
     int64_t last_progress_ns;
-    bool foreign; // other traffic shared the link during the measurement
     uint64_t pause_serial;
     uint64_t generation;
 };
@@ -912,7 +911,6 @@ static void start_dynamic(struct priv *p);
 static void fill_dynamic(struct priv *p);
 static void open_queue(struct priv *p);
 static void apply_playback_state(struct curl_ctx *ctx);
-static bool foreign_traffic(struct curl_ctx *ctx);
 static void stop_dynamic(struct priv *p);
 static void on_dynamic_done(struct dynamic_request *request, CURLcode code);
 static void fallback_dynamic(struct priv *p);
@@ -1152,7 +1150,6 @@ static void begin_measurement(struct curl_handle_ref *ref)
         !strncmp(p->url, "https://", 8);
     ref->blocked = false;
     ref->measuring = true;
-    ref->foreign = foreign_traffic(p->ctx);
     ref->pause_serial = p->ctx->pause_serial;
     ref->generation = p->generation;
     rate_start(&p->ctx->traffic, now);
@@ -1177,8 +1174,7 @@ static void end_measurement(struct curl_handle_ref *ref, bool succeeded)
     rate_stop(&ctx->lanes[ref->lane], now);
     // Capacity includes setup, TTFB and server stalls, but a deliberately
     // paused request is not evidence of low server capacity.
-    ref->foreign |= foreign_traffic(ctx);
-    if (succeeded && !ref->blocked && !ref->foreign && !ctx->playback_paused &&
+    if (succeeded && !ref->blocked && !ctx->background_network && !ctx->playback_paused &&
         ref->pause_serial == ctx->pause_serial &&
         ref->generation == p->generation &&
         ref->received && now > ref->started_ns)
@@ -1199,7 +1195,7 @@ static void end_measurement(struct curl_handle_ref *ref, bool succeeded)
         }
         p->phase_completed++;
     } else if (ref->generation == p->generation &&
-               !(succeeded && ref->blocked && !ref->foreign))
+               !(succeeded && ref->blocked && !ctx->background_network))
     {
         // Requests left over from before a phase change finish unmeasured;
         // only this phase's own requests can disqualify it. One that waited
@@ -1237,17 +1233,6 @@ static int64_t record_received_bytes(struct curl_handle_ref *ref, size_t bytes)
 
 static void setup_curl(struct priv *p, CURL *curl);
 
-// Transfers of every core in the process. Another core's traffic shares the
-// link, so capacity measured meanwhile is not this core's alone.
-static atomic_int process_transfers;
-
-static bool foreign_traffic(struct curl_ctx *ctx)
-{
-    return ctx->background_network ||
-           atomic_load_explicit(&process_transfers, memory_order_relaxed) >
-               atomic_load_explicit(&ctx->active_requests, memory_order_relaxed);
-}
-
 static CURLMcode add_curl_handle(struct curl_ctx *ctx, CURL *handle)
 {
     // Attached here, on the curl thread, while the handle is idle: streams
@@ -1268,17 +1253,9 @@ static CURLMcode add_curl_handle(struct curl_ctx *ctx, CURL *handle)
     ref->next = ctx->handles;
     ctx->handles = ref;
 
-    atomic_fetch_add_explicit(&process_transfers, 1, memory_order_relaxed);
-    int active = atomic_fetch_add_explicit(&ctx->active_requests, 1,
-                                            memory_order_relaxed) + 1;
-    atomic_fetch_add_explicit(&ctx->started_requests, 1, memory_order_relaxed);
-    int peak = atomic_load_explicit(&ctx->peak_active_requests,
-                                    memory_order_relaxed);
-    while (active > peak &&
-           !atomic_compare_exchange_weak_explicit(
-               &ctx->peak_active_requests, &peak, active,
-               memory_order_relaxed, memory_order_relaxed))
-    {}
+    ctx->started_requests++;
+    ctx->active_requests++;
+    ctx->peak_active_requests = MPMAX(ctx->peak_active_requests, ctx->active_requests);
     return CURLM_OK;
 }
 
@@ -1293,20 +1270,17 @@ static CURLMcode remove_curl_handle(struct curl_ctx *ctx, CURL *handle)
             link = &(*link)->next;
         mp_assert(*link);
         *link = (*link)->next;
-        int previous = atomic_fetch_sub_explicit(&ctx->active_requests, 1,
-                                                  memory_order_relaxed);
-        mp_assert(previous > 0);
-        atomic_fetch_sub_explicit(&process_transfers, 1, memory_order_relaxed);
+        mp_assert(ctx->active_requests > 0);
+        ctx->active_requests--;
     }
     return result;
 }
 
 static void finish_curl_request(struct curl_ctx *ctx, bool succeeded)
 {
-    atomic_fetch_add_explicit(&ctx->finished_requests, 1, memory_order_relaxed);
+    ctx->finished_requests++;
     if (!succeeded)
-        atomic_fetch_add_explicit(&ctx->failed_requests, 1,
-                                  memory_order_relaxed);
+        ctx->failed_requests++;
 }
 
 // Caller holds state_lock. Retiring an identity preserves lifetime CPU while
@@ -2532,10 +2506,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
             ctx->lateness_bins[bucket]++;
             ctx->lateness_samples++;
             ctx->lateness_window_max_ns = MPMAX(ctx->lateness_window_max_ns, late);
-            atomic_store_explicit(&ctx->recent_lateness_ns,
-                MPMAX(late, atomic_load_explicit(&ctx->recent_lateness_ns,
-                                                 memory_order_relaxed)),
-                memory_order_relaxed);
+            ctx->recent_lateness_ns = MPMAX(late, ctx->recent_lateness_ns);
             if (late > ctx->peak_lateness_ns)
                 ctx->peak_lateness_ns = late;
         }
@@ -2677,17 +2648,17 @@ static void read_metrics(void *arg)
         .reserved_socket_bytes = ctx->budget.sockets,
         .desired_extra_bytes = ctx->budget.desired_extra,
         .committed_extra_bytes = mp_curl_budget_committed(&ctx->budget),
-        .active_requests = atomic_load_explicit(&ctx->active_requests, memory_order_relaxed),
-        .peak_active_requests = atomic_load_explicit(&ctx->peak_active_requests, memory_order_relaxed),
+        .active_requests = ctx->active_requests,
+        .peak_active_requests = ctx->peak_active_requests,
         .active_streams = atomic_load_explicit(&ctx->active_streams, memory_order_relaxed),
         .peak_active_streams = atomic_load_explicit(&ctx->peak_active_streams, memory_order_relaxed),
         .requests_per_stream = atomic_load_explicit(&ctx->requests_per_stream, memory_order_relaxed),
         .range_bytes = atomic_load_explicit(&ctx->range_bytes, memory_order_relaxed),
         .ring_bytes = atomic_load_explicit(&ctx->ring_bytes, memory_order_relaxed),
-        .started_requests = atomic_load_explicit(&ctx->started_requests, memory_order_relaxed),
-        .finished_requests = atomic_load_explicit(&ctx->finished_requests, memory_order_relaxed),
-        .failed_requests = atomic_load_explicit(&ctx->failed_requests, memory_order_relaxed),
-        .retry_attempts = atomic_load_explicit(&ctx->retry_attempts, memory_order_relaxed),
+        .started_requests = ctx->started_requests,
+        .finished_requests = ctx->finished_requests,
+        .failed_requests = ctx->failed_requests,
+        .retry_attempts = ctx->retry_attempts,
         .received_bytes = ctx->traffic.bytes,
         .average_received_bytes_per_second = elapsed > 0 ? ctx->traffic.bytes / elapsed : 0,
         .peak_received_bytes_per_second = ctx->traffic.peak,
@@ -2722,7 +2693,7 @@ static void read_metrics(void *arg)
         .playback_buffer_seconds = ctx->buffer_seconds,
         .playback_demand_bitrate = MPMAX(0, ctx->media_bitrate),
         .playback_user_paused = ctx->playback_paused,
-        .recent_lateness_ms = atomic_exchange_explicit(&ctx->recent_lateness_ns, 0, memory_order_relaxed) / 1e6,
+        .recent_lateness_ms = ctx->recent_lateness_ns / 1e6,
         .peak_lateness_ms = ctx->peak_lateness_ns / 1e6,
         .lateness_p50_ms = ctx->lateness_p50_ms,
         .lateness_p99_ms = ctx->lateness_p99_ms,
@@ -2747,6 +2718,7 @@ static void read_metrics(void *arg)
     snapshot_origins(metrics, now);
     read_socket_metrics(ctx, metrics);
     read_connections(ctx, metrics);
+    ctx->recent_lateness_ns = 0;
     memcpy(metrics->protocols, ctx->protocol_metrics, sizeof(metrics->protocols));
     for (int n = 0; n < 3; n++) {
         metrics->protocols[n].http_version = n == 0 ? 11 : n == 1 ? 20 : 30;
@@ -2877,6 +2849,8 @@ static double declared_demand(const struct mp_curl_control *c)
     return 0;
 }
 
+// Only the host knows when unrelated traffic should invalidate a sample.
+// Another core may be paused with a full ring, or on a different link.
 static void set_background_network(struct curl_ctx *ctx, bool active)
 {
     if (ctx->background_network != active)
@@ -3958,7 +3932,7 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
         .buffer_valid = ctx->state_updates && isfinite(ctx->playback_state.buffer_seconds) && ctx->playback_state.buffer_seconds >= 0,
         .paused = ctx->playback_paused, .seeking = ctx->playback_seeking,
         .underrun = ctx->playback_state.underrun, .eof = ctx->playback_state.eof,
-        .foreign = foreign_traffic(ctx), .explore = p->opts->explore,
+        .foreign = ctx->background_network, .explore = p->opts->explore,
         .worker_cpu = ctx->worker_cpu, .worker_cpu_available = ctx->worker_cpu_available,
         .network_wait_available = p->phase_wall_ns && now > p->phase_wall_ns,
         .network_wait_ratio = MP_TIME_NS_TO_S(ctx->poll_ns - p->phase_poll_ns) / wall,
@@ -4444,7 +4418,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     p->last_reason = 3;
     if (request->ref.http_version >= 20)
         downgrade_http(p, &request->ref, CURLE_OPERATION_TIMEDOUT);
-    atomic_fetch_add_explicit(&p->ctx->retry_attempts, 1, memory_order_relaxed);
+    p->ctx->retry_attempts++;
     start_range_transfer(request, head);
 }
 
@@ -5042,8 +5016,7 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
          range->retry_count < p->opts->max_retries));
     if (recoverable) {
         range->retry_count++;
-        atomic_fetch_add_explicit(&p->ctx->retry_attempts, 1,
-                                  memory_order_relaxed);
+        p->ctx->retry_attempts++;
         const char *reason = response_rejected
             ? "HTTP range rejected" : curl_easy_strerror(code);
         MP_WARN(p, "%s, retrying parallel range (#%d)\n",
@@ -5199,8 +5172,7 @@ static void on_done(struct priv *p, CURLcode code)
          p->retry_count < p->opts->max_retries));
     if (recoverable) {
         p->retry_count++;
-        atomic_fetch_add_explicit(&p->ctx->retry_attempts, 1,
-                                  memory_order_relaxed);
+        p->ctx->retry_attempts++;
         const char *reason = response_rejected
             ? "HTTP response rejected" : curl_easy_strerror(code);
         MP_WARN(p, "%s, retrying (#%d) from %" PRIu64 "\n",

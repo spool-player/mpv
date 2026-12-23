@@ -1208,6 +1208,25 @@ class CurlTransport(unittest.TestCase):
             # Throughout background traffic no capacity sample is accepted.
             self.assertEqual(metrics["capacity-samples"], after["capacity-samples"])
 
+    def test_paused_core_does_not_stop_another_core_learning(self):
+        # The first player's ring is full. Its open request uses no bandwidth.
+        with Origin(size=2 << 20) as idle, Origin(size=5 << 20, per_lane=1 << 20) as active:
+            parked = Player(LIBRARY, **{"pause": "yes", "curl-buffer-size": "64KiB",
+                                        "curl-max-request-size": "0"})
+            playing = Player(LIBRARY, **{"curl-fixed-requests": "1"})
+            try:
+                parked.command("loadfile", idle.url)
+                deadline = time.monotonic() + 5
+                while parked.get("curl-transport-metrics")["ring-wait-seconds"] <= 0:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.025)
+                result = playing.play(active.url)
+                self.assertEqual(parked.get("curl-transport-metrics")["active-requests"], 1)
+                self.assertGreater(result["metrics"]["capacity-samples"], 0)
+            finally:
+                playing.close()
+                parked.close()
+
     def test_cores_share_tls_sessions(self):
         # Every playback starts a new core. A second core must resume the
         # first core's TLS session instead of a full handshake, while each

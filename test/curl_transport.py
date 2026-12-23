@@ -1148,6 +1148,21 @@ class CurlTransport(unittest.TestCase):
         # Loopback RTT is far below the origin's 50 ms response delay.
         self.assertLess(max(rtts), 20)
         self.assertTrue(any(metrics["max-socket-receive-buffer-bytes"] > 0 for metrics in live))
+        connections = [row for sample in live for row in sample["connections"]
+                       if row["transport"] == 1 and row["socket-generation"]]
+        self.assertTrue(any(row["unread-bytes"] >= 0 for row in connections))
+        self.assertTrue(any(row["idle-reason"] == 1 for row in connections))
+        # Linux 4.6 added the receive byte counter. Older kernels must report
+        # unavailable, not a fabricated zero or a different TCP statistic.
+        totals = {}
+        for row in connections:
+            key = row["socket-generation"]
+            received = row["tcp-bytes-received"]
+            self.assertGreaterEqual(received, totals.get(key, -1))
+            totals[key] = received
+            self.assertGreaterEqual(row["tcp-out-of-order-packets"], -1)
+        if any(total >= 0 for total in totals.values()):
+            self.assertGreater(sum(totals.values()), 0)
         metrics = result["metrics"]
         self.assertGreater(metrics["sockets-opened"], 0)
         rmem_max = int(pathlib.Path("/proc/sys/net/core/rmem_max").read_text())

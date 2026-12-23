@@ -28,6 +28,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #define HAVE_SOCKET_PROBES 1
@@ -218,7 +219,7 @@ struct curl_socket_info {
     int64_t generation;
     int64_t connection_id; // CURLINFO_CONN_ID + 1; 0 not yet associated
     int http_version;
-    int64_t receive_window;
+    int64_t receive_window, unread_bytes, tcp_bytes_received, tcp_out_of_order;
     // Cached with the 500ms socket probes. ACTIVESOCKET is completion-oriented;
     // in-flight transfers also match this kernel connection tuple.
     int family, local_port, peer_port;
@@ -246,7 +247,6 @@ struct curl_ctx {
     int64_t trial_id, next_pool_id;
     int trial_users, trial_receive_mode, trial_http_mode;
     int64_t trial_receive_bytes;
-    uint64_t multi_buffer_charge, trial_buffer_charge;
     bool in_completions;
     CURLSH *share; // process-wide; NULL if it could not be created
     bool exit;
@@ -1286,8 +1286,6 @@ static void retire_trial_pool(struct curl_ctx *ctx)
         return;
     curl_multi_cleanup(ctx->trial);
     ctx->trial = NULL;
-    mp_curl_budget_release_raw(&ctx->budget, ctx->trial_buffer_charge);
-    ctx->trial_buffer_charge = 0;
 }
 
 static bool select_stream_pool(struct priv *p)
@@ -1322,20 +1320,11 @@ static bool select_stream_pool(struct priv *p)
             }
         }
         if (!ctx->trial) {
-            // Curl 8.21 owns one opaque shared receive buffer per multi.
-            // It is reported separately, not miscounted as raw range storage.
-            uint64_t charge = 0;
-            if (!mp_curl_budget_reserve_raw(&ctx->budget, charge)) {
-                p->last_reason = 26;
-                return false;
-            }
             ctx->trial = curl_multi_init();
             if (!ctx->trial) {
-                mp_curl_budget_release_raw(&ctx->budget, charge);
                 p->last_reason = 9;
                 return false;
             }
-            ctx->trial_buffer_charge = charge;
             ctx->trial_id = ++ctx->next_pool_id;
             ctx->trial_receive_mode = receive_mode;
             ctx->trial_receive_bytes = receive_mode == 2 ? desired_receive : 0;
@@ -1791,47 +1780,43 @@ static void probe_host_limits(struct curl_ctx *ctx)
 }
 
 #if HAVE_SOCKET_PROBES
-static void register_socket(struct curl_ctx *ctx, curl_socket_t fd, bool tcp, int receive_buffer,
-                            int receive_requested, int receive_status, uint64_t charge)
+static int close_socket_cb(void *clientp, curl_socket_t fd)
 {
-    ctx->sockets_opened++;
-    ctx->open_socket_count++;
-    bool registered = false;
-    // A full table only loses observation, never the connection.
+    struct curl_ctx *ctx = clientp;
+    ctx->open_socket_count--;
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         struct curl_socket_info *info = &ctx->sockets[n];
-        if (info->fd == CURL_SOCKET_BAD) {
-            *info = (struct curl_socket_info) {
-                .fd = fd,
-                .tcp = tcp,
-                .receive_buffer = receive_buffer,
-                .receive_requested = receive_requested,
-                .receive_status = receive_status,
-                .charge = charge,
-                .udp_drops = -1,
-                .rtt_ms = -1,
-                .generation = ctx->sockets_opened,
-                .receive_window = -1,
-            };
-#if defined(__linux__)
-            struct stat stat;
-            if (fstat(fd, &stat) == 0)
-                info->inode = stat.st_ino;
-#endif
-            registered = true;
+        if (info->fd == fd) {
+            mp_curl_budget_release_socket(&ctx->budget, info->charge);
+            info->fd = CURL_SOCKET_BAD;
             break;
         }
     }
-    ctx->socket_snapshot_truncated |= !registered;
+#if defined(_WIN32)
+    return closesocket(fd);
+#else
+    return close(fd);
+#endif
 }
 
-static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
-                                    struct curl_sockaddr *address)
+static int receive_buffer(curl_socket_t fd)
 {
-    struct priv *p = clientp;
-    struct curl_ctx *ctx = p->ctx;
+    int value;
+#if defined(_WIN32)
+    int len = sizeof(value);
+#else
+    socklen_t len = sizeof(value);
+#endif
+    return getsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&value, &len) ? -1 : value;
+}
+
+// This runs on a newly created socket, before connect negotiates window
+// scaling. SO_RCVBUF disables TCP autotuning, even when the kernel clamps it.
+// Never lock a socket without a ledger entry that can release its charge.
+static curl_socket_t open_socket(struct curl_ctx *ctx, struct priv *p,
+                                 curlsocktype purpose, struct curl_sockaddr *address)
+{
     int type = address->socktype;
-    // libcurl may already have tucked creation flags into the type.
     int kind = type;
 #ifdef SOCK_CLOEXEC
     kind &= ~SOCK_CLOEXEC;
@@ -1843,160 +1828,108 @@ static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
     curl_socket_t fd = socket(address->family, type, address->protocol);
     if (fd == CURL_SOCKET_BAD)
         return fd;
-    int udp_wanted = 0, udp_effective = -1, udp_status = 0;
-    uint64_t udp_charge = 0;
-    if (kind == SOCK_DGRAM) {
-        double desired = ctx->media_bitrate / 8 * 1.75 * MPMAX(.05, ctx->lateness_p99_ms * .002);
-        udp_wanted = desired > 0 ? (int)MPCLAMP(ceil(desired / (1 << 20)) * (1 << 20),
-                                               256 << 10, 8 << 20) : 256 << 10;
-        p->udp_requested = udp_wanted;
-        udp_charge = 2ULL * udp_wanted;
-        bool slot = false;
-        for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++)
-            slot |= ctx->sockets[n].fd == CURL_SOCKET_BAD;
-        if (!slot || !mp_curl_budget_reserve_socket(&ctx->budget, udp_charge)) {
-            p->last_reason = 30;
-            p->udp_limited = true;
-#if defined(_WIN32)
-            closesocket(fd);
-#else
-            close(fd);
-#endif
-            return CURL_SOCKET_BAD;
-        }
-        udp_status = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&udp_wanted,
-                                sizeof(udp_wanted)) ? 3 : 1;
-#if defined(_WIN32)
-        int length = sizeof(udp_effective);
-#else
-        socklen_t length = sizeof(udp_effective);
-#endif
-        if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&udp_effective, &length))
-            udp_effective = -1;
-        p->udp_effective = udp_effective;
-        int accounted = udp_effective;
-#if defined(__linux__)
-        accounted = udp_effective < 0 ? -1 : udp_effective / 2;
-#endif
-        if (udp_status == 1 && accounted < udp_wanted)
-            udp_status = 2;
-        double minimum = ctx->media_bitrate / 8 * 1.75 * .025;
-        if (udp_status == 3 || accounted < minimum) {
-            mp_curl_budget_release_socket(&ctx->budget, udp_charge);
-            p->last_reason = 30;
-            p->udp_limited = true;
-#if defined(_WIN32)
-            closesocket(fd);
-#else
-            close(fd);
-#endif
-            return CURL_SOCKET_BAD;
+
+    ctx->open_socket_count++;
+    ctx->sockets_opened++;
+    struct curl_socket_info *info = NULL;
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        if (ctx->sockets[n].fd == CURL_SOCKET_BAD) {
+            info = &ctx->sockets[n];
+            break;
         }
     }
-    register_socket(ctx, fd, kind == SOCK_STREAM, kind == SOCK_DGRAM ? udp_effective : -1,
-                    udp_wanted, udp_status, udp_charge);
+    bool udp = kind == SOCK_DGRAM;
+    int requested = 0;
+    if (p && udp) {
+        requested = mp_curl_udp_receive_bytes(ctx->media_bitrate, ctx->lateness_p99_ms);
+        p->udp_requested = requested;
+    } else if (p && kind == SOCK_STREAM && purpose == CURLSOCKTYPE_IPCXN) {
+        requested = p->receive_mode == 2 ? p->receive_bytes
+                  : p->opts->receive_mode == 2 ? p->opts->receive_bytes : 0;
+    }
+
+    int status = 0;
+    uint64_t charge = 0;
+    if (requested) {
+        status = 3;
+        if (info && (udp || p->receive_mode == 2) &&
+            mp_curl_budget_reserve_socket(&ctx->budget, 2ULL * requested))
+        {
+            charge = 2ULL * requested;
+            if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&requested, sizeof(requested)) == 0)
+                status = 1;
+        }
+    }
+
+    int effective = receive_buffer(fd);
+    int usable = effective;
+#if defined(__linux__)
+    // Linux reports twice the clamped request, including protocol overhead.
+    usable = effective < 0 ? -1 : effective / 2;
+#endif
+    if (status == 1 && usable < requested)
+        status = 2;
+    if (p && udp) {
+        p->udp_effective = effective;
+        if (status == 3 || usable < ctx->media_bitrate / 8 * 1.75 * .025) {
+            mp_curl_budget_release_socket(&ctx->budget, charge);
+            p->last_reason = MP_CURL_REASON_H3_BUFFER;
+            p->udp_limited = true;
+            close_socket_cb(ctx, fd);
+            return CURL_SOCKET_BAD;
+        }
+    } else if (status >= 2) {
+        p->last_reason = charge ? MP_CURL_REASON_RECEIVE_CLAMP : MP_CURL_REASON_SOCKET_BUDGET;
+        p->receive_admitted = false;
+        if (status == 3) {
+            mp_curl_budget_release_socket(&ctx->budget, charge);
+            charge = 0;
+        }
+    }
+    if (!info) {
+        ctx->socket_snapshot_truncated = true;
+        return fd;
+    }
+    *info = (struct curl_socket_info) {
+        .fd = fd, .tcp = kind == SOCK_STREAM, .charge = charge,
+        .generation = ctx->sockets_opened, .receive_buffer = effective,
+        .receive_requested = requested, .receive_status = status,
+        .udp_drops = -1, .rtt_ms = -1, .receive_window = -1,
+        .unread_bytes = -1, .tcp_bytes_received = -1, .tcp_out_of_order = -1,
+    };
+#if defined(__linux__) && !defined(__ANDROID__)
+    struct stat stat;
+    if (udp && fstat(fd, &stat) == 0)
+        info->inode = stat.st_ino;
+#endif
     return fd;
 }
 
-// A preconnect has no stream to size a socket for, and never uses UDP.
+static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
+                                    struct curl_sockaddr *address)
+{
+    struct priv *p = clientp;
+    return open_socket(p->ctx, p, purpose, address);
+}
+
 static curl_socket_t open_preconnect_socket_cb(void *clientp, curlsocktype purpose,
                                                struct curl_sockaddr *address)
 {
-    struct curl_ctx *ctx = clientp;
-    int type = address->socktype;
-#ifdef SOCK_CLOEXEC
-    type |= SOCK_CLOEXEC;
-#endif
-    curl_socket_t fd = socket(address->family, type, address->protocol);
-    if (fd != CURL_SOCKET_BAD)
-        register_socket(ctx, fd, true, -1, 0, 0, 0);
-    return fd;
-}
-
-static int socket_options_cb(void *clientp, curl_socket_t fd, curlsocktype purpose)
-{
-    struct priv *p = clientp;
-    bool tcp = false;
-    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
-        if (p->ctx->sockets[n].fd == fd)
-            tcp = p->ctx->sockets[n].tcp;
-    }
-    if (!tcp)
-        return CURL_SOCKOPT_OK;
-    int requested = p->receive_mode == 2 ? p->receive_bytes
-        : p->opts->receive_mode == 2 ? p->opts->receive_bytes : 0;
-    int status = 0, effective = -1;
-    // OS-auto and the measured baseline deliberately leave TCP autotuning
-    // untouched. A fixed override applies before connect on each new socket.
-    uint64_t charge = 0;
-    if (purpose == CURLSOCKTYPE_IPCXN && requested > 0) {
-        charge = 2ULL * requested;
-        if (p->receive_mode != 2 || !mp_curl_budget_reserve_socket(&p->ctx->budget, charge)) {
-            charge = 0;
-            status = 3;
-            p->last_reason = 25;
-            p->receive_admitted = false;
-        } else {
-            status = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&requested,
-                                sizeof(requested)) == 0 ? 1 : 3;
-            if (status == 3) {
-                mp_curl_budget_release_socket(&p->ctx->budget, charge);
-                charge = 0;
-                p->receive_admitted = false;
-            }
-        }
-    }
-#if defined(_WIN32)
-    int length = sizeof(effective);
-#else
-    socklen_t length = sizeof(effective);
-#endif
-    if (getsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&effective, &length))
-        effective = -1;
-    int accounted = effective;
-#if defined(__linux__)
-    // Linux reports twice the requested value, including kernel overhead.
-    accounted = effective < 0 ? -1 : effective / 2;
-#endif
-    if (status == 1 && accounted < requested)
-        status = 2;
-    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
-        struct curl_socket_info *info = &p->ctx->sockets[n];
-        if (info->fd == fd && info->tcp) {
-            info->charge = charge;
-            info->receive_requested = requested;
-            info->receive_status = status;
-            info->receive_buffer = effective;
-        }
-    }
-    if (status >= 2 && p->last_reason != 25)
-        p->last_reason = 34;
-    return CURL_SOCKOPT_OK; // A clamp or denied override never fails playback.
-}
-
-static int close_socket_cb(void *clientp, curl_socket_t fd)
-{
-    struct curl_ctx *ctx = clientp;
-    ctx->open_socket_count--;
-    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
-        if (ctx->sockets[n].fd == fd) {
-            mp_curl_budget_release_socket(&ctx->budget, ctx->sockets[n].charge);
-            ctx->sockets[n].fd = CURL_SOCKET_BAD;
-        }
-    }
-#if defined(_WIN32)
-    return closesocket(fd);
-#else
-    return close(fd);
-#endif
+    return open_socket(clientp, NULL, purpose, address);
 }
 
 static void sample_udp_drops(struct curl_ctx *ctx)
 {
 #if defined(__linux__) && !defined(__ANDROID__)
     const char *paths[] = {"/proc/net/udp", "/proc/net/udp6"};
-    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++)
-        ctx->sockets[n].udp_drops = -1;
+    bool any = false;
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        struct curl_socket_info *info = &ctx->sockets[n];
+        any |= info->fd != CURL_SOCKET_BAD && info->inode != 0;
+        info->udp_drops = -1;
+    }
+    if (!any)
+        return;
     for (int path = 0; path < MP_ARRAY_SIZE(paths); path++) {
         FILE *file = fopen(paths[path], "r");
         if (!file)
@@ -2022,16 +1955,37 @@ static void sample_tcp_socket(struct curl_socket_info *info)
 {
     info->rtt_ms = -1;
     info->receive_window = -1;
+    info->tcp_bytes_received = info->tcp_out_of_order = -1;
+#if defined(_WIN32)
+    u_long pending = 0;
+    info->unread_bytes = ioctlsocket(info->fd, FIONREAD, &pending) ? -1 : (int64_t)pending;
+#elif defined(FIONREAD)
+    int pending = 0;
+    info->unread_bytes = ioctl(info->fd, FIONREAD, &pending) ? -1 : pending;
+#endif
 #if defined(__linux__) && defined(TCP_INFO)
-    // Old SDKs have a shorter struct; trust only fields the kernel filled.
-    struct tcp_info tcp = {0};
+    // Linux TCP_INFO is append-only. libc and old cross SDKs may expose
+    // only its prefix. Use the UAPI offsets and check the actual reply size.
+    // tcpi_rcv_space is an autotuner estimate, not the advertised window.
+    union {
+        struct tcp_info base;
+        struct {
+            uint8_t prefix[128];
+            uint64_t bytes_received;
+            uint8_t skip[88];
+            uint32_t rcv_ooopack, snd_wnd, rcv_wnd;
+        } rx;
+    } tcp = {0};
     socklen_t len = sizeof(tcp);
     if (getsockopt(info->fd, IPPROTO_TCP, TCP_INFO, &tcp, &len) == 0) {
-        if (len >= offsetof(struct tcp_info, tcpi_rtt) + sizeof(tcp.tcpi_rtt))
-            info->rtt_ms = tcp.tcpi_rtt / 1000.0;
-        if (len >= offsetof(struct tcp_info, tcpi_rcv_space) + sizeof(tcp.tcpi_rcv_space) &&
-            tcp.tcpi_rcv_space > 0)
-            info->receive_window = tcp.tcpi_rcv_space;
+        if (len >= offsetof(struct tcp_info, tcpi_rtt) + sizeof(tcp.base.tcpi_rtt))
+            info->rtt_ms = tcp.base.tcpi_rtt / 1000.0;
+        if (len >= 136 && tcp.rx.bytes_received <= INT64_MAX)
+            info->tcp_bytes_received = tcp.rx.bytes_received;
+        if (len >= 228)
+            info->tcp_out_of_order = tcp.rx.rcv_ooopack;
+        if (len >= 236)
+            info->receive_window = tcp.rx.rcv_wnd;
     }
 #elif defined(__APPLE__) && defined(TCP_CONNECTION_INFO)
     struct tcp_connection_info tcp = {0};
@@ -2061,13 +2015,11 @@ static void sample_sockets(struct curl_ctx *ctx)
         struct curl_socket_info *info = &ctx->sockets[n];
         if (info->fd == CURL_SOCKET_BAD)
             continue;
-        int buffer = 0;
-#if defined(_WIN32)
-        int len = sizeof(buffer);
-#else
-        socklen_t len = sizeof(buffer);
-#endif
-        info->receive_buffer = getsockopt(info->fd, SOL_SOCKET, SO_RCVBUF, (void *)&buffer, &len) == 0 ? buffer : -1;
+        info->receive_buffer = receive_buffer(info->fd);
+        if (info->tcp)
+            sample_tcp_socket(info);
+        if (info->endpoints_valid)
+            continue;
         struct sockaddr_storage local = { 0 }, peer = { 0 };
 #if defined(_WIN32)
         int local_len = sizeof(local), peer_len = sizeof(peer);
@@ -2098,8 +2050,6 @@ static void sample_sockets(struct curl_ctx *ctx)
                 info->endpoints_valid = true;
             }
         }
-        if (info->tcp)
-            sample_tcp_socket(info);
     }
 }
 #endif
@@ -2505,10 +2455,22 @@ static void read_connections(struct curl_ctx *ctx, struct mp_curl_metrics *metri
             .udp_drops = -1,
             .receive_buffer = -1,
             .receive_window = -1,
+            .unread_bytes = -1, .tcp_bytes_received = -1, .tcp_out_of_order = -1,
+            .idle_reason = 4,
             .rtt_ms = -1,
         };
-        for (struct curl_handle_ref *other = ref; other; other = other->next)
-            entry->active_requests += other->connection_id == entry->id;
+        int64_t now = mp_time_ns();
+        for (struct curl_handle_ref *other = ref; other; other = other->next) {
+            if (other->connection_id != entry->id)
+                continue;
+            entry->active_requests++;
+            // A multiplexed connection is active if any stream is advancing.
+            int reason = other->kind == CURL_HANDLE_WARM ? 4
+                : other->kind == CURL_HANDLE_PRIMARY && other->p->paused ? 3
+                : !other->first_byte_ns ? 1
+                : now - other->last_progress_ns >= RATE_BUCKET_NS ? 2 : 0;
+            entry->idle_reason = MPMIN(entry->idle_reason, reason);
+        }
         for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
             struct curl_socket_info *socket = &ctx->sockets[n];
             if (socket->fd != CURL_SOCKET_BAD && socket->connection_id == entry->id) {
@@ -2519,6 +2481,9 @@ static void read_connections(struct curl_ctx *ctx, struct mp_curl_metrics *metri
                 entry->receive_status = socket->receive_status;
                 entry->receive_buffer = socket->receive_buffer;
                 entry->receive_window = socket->receive_window;
+                entry->tcp_bytes_received = socket->tcp_bytes_received;
+                entry->tcp_out_of_order = socket->tcp_out_of_order;
+                entry->unread_bytes = socket->unread_bytes;
                 entry->rtt_ms = socket->rtt_ms;
                 break;
             }
@@ -5162,8 +5127,6 @@ static CURL *setup_curl(struct curl_handle_ref *ref)
 #if HAVE_SOCKET_PROBES
     curl_easy_setopt(c, CURLOPT_OPENSOCKETFUNCTION, open_socket_cb);
     curl_easy_setopt(c, CURLOPT_OPENSOCKETDATA, p);
-    curl_easy_setopt(c, CURLOPT_SOCKOPTFUNCTION, socket_options_cb);
-    curl_easy_setopt(c, CURLOPT_SOCKOPTDATA, p);
     curl_easy_setopt(c, CURLOPT_CLOSESOCKETFUNCTION, close_socket_cb);
     curl_easy_setopt(c, CURLOPT_CLOSESOCKETDATA, p->ctx);
 #endif

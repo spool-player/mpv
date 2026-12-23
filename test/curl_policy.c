@@ -133,6 +133,12 @@ static void receive_window(void)
     i.physical_connections = 4;
     decision = mp_curl_window_candidate(&i);
     assert(decision.requested_bytes == 3 * MIB && decision.reserved_bytes == 24 * MIB);
+    // A short range and a slow ramp cannot justify locking a socket to
+    // less than its kernel's receive autotuning ceiling.
+    i.manual_ceiling_bytes = 4 * MIB;
+    i.autotune_ceiling_bytes = 32 * MIB;
+    i.slow_connection_ramp = true;
+    assert(mp_curl_window_candidate(&i).reason == MP_CURL_REASON_AUTOTUNE);
     i = window();
     i.manual_ceiling_bytes = 208 * 1024;
     assert(mp_curl_window_candidate(&i).reason == MP_CURL_REASON_RECEIVE_CLAMP);

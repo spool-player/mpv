@@ -749,10 +749,18 @@ static void snapshot_origins(struct mp_curl_metrics *metrics, int64_t now)
     mp_mutex_unlock(&origin_lock);
 }
 
-void mp_curl_get_capabilities(struct mp_curl_capabilities *c)
+// Some libcurl builds rewrite shared backend strings on each query. The
+// opener asks for protocols while the worker checks the TLS backend.
+static mp_once capabilities_once = MP_STATIC_ONCE_INITIALIZER;
+static struct mp_curl_capabilities capabilities;
+static const char *const *supported_protocols;
+
+static void query_capabilities(void)
 {
     const curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
-    *c = (struct mp_curl_capabilities){
+    mp_require(v && v->protocols);
+    supported_protocols = v->protocols;
+    capabilities = (struct mp_curl_capabilities){
         .http2 = !!(v->features & CURL_VERSION_HTTP2),
         .http3 = !!(v->features & CURL_VERSION_HTTP3),
         .alt_svc = !!(v->features & CURL_VERSION_ALTSVC),
@@ -769,6 +777,12 @@ void mp_curl_get_capabilities(struct mp_curl_capabilities *c)
             : v->ssl_version && strstr(v->ssl_version, "Schannel") ? "schannel"
             : v->ssl_version && strstr(v->ssl_version, "SecureTransport") ? "securetransport" : "other",
     };
+}
+
+void mp_curl_get_capabilities(struct mp_curl_capabilities *c)
+{
+    mp_exec_once(&capabilities_once, query_capabilities);
+    *c = capabilities;
 }
 
 // libcurl's OpenSSL backend has a native CA store on Windows and Apple only.
@@ -1620,8 +1634,7 @@ static bool curl_failed(struct curl_ctx *ctx, struct mp_log *log, int level)
 
 static void curl_wakeup(void *arg)
 {
-    struct curl_ctx *ctx = arg;
-    curl_multi_wakeup(ctx->multi);
+    curl_multi_wakeup(arg);
 }
 
 // DNS answers and TLS sessions shared by every core in the process, so a
@@ -2206,21 +2219,8 @@ static MP_THREAD_VOID curl_thread(void *arg)
     ctx->next_lateness_window_ns = ctx->thread_started_ns + MP_TIME_S_TO_NS(1);
     probe_host_limits(ctx);
 
-    CURLcode res = curl_global_init(CURL_GLOBAL_ALL);
-    if (res == CURLE_OK) {
-        ctx->multi = curl_multi_init();
-        if (!ctx->multi) {
-            res = CURLE_OUT_OF_MEMORY;
-            curl_global_cleanup();
-        }
-    }
-    if (res != CURLE_OK) {
-        set_failed(ctx, curl_easy_strerror(res));
-    } else {
-        curl_multi_setopt(ctx->multi, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+    if (ctx->multi)
         ctx->share = acquire_share();
-        mp_dispatch_set_wakeup_fn(ctx->dispatch, curl_wakeup, ctx);
-    }
 
     while (!ctx->exit) {
         // libcurl is unusable, but commands are still sent to this thread, so
@@ -2382,7 +2382,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 MP_ARRAY_SIZE(trial_fds), &trial_count);
             if (wait_result != CURLM_OK || trial_count > MP_ARRAY_SIZE(trial_fds)) {
                 // Descriptor pressure never becomes a busy loop.
-                trial_count = MPMIN(trial_count, MP_ARRAY_SIZE(trial_fds));
+                trial_count = 0;
                 timeout = MPMIN(timeout, 10);
             }
         }
@@ -2418,8 +2418,8 @@ static void mp_curl_destroy(void *ptr)
     struct curl_ctx *ctx = ptr;
     mp_dispatch_run(ctx->dispatch, exit_worker, ctx);
     mp_thread_join(ctx->thread);
-    // The command above wakes the thread through curl_multi_wakeup(), and the
-    // thread can see the command, and end, before that call has returned.
+    // The final dispatch can still be calling curl_multi_wakeup when the
+    // worker observes its exit request. Keep its target alive through join.
     if (ctx->multi) {
         curl_multi_cleanup(ctx->multi);
         if (ctx->share)
@@ -2436,6 +2436,23 @@ void mp_curl_global_init(struct mpv_global *global)
     mp_mutex_init(&ctx->state_lock);
     talloc_set_destructor(ctx, mp_curl_destroy);
     ctx->dispatch = mp_dispatch_create(ctx);
+    // The dispatch wakeup setter is unsynchronized. Install it before
+    // publishing the queue, including to a caller that immediately closes.
+    CURLcode res = curl_global_init(CURL_GLOBAL_ALL);
+    if (res == CURLE_OK) {
+        ctx->multi = curl_multi_init();
+        if (!ctx->multi) {
+            res = CURLE_OUT_OF_MEMORY;
+            curl_global_cleanup();
+        }
+    }
+    if (res != CURLE_OK) {
+        set_failed(ctx, curl_easy_strerror(res));
+    } else {
+        curl_multi_setopt(ctx->multi, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+        mp_dispatch_set_wakeup_fn(ctx->dispatch, curl_wakeup, ctx->multi);
+    }
+
     global->curl = ctx;
     mp_require(!mp_thread_create(&ctx->thread, curl_thread, ctx));
 }
@@ -3798,7 +3815,6 @@ static void start_request(struct priv *p)
     } else {
         curl_easy_setopt(p->curl, CURLOPT_RANGE, NULL);
     }
-    // The ranges after this request are planned from its own reply.
     if (p->deferred == start_dynamic)
         p->deferred = NULL;
     p->primary_done = false;
@@ -5144,8 +5160,7 @@ static void on_cancel(void *ctx)
     mp_mutex_lock(&p->mtx);
     mp_cond_broadcast(&p->cond);
     mp_mutex_unlock(&p->mtx);
-    // The reader wakes immediately and its removal wakes the multi. The
-    // cancel callback can run even before the worker has created the multi.
+    // The reader wakes immediately and its removal wakes the multi.
 }
 
 // Configuration and initial setup
@@ -5548,9 +5563,8 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
 
 static bool curl_has_proto(bstr scheme)
 {
-    curl_version_info_data *info = curl_version_info(CURLVERSION_NOW);
-    mp_require(info && info->protocols);
-    return bstr_in_list0(scheme, (char **)info->protocols);
+    mp_exec_once(&capabilities_once, query_capabilities);
+    return bstr_in_list0(scheme, (char **)supported_protocols);
 }
 
 static char **curl_get_protocols(void)

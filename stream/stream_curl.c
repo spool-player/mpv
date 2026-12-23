@@ -1902,7 +1902,6 @@ static void probe_host_limits(struct curl_ctx *ctx)
     ctx->host_rmem_max = read_sysctl_value("kern.ipc.maxsockbuf");
     ctx->host_autotune_max = read_sysctl_value("net.inet.tcp.autorcvbufmax");
 #endif
-    ctx->hw_aes = detect_hw_aes();
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++)
         ctx->sockets[n].fd = CURL_SOCKET_BAD;
 }
@@ -2576,6 +2575,7 @@ static void mp_curl_destroy(void *ptr)
 void mp_curl_global_init(struct mpv_global *global)
 {
     struct curl_ctx *ctx = talloc_zero(global, struct curl_ctx);
+    ctx->hw_aes = detect_hw_aes();
     mp_mutex_init(&ctx->state_lock);
     talloc_set_destructor(ctx, mp_curl_destroy);
     ctx->dispatch = mp_dispatch_create(ctx);
@@ -3969,7 +3969,9 @@ static void reset_phase(struct priv *p, int64_t now)
     p->phase_ring_ns = p->ctx->ring_wait.active_ns;
     p->phase_hol_ns = p->hol_ns;
     p->phase_ordered_start = p->total_ordered;
+    mp_mutex_lock(&p->mtx);
     p->phase_consumer_start = p->delivered_bytes;
+    mp_mutex_unlock(&p->mtx);
     p->phase_invalid = false;
     p->phase_http = 0;
 }

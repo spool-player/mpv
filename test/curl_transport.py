@@ -1130,6 +1130,25 @@ class CurlTransport(unittest.TestCase):
         finally:
             player.close()
 
+    def test_matching_playback_sample_guides_startup(self):
+        # A healthy single request already covers this stream. A saved
+        # playback measurement has a concrete HTTP version and range size,
+        # unlike the protocol-agnostic speed probe.
+        with Origin(size=1 << 20, latency=.025, per_lane=2 << 20) as origin:
+            player = Player(LIBRARY)
+            sample = {"requests": 1, "http-version": 11, "receive-profile": 0,
+                      "receive-bytes": 0, "range-bytes": 64 << 10,
+                      "ordered-bytes-per-second": 2000000, "ttfb-ms": 25.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3}
+            try:
+                player.configure(1, max_requests=4, delivery_bitrate=1536000.,
+                                 primary_origin=origin.url.rsplit("/", 1)[0],
+                                 transport_samples=[sample])
+                result = player.play(origin.url)
+                self.assertEqual(result["metrics"]["peak-active-requests"], 1)
+            finally:
+                player.close()
+
     def test_socket_and_host_probes_match_the_kernel(self):
         # RTT comes from the kernel's TCP state, not request timing, and host
         # receive ceilings and AES support are what the system reports.

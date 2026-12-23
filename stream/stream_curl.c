@@ -1452,51 +1452,13 @@ static void add_stream(void *arg)
     p->startup = !p->opts->fixed_requests && p->opts->max_request_size > 0;
     p->selected_requests = 1;
     if (p->opts->fixed_requests)
-        p->selected_requests = MPMIN(p->opts->fixed_requests,
-                                       p->opts->parallel_requests);
+        p->selected_requests = MPMIN(p->opts->fixed_requests, p->opts->parallel_requests);
     // One stream never gets one full ring per lane. Shape the queue
     // against the same per-stream bound after host restrictions apply.
     // Small enough that a full queue of them fits the baseline budget;
     // size_ranges() grows them once a long, fast path is measured.
     p->segment_size = MPMIN(p->opts->max_request_size,
         MPMIN(512 << 10, MPMAX(64 << 10, p->buffer_size / p->opts->parallel_requests)));
-    if (ctx->epoch && ctx->configured.primary_origin[0]) {
-        char origin[512];
-        canonical_origin(ctx->configured.primary_origin, origin, sizeof(origin));
-        if (!strcmp(origin, p->origin)) {
-            int64_t wall_ms = (int64_t)time(NULL) * 1000;
-            const struct mp_curl_control *policy = &ctx->configured;
-            int source = 0;
-            for (int n = 0; n < policy->num_samples; n++) {
-                const struct mp_curl_sample *sample = &policy->samples[n];
-                // wall_ms has whole-second resolution, while the app stamps
-                // samples in milliseconds: one written this second is not
-                // from the future. Larger skews are.
-                if (sample->receive_profile || sample->requests < 1 || sample->requests > policy->max_requests ||
-                    sample->updated_ms > wall_ms + 60000 || wall_ms - sample->updated_ms > INT64_C(2592000000) ||
-                    sample->http_version == 30 || (sample->http_version == 0 && sample->source != 1))
-                    continue;
-                if (source > sample->source)
-                    continue;
-                if (source < sample->source) {
-                    memset(p->controller.counts, 0, sizeof(p->controller.counts));
-                    source = sample->source;
-                }
-                struct mp_curl_count_evidence *e = &p->controller.counts[sample->requests - 1];
-                e->capacity = sample->ordered_bps;
-                e->samples = 1;
-                e->sampled_ns = mp_time_ns() - MP_TIME_MS_TO_NS(wall_ms - sample->updated_ms);
-                e->updated_ms = sample->updated_ms;
-                e->source = sample->source;
-                e->profile = (struct mp_curl_profile){.requests = sample->requests,
-                    .connections = sample->http_version == 11 ? sample->requests : 1,
-                    .http_version = sample->http_version, .range_bytes = sample->range_bytes};
-                p->ttfb_ms = MPMAX(p->ttfb_ms, sample->ttfb_ms);
-            }
-            if (!p->opts->fixed_requests)
-                p->selected_requests = mp_curl_controller_best(&p->controller, policy->max_requests);
-        }
-    }
     p->receive_mode = 0;
     p->http_mode = p->opts->http_mode;
     p->receive_bytes = p->opts->receive_bytes;
@@ -2522,6 +2484,17 @@ static void read_socket_metrics(struct curl_ctx *ctx,
     metrics->hw_aes = ctx->hw_aes;
 }
 
+static bool matches_primary_origin(struct priv *p)
+{
+    struct curl_ctx *ctx = p->ctx;
+    char configured[512], actual[512];
+    char *effective = NULL;
+    curl_easy_getinfo(p->curl, CURLINFO_EFFECTIVE_URL, &effective);
+    return ctx->epoch == p->epoch && ctx->configured.primary_origin[0] && effective &&
+        canonical_origin(ctx->configured.primary_origin, configured, sizeof(configured)) &&
+        canonical_origin(effective, actual, sizeof(actual)) && !strcmp(configured, actual);
+}
+
 static void read_metrics(void *arg)
 {
     struct metrics_snapshot *snapshot = arg;
@@ -2656,12 +2629,7 @@ static void read_metrics(void *arg)
     for (struct priv *p = ctx->streams; p; p = p->metric_next) {
         if (p->stream_id != ctx->stream_id)
             continue;
-        char configured[512], actual[512];
-        char *effective = NULL;
-        curl_easy_getinfo(p->curl, CURLINFO_EFFECTIVE_URL, &effective);
-        metrics->primary_origin_match = ctx->configured.primary_origin[0] && effective &&
-            canonical_origin(ctx->configured.primary_origin, configured, sizeof(configured)) &&
-            canonical_origin(effective, actual, sizeof(actual)) && !strcmp(configured, actual);
+        metrics->primary_origin_match = matches_primary_origin(p);
         for (int n = 0; n < p->opts->parallel_requests; n++) {
             const struct mp_curl_count_evidence *e = &p->controller.counts[n];
             if (!e->playback_samples || !p->receive_admitted || metrics->num_samples >= MP_CURL_MAX_SAMPLES)
@@ -3321,6 +3289,43 @@ static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
     return bytes;
 }
 
+// Playback evidence has a real protocol and range size. Before the first
+// response neither the destination nor the negotiated profile is known.
+static void restore_samples(struct priv *p)
+{
+    const struct mp_curl_control *policy = &p->ctx->configured;
+    int version = p->primary_ref.http_version;
+    if (!policy->num_samples || !matches_primary_origin(p) || p->receive_mode || version == 30)
+        return;
+    p->controller.active_profile = (struct mp_curl_profile){
+        .http_version = version, .http_mode = p->http_mode,
+        .connections = 1, .range_bytes = p->segment_size,
+    };
+    int64_t wall_ms = (int64_t)time(NULL) * 1000;
+    for (int n = 0; n < policy->num_samples; n++) {
+        const struct mp_curl_sample *sample = &policy->samples[n];
+        if (sample->receive_profile || sample->requests < 1 || sample->requests > policy->max_requests ||
+            sample->updated_ms > wall_ms + 60000 || wall_ms - sample->updated_ms > INT64_C(2592000000) ||
+            (sample->http_version && sample->http_version != version) ||
+            (sample->range_bytes && sample->range_bytes != p->segment_size))
+            continue;
+        struct mp_curl_count_evidence *e = &p->controller.counts[sample->requests - 1];
+        if (e->source > sample->source || (e->source == sample->source && e->updated_ms >= sample->updated_ms))
+            continue;
+        e->capacity = sample->ordered_bps;
+        e->samples = 1;
+        e->sampled_ns = mp_time_ns() - MP_TIME_MS_TO_NS(wall_ms - sample->updated_ms);
+        e->updated_ms = sample->updated_ms;
+        e->source = sample->source;
+        e->profile = p->controller.active_profile;
+        e->profile.requests = sample->requests;
+        e->profile.connections = version == 11 ? sample->requests : 1;
+        e->profile.http_version = sample->http_version;
+        e->profile.range_bytes = sample->range_bytes;
+        p->ttfb_ms = MPMAX(p->ttfb_ms, sample->ttfb_ms);
+    }
+}
+
 static void finalize_probe(struct priv *p)
 {
     char *ctype = NULL;
@@ -3469,6 +3474,7 @@ static void probe_http(struct priv *p, struct bstr line)
     if (schedule_dynamic) {
         p->primary_response_ns = mp_time_ns();
         refresh_handle(&p->primary_ref);
+        restore_samples(p);
     }
 done:
     finalize_probe(p);

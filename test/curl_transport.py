@@ -8,6 +8,7 @@ The fixture is the real HTTP boundary. It does not mock scheduling or metrics.
 
 import argparse
 import array
+import base64
 import contextlib
 import ctypes
 import hashlib
@@ -372,6 +373,7 @@ class Origin:
             def do_GET(self):
                 location = origin.redirects.get(self.path)
                 with origin.lock:
+                    origin.authorizations.append(("GET", self.headers.get("Authorization")))
                     if origin.requests and origin.redirect_ranges:
                         location = origin.redirect_ranges
                     origin.referrers.append(self.headers.get("Referer"))
@@ -400,7 +402,6 @@ class Origin:
                     end = min(end, start + origin.cap)
                 with origin.lock:
                     origin.peers.append(self.client_address)
-                    origin.authorizations.append(("GET", self.headers.get("Authorization")))
                     if origin.tls:
                         origin.resumed.append(self.connection.session_reused)
                     inject = bool(
@@ -530,10 +531,15 @@ class Origin:
         scheme = "https" if self.tls else "http"
         return f"{scheme}://127.0.0.1:{self.server.server_port}/fixture.wav"
 
+    @property
+    def authenticated_url(self):
+        return self.url.replace("://", "://user:pass@")
+
 
 LIBRARY = None
 LAN_REPORT = None
 STALL_SECONDS = 30
+BASIC_AUTH = "Basic " + base64.b64encode(b"user:pass").decode()
 
 
 def make_certificate(directory):
@@ -1304,6 +1310,30 @@ class CurlTransport(unittest.TestCase):
                     with self.assertRaises(BlockingIOError):
                         target.accept()
             self.assertEqual(entry.tokens, [("redirect", None)])
+
+    def test_initial_userinfo_authenticates_every_range(self):
+        with Origin(size=1 << 20, etag='"v1"') as media, contextlib.closing(Player(LIBRARY)) as player:
+            player.play(media.authenticated_url)
+            self.assertGreater(len(media.requests), 1)
+            self.assertEqual(set(media.authorizations), {("GET", BASIC_AUTH)})
+
+    def test_relative_redirect_keeps_initial_userinfo(self):
+        with Origin(size=1 << 20) as entry, contextlib.closing(Player(LIBRARY)) as player:
+            entry.redirects = {"/fixture.wav": "/moved.wav"}
+            player.play(entry.authenticated_url)
+            self.assertEqual(set(entry.tokens), {("redirect", None), ("media", None)})
+            self.assertEqual(set(entry.authorizations), {("GET", BASIC_AUTH)})
+
+    def test_cross_origin_redirect_drops_initial_userinfo(self):
+        for custom in (False, True):
+            with self.subTest(custom=custom), Origin(size=1 << 20) as entry, Origin(size=1 << 20) as media:
+                entry.redirects = {"/fixture.wav": media.url}
+                options = {"referrer": entry.url} if custom else {}
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    player.play(entry.authenticated_url)
+                self.assertEqual(set(entry.authorizations), {("GET", BASIC_AUTH)})
+                self.assertGreater(len(media.requests), 1)
+                self.assertEqual(set(media.authorizations), {("GET", None)})
 
     def test_redirect_refuses_userinfo(self):
         # Cover automatic following and the manual cross-origin restart.

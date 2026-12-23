@@ -5992,9 +5992,11 @@ Network backend (libcurl)
 -------------------------
 
 When mpv is built with libcurl support, an internal libcurl-based stream
-backend handles ``http://`` and ``https://`` URLs instead of FFmpeg. Both the
-initial URL and every redirect must use HTTP or HTTPS and omit userinfo
-(``user:password@``). An HTTPS server can redirect playback to an HTTP server.
+backend handles ``http://`` and ``https://`` URLs instead of FFmpeg. The initial
+URL may include userinfo (``user:password@``). Redirect targets must use HTTP
+or HTTPS and must not supply userinfo. A relative redirect on the same origin
+can retain the initial credentials. An HTTPS server can redirect playback to
+an HTTP server.
 
 For HTTP transfers, the backend transparently negotiates HTTP/1.1, HTTP/2
 multiplexing or HTTP/3 (QUIC) when the server offers them, with HSTS enabled

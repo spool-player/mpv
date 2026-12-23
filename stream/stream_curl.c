@@ -87,7 +87,7 @@
 static const bstr curl_schemes[] = {
     bstr0_lit("http"),
     bstr0_lit("https"),
-    // Keep claiming FTP URLs so a refusal cannot fall through to lavf.
+    // When libcurl supports FTP, claim these URLs to reject them before lavf.
     bstr0_lit("ftp"),
     bstr0_lit("ftps"),
 };
@@ -3340,10 +3340,6 @@ static bool identity_encoding(CURL *c)
 // like all the curl thread allocates, it has no parent another thread touches.
 static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
 {
-    // Once stripped, keep tracking the opening chain so ranges start
-    // at the final origin and use its protocol policy.
-    if (!p->credentialed && (!p->redirects || p->probed))
-        return NULL;
     if (!bstr_case_startswith(line, bstr0("Location:")))
         return NULL;
     long resp = 0;
@@ -3355,12 +3351,22 @@ static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
     char *location = bstrto0(NULL, bstr_strip(bstr_cut(line, 9)));
     CURLU *u = curl_url();
     char *resolved = NULL;
-    // A relative Location resolves against the URL that answered with it.
+    // Check every Location, including those curl follows automatically.
+    // Strip credentials only from the base used for validation so a relative
+    // Location cannot inherit userinfo and be mistaken for one supplying it.
     if (u && current && location && !curl_url_set(u, CURLUPART_URL, current, 0) &&
+        !curl_url_set(u, CURLUPART_USER, NULL, 0) &&
+        !curl_url_set(u, CURLUPART_PASSWORD, NULL, 0) &&
         !curl_url_set(u, CURLUPART_URL, location, CURLU_DISALLOW_USER))
         curl_url_get(u, CURLUPART_URL, &resolved, 0);
     curl_url_cleanup(u);
     talloc_free(location);
+    // Once stripped, keep tracking the opening chain so ranges start
+    // at the final origin and use its protocol policy.
+    if (resolved && !p->credentialed && (!p->redirects || p->probed)) {
+        curl_free(resolved);
+        return NULL;
+    }
     char origin[512];
     bool known = resolved && canonical_origin(resolved, origin, sizeof(origin));
     char *target = NULL;
@@ -3399,6 +3405,16 @@ static bool follow_cross_origin(struct priv *p, char *target)
     return true;
 }
 
+static void refuse_range_redirect(struct priv *p, char *target)
+{
+    if (!target[0])
+        MP_WARN(p, "Redirect requires an HTTP(S) URL without userinfo\n");
+    else
+        MP_WARN(p, "Redirect to another origin refused: the range carries "
+                   "origin-specific headers\n");
+    talloc_free(target);
+}
+
 static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
                                       void *userdata)
 {
@@ -3408,9 +3424,7 @@ static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
     struct bstr line = bstr_strip_linebreaks((bstr){buffer, bytes});
     char *redirect = cross_origin_location(p, request->curl, line);
     if (redirect) {
-        MP_WARN(p, "Redirect to another origin refused: the parallel range "
-                   "carries origin-specific headers\n");
-        talloc_free(redirect);
+        refuse_range_redirect(p, redirect);
         return 0;
     }
     if (line.len > 0)
@@ -3686,13 +3700,10 @@ static size_t header_callback(char *buffer, size_t size, size_t nitems, void *us
     if (redirect) {
         // The opening request follows it without the fields; a later one
         // to the same file is refused rather than leak them.
-        if (!p->probed) {
+        if (!p->probed)
             p->redirect = redirect;
-        } else {
-            MP_WARN(p, "Redirect to another origin refused: the request "
-                       "carries origin-specific headers\n");
-            talloc_free(redirect);
-        }
+        else
+            refuse_range_redirect(p, redirect);
         return 0;
     }
 
@@ -5260,7 +5271,6 @@ static void setup_curl(struct priv *p, CURL *c)
     curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, identity ? "identity" : "");
     curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
     curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-    curl_easy_setopt(c, CURLOPT_DISALLOW_USERNAME_IN_URL, 1L);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, (long)p->opts->max_redirects);
     apply_http_policy(p, c);

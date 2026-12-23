@@ -220,6 +220,7 @@ struct curl_socket_info {
     int64_t connection_id; // CURLINFO_CONN_ID + 1; 0 not yet associated
     int http_version;
     int64_t receive_window, unread_bytes, tcp_bytes_received, tcp_out_of_order;
+    uint32_t read_space; // TCP autotuner's estimate of bytes drained per RTT
     // Cached with the 500ms socket probes. ACTIVESOCKET is completion-oriented;
     // in-flight transfers also match this kernel connection tuple.
     int family, local_port, peer_port;
@@ -1933,6 +1934,7 @@ static void sample_tcp_socket(struct curl_socket_info *info)
 {
     info->rtt_ms = -1;
     info->receive_window = -1;
+    info->read_space = 0;
     info->tcp_bytes_received = info->tcp_out_of_order = -1;
 #if defined(_WIN32)
     u_long pending = 0;
@@ -1958,6 +1960,8 @@ static void sample_tcp_socket(struct curl_socket_info *info)
     if (getsockopt(info->fd, IPPROTO_TCP, TCP_INFO, &tcp, &len) == 0) {
         if (len >= offsetof(struct tcp_info, tcpi_rtt) + sizeof(tcp.base.tcpi_rtt))
             info->rtt_ms = tcp.base.tcpi_rtt / 1000.0;
+        if (len >= offsetof(struct tcp_info, tcpi_rcv_space) + sizeof(tcp.base.tcpi_rcv_space))
+            info->read_space = tcp.base.tcpi_rcv_space;
         if (len >= 136 && tcp.rx.bytes_received <= INT64_MAX)
             info->tcp_bytes_received = tcp.rx.bytes_received;
         if (len >= 228)
@@ -3894,9 +3898,11 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
         conns++;
         if (socket->rtt_ms >= 0)
             rtt_ms = MPMAX(rtt_ms, socket->rtt_ms);
-        if (socket->receive_window > 0)
-            rcv_wnd = rcv_wnd ? MPMIN(rcv_wnd, (uint64_t)socket->receive_window)
-                              : (uint64_t)socket->receive_window;
+        // A large advertised window does not mean a cold connection has
+        // already ramped up to drain that much data in a round trip.
+        int64_t window = p->startup && socket->read_space ? socket->read_space : socket->receive_window;
+        if (window > 0)
+            rcv_wnd = rcv_wnd ? MPMIN(rcv_wnd, (uint64_t)window) : (uint64_t)window;
     }
 #endif
     if (out_rtt_ms)
@@ -4091,13 +4097,13 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
         }
     }
 
-    // 3. Evaluate measured TCP receive-window overrides via mp_curl_window_candidate().
-    if (p->opts->receive_mode == 1 && !p->control_phase && !p->pool_transition
-        && tcp_rtt_ms >= 100 && tcp_conns >= 1) {
+    // Do not lock a TCP socket just because its initial window is small.
+    // Require a completed measurement below the playback headroom target.
+    if (p->opts->receive_mode == 1 && !p->control_phase && !p->pool_transition &&
+        tcp_rtt_ms >= 100 && tcp_conns >= 1 && ctx->stream_id == p->stream_id &&
+        ctx->capacity > 0 && ctx->capacity < 1.5 * ctx->media_bitrate / 8) {
         uint64_t avail_sock = ctx->budget.desired_extra > ctx->budget.sockets
             ? ctx->budget.desired_extra - ctx->budget.sockets : 0;
-        bool starving = ctx->media_bitrate > 0 && ctx->capacity > 0
-            && (double)ctx->capacity < 1.5 * ctx->media_bitrate / 8.0;
         struct mp_curl_window_input win = {
             .file_average_bps = ctx->declared_bitrate,
             .delivery_average_bps = ctx->media_bitrate,
@@ -4108,7 +4114,7 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
             .producer_backpressure = p->ring_waiting ? 0.5 : 0.0,
             .rtt_available = true,
             .consumer_draining = !ctx->playback_paused && !ctx->playback_state.eof,
-            .receive_ceiling_suspected = starving,
+            .receive_ceiling_suspected = true,
             .receive_window_available = rcv_wnd > 0,
             .receive_window_bytes = rcv_wnd,
             .manual_ceiling_available = ctx->host_rmem_max > 0,
@@ -4118,7 +4124,7 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
 #if defined(_WIN32)
             .windows = true,
 #endif
-            .slow_connection_ramp = starving,
+            .slow_connection_ramp = true,
             .socket_budget_available = avail_sock > 0,
             .range_bytes = p->segment_size,
             .available_socket_bytes = avail_sock,

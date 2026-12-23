@@ -6085,10 +6085,12 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
 
 ``--curl-receive-mode=<os-auto|measured|fixed>``
     Receive-window policy (default: measured). OS-auto leaves TCP autotuning
-    untouched. Measured starts with the same baseline and admits bounded fresh
-    socket comparisons when path, kernel ceilings and memory justify them.
+    untouched. Measured starts with the same baseline. On a long path a
+    measured shortfall can justify a larger buffer on fresh sockets only
+    when the kernel permits the request, the reserved size exceeds the
+    autotuning ceiling and the host grants enough memory.
     Fixed requests the size below before connecting each new TCP socket. Socket
-    reservations share the host's extra-memory grant; insufficient admission
+    reservations share the host's extra-memory grant. Insufficient admission
     preserves baseline playback and reports the effective fallback.
 
 ``--curl-receive-bytes=<bytes>``
@@ -6102,7 +6104,10 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     Automatic starts with negotiated HTTPS HTTP/2 or HTTP/1.1. HTTP/3 requires
     measured path benefit, CPU/crypto, verified batching and admitted UDP buffer
     capacity. TCP disables HTTP/3, HTTP1 forces HTTP/1.1, and prefer-H3 requests
-    HTTP/3 with curl's TCP connection race. Plain HTTP always uses HTTP/1.1.
+    HTTP/3 with curl's TCP connection race. A sustained HTTP/3 shortfall
+    can return this stream to TCP without penalizing future loads. TCP
+    can spread large transfers over separate HTTP/2 connections on long
+    paths. Plain HTTP always uses HTTP/1.1.
     An explicit ``--curl-http-version`` retains precedence.
 
     Protocol failures downgrade an unfinished validated suffix over a fresh
@@ -6112,6 +6117,15 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     persisting or exposing origin addresses. TLS verification remains enabled.
 
 The read-only ``curl-transport-capabilities`` property reports build features.
+``curl-transport-metrics/connections`` identifies active sockets by generation.
+TCP rows report ``tcp-rtt-ms``, advertised ``receive-window-bytes``, unread
+socket data in ``unread-bytes``, and cumulative ``tcp-bytes-received`` and
+``tcp-out-of-order-packets`` where the kernel supplies them. Unavailable
+readings are -1. Reordering alone does not prove loss. The ``idle-reason``
+field is 0 for recent body data, 1 before the first byte, 2 after at least
+250 ms without progress, 3 for a full ring and 4 for a discarded warm tail.
+On multiplexed connections the lowest code among active requests wins.
+
 ``curl-transport-metrics`` reports bounded numeric stream, connection, profile,
 origin-cooldown and desired/committed memory state. Socket reservations are
 conservative charges and raw-memory limits do not claim to cap process RSS or

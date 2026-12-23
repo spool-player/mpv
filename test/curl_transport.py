@@ -148,6 +148,7 @@ class Player:
         if not self.handle:
             raise RuntimeError("mpv_create failed")
         defaults = {"config": "no", "terminal": "no", "vid": "no", "ao": "null",
+                    "ytdl": "no",
                     "ao-null-untimed": "yes", "idle": "yes", "cache": "yes",
                     "demuxer-max-bytes": "64KiB", "demuxer-readahead-secs": "0.1",
                     "curl-enabled": "yes", "curl-max-request-size": "256KiB",
@@ -155,10 +156,12 @@ class Player:
         defaults.update(options)
         try:
             for key, value in defaults.items():
-                self.check(
-                    self.lib.mpv_set_option_string(self.handle, key.encode(), str(value).encode()),
-                    key,
-                )
+                result = self.lib.mpv_set_option_string(self.handle, key.encode(), str(value).encode())
+                # Refused loads must not launch an external downloader. Builds
+                # without Lua have no ytdl option (MPV_ERROR_OPTION_NOT_FOUND).
+                if key == "ytdl" and result == -5:
+                    continue
+                self.check(result, key)
             self.check(self.lib.mpv_initialize(self.handle), "initialize")
         except BaseException:
             self.close()
@@ -1284,6 +1287,49 @@ class CurlTransport(unittest.TestCase):
             finally:
                 player.close()
         self.assertEqual(set(entry.tokens), {("redirect", "secret"), ("media", "secret")})
+
+    def test_only_http_and_https_can_open_or_receive_a_redirect(self):
+        # A failed load alone wouldn't show whether curl contacted an FTP
+        # server. Leave its listen queue untouched until the load ends.
+        with socket.socket() as target, Origin(size=1 << 20) as entry:
+            target.bind(("127.0.0.1", 0))
+            target.listen()
+            target.setblocking(False)
+            ftp = f"ftp://127.0.0.1:{target.getsockname()[1]}/fixture.wav"
+            entry.redirects = {"/fixture.wav": ftp}
+            for url in (ftp, entry.url):
+                with self.subTest(url=url), contextlib.closing(Player(LIBRARY)) as player:
+                    with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+                        player.play(url, timeout=5)
+                    with self.assertRaises(BlockingIOError):
+                        target.accept()
+            self.assertEqual(entry.tokens, [("redirect", None)])
+
+    def test_redirect_refuses_userinfo(self):
+        # Cover automatic following and the manual cross-origin restart.
+        for custom in (False, True):
+            with self.subTest(custom=custom), Origin(size=1 << 20) as entry, Origin(size=1 << 20) as media:
+                target = media.url.replace("http://", "//user:pass@" if custom else "http://user@")
+                entry.redirects = {"/fixture.wav": "/next", "/next": target}
+                options = {"referrer": entry.url} if custom else {}
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+                        player.play(entry.url)
+                self.assertEqual(entry.tokens, [("redirect", None)] * 2)
+                self.assertEqual(media.tokens, [])
+
+    def test_https_redirect_to_http_media(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            make_certificate(tls)
+            with Origin(size=1 << 20, tls=tls) as entry, Origin(size=1 << 20) as media:
+                entry.redirects = {"/fixture.wav": media.url}
+                options = {"tls-ca-file": tls / "cert.pem", "tls-verify": "yes"}
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    player.play(entry.url)
+                self.assertTrue(media.requests)
 
     def test_redirect_strips_referrer(self):
         for status in (301, 302, 303, 307, 308):

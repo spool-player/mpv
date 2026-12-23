@@ -84,21 +84,12 @@
 #include "osdep/threads.h"
 #include "osdep/timer.h"
 
-enum curl_proto {
-    MP_CURL_PROTO_HTTP,
-    MP_CURL_PROTO_FTP,
-};
-
-struct curl_scheme {
-    bstr scheme;
-    enum curl_proto proto;
-};
-
-static const struct curl_scheme curl_schemes[] = {
-    {bstr0_lit("http"), MP_CURL_PROTO_HTTP},
-    {bstr0_lit("https"), MP_CURL_PROTO_HTTP},
-    {bstr0_lit("ftp"), MP_CURL_PROTO_FTP},
-    {bstr0_lit("ftps"), MP_CURL_PROTO_FTP},
+static const bstr curl_schemes[] = {
+    bstr0_lit("http"),
+    bstr0_lit("https"),
+    // Keep claiming FTP URLs so a refusal cannot fall through to lavf.
+    bstr0_lit("ftp"),
+    bstr0_lit("ftps"),
 };
 
 // Special args for use by lavf. Matches lavf/http.c "offset"/"end_offset" opts.
@@ -185,11 +176,11 @@ const struct m_sub_options curl_conf = {
     .size = sizeof(struct curl_opts),
 };
 
-static const struct curl_scheme *curl_scheme_lookup(bstr url)
+static const bstr *curl_scheme_lookup(bstr url)
 {
     bstr scheme = mp_split_proto(url, NULL);
     for (int i = 0; i < MP_ARRAY_SIZE(curl_schemes); i++) {
-        if (bstrcasecmp(scheme, curl_schemes[i].scheme) == 0)
+        if (bstrcasecmp(scheme, curl_schemes[i]) == 0)
             return &curl_schemes[i];
     }
     return NULL;
@@ -491,7 +482,7 @@ struct priv {
     struct curl_slist *headers;
     struct curl_slist *range_headers; // shared by dynamic handles; owns If-Range
     char *url;
-    const struct curl_scheme *scheme;
+    const bstr *scheme;
     // Requests still carry --http-header-fields or --referrer.
     bool credentialed;
     char *redirect; // a cross-origin Location the opening request stopped at
@@ -3344,7 +3335,7 @@ static bool identity_encoding(CURL *c)
 // --http-header-fields and --referrer can carry account tokens, and
 // curl sends these explicit headers to every redirect
 // target. So a request that carries them stops at a redirect to another
-// origin. Returns the target (empty if it is not an absolute http(s) URL) for
+// origin. Returns the target (empty for invalid URLs or userinfo) for
 // a Location line of a 3xx leading elsewhere, else NULL. The caller frees it:
 // like all the curl thread allocates, it has no parent another thread touches.
 static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
@@ -3366,7 +3357,7 @@ static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
     char *resolved = NULL;
     // A relative Location resolves against the URL that answered with it.
     if (u && current && location && !curl_url_set(u, CURLUPART_URL, current, 0) &&
-        !curl_url_set(u, CURLUPART_URL, location, 0))
+        !curl_url_set(u, CURLUPART_URL, location, CURLU_DISALLOW_USER))
         curl_url_get(u, CURLUPART_URL, &resolved, 0);
     curl_url_cleanup(u);
     talloc_free(location);
@@ -3387,7 +3378,7 @@ static bool follow_cross_origin(struct priv *p, char *target)
 {
     char origin[512];
     if (!target[0] || !canonical_origin(target, origin, sizeof(origin))) {
-        MP_ERR(p, "Redirect to a URL that is not HTTP(S) refused\n");
+        MP_ERR(p, "Redirect requires an HTTP(S) URL without userinfo\n");
         return false;
     }
     if (++p->redirects > p->opts->max_redirects) {
@@ -3481,7 +3472,7 @@ static void finalize_probe(struct priv *p)
         long resp = 0;
         curl_easy_getinfo(p->curl, CURLINFO_RESPONSE_CODE, &resp);
         MP_DBG(p, "proto=%.*s ok=%d code=%ld size=%" PRId64 " seekable=%d type=%s\n",
-               BSTR_P(p->scheme->scheme), p->stream_ok, resp,
+               BSTR_P(*p->scheme), p->stream_ok, resp,
                p->content_size, p->seekable, ctype ? ctype : "-");
     }
 
@@ -3620,28 +3611,6 @@ done:
         cmd_async(p, CMD_START_DYNAMIC);
 }
 
-static void probe_ftp(struct priv *p, struct bstr line)
-{
-    if (line.len < 4 || line.start[3] != ' ')
-        return;
-    // Parse the line directly: libcurl only stamps CURLINFO_RESPONSE_CODE after
-    // a reply is fully processed, so polling it from header_callback returns
-    // the previous code.
-    struct bstr code = {line.start, 3};
-    if (!bstr_equals0(code, "150") && !bstr_equals0(code, "125"))
-        return;
-
-    curl_off_t cl = -1;
-    if (curl_easy_getinfo(p->curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T,
-                          &cl) == CURLE_OK && cl >= 0)
-        p->content_size = cl;
-
-    p->seekable = p->content_size > 0;
-    p->stream_ok = true;
-    p->response_ok = true;
-    finalize_probe(p);
-}
-
 static void validate_http_response(struct priv *p, struct bstr line)
 {
     if (line.len > 0)
@@ -3727,23 +3696,10 @@ static size_t header_callback(char *buffer, size_t size, size_t nitems, void *us
         return 0;
     }
 
-    if (p->probed) {
-        if (p->scheme->proto == MP_CURL_PROTO_HTTP)
-            validate_http_response(p, line);
-        return bytes;
-    }
-
-    switch (p->scheme->proto) {
-    case MP_CURL_PROTO_HTTP:
+    if (p->probed)
+        validate_http_response(p, line);
+    else
         probe_http(p, line);
-        break;
-    case MP_CURL_PROTO_FTP:
-        probe_ftp(p, line);
-        break;
-    default:
-        break;
-    }
-
     return bytes;
 }
 
@@ -5285,8 +5241,7 @@ static struct curl_slist *build_header_list(struct priv *p, bool custom)
         for (int i = 0; p->net_opts->http_header_fields[i]; i++)
             list = curl_slist_append(list, p->net_opts->http_header_fields[i]);
     }
-    if (p->scheme->proto == MP_CURL_PROTO_HTTP)
-        list = curl_slist_append(list, "Icy-MetaData: 1");
+    list = curl_slist_append(list, "Icy-MetaData: 1");
     return list;
 }
 
@@ -5303,6 +5258,9 @@ static void setup_curl(struct priv *p, CURL *c)
     bool identity = p->start_offset > 0 || p->request_end > 0 ||
                     p->opts->max_request_size > 0;
     curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, identity ? "identity" : "");
+    curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(c, CURLOPT_DISALLOW_USERNAME_IN_URL, 1L);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, (long)p->opts->max_redirects);
     apply_http_policy(p, c);
@@ -5691,7 +5649,7 @@ static char **curl_get_protocols(void)
     int num = 0;
     char **protocols = NULL;
     for (int i = 0; i < MP_ARRAY_SIZE(curl_schemes); i++) {
-        bstr scheme = curl_schemes[i].scheme;
+        bstr scheme = curl_schemes[i];
         if (curl_has_proto(scheme))
             MP_TARRAY_APPEND(NULL, protocols, num, bstrdup0(protocols, scheme));
     }
@@ -5803,8 +5761,8 @@ static int open_curl_transport(struct demuxer *demuxer, AVIOContext **pb_out,
         return AVERROR(ENOSYS);
 
     // Check protocol early, to return ENOSYS and allow lavf to fallback.
-    const struct curl_scheme *cs = curl_scheme_lookup(bstr0(url));
-    if (!cs || !curl_has_proto(cs->scheme))
+    const bstr *cs = curl_scheme_lookup(bstr0(url));
+    if (!cs || !curl_has_proto(*cs))
         return AVERROR(ENOSYS);
 
     struct curl_opts *opts = mp_get_config_group(NULL, demuxer->global, &curl_conf);
@@ -5830,7 +5788,7 @@ static int open_curl_transport(struct demuxer *demuxer, AVIOContext **pb_out,
             oa.end_offset = strtoll(e->value, NULL, 10);
     }
 
-    if (!is_protocol_allowed(demuxer->log, cs->scheme, whitelist, blacklist))
+    if (!is_protocol_allowed(demuxer->log, *cs, whitelist, blacklist))
         return AVERROR(EINVAL);
 
     // Each nested stream gets its own mp_cancel slaved to the main demuxer,

@@ -460,6 +460,7 @@ struct priv {
     int http_limit; // monotonic downgrade: 0, 20 (TCP), 11 (HTTP/1.1)
     int http_fallbacks, last_reason;
     bool h3_advertised;
+    bool split_h2;
     bool auto_prefer_h1;
     bool auto_h3_active;
     struct mp_curl_h3_watch h3_watch;
@@ -846,7 +847,7 @@ static bool apply_http_policy(struct priv *p, CURL *curl)
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, version);
     // Only wait for ALPN multiplexing when actually using HTTP/2.
     // Parallel HTTP/1.1 sockets must connect concurrently without waiting.
-    curl_easy_setopt(curl, CURLOPT_PIPEWAIT, version == CURL_HTTP_VERSION_2TLS ? 1L : 0L);
+    curl_easy_setopt(curl, CURLOPT_PIPEWAIT, version == CURL_HTTP_VERSION_2TLS && !p->split_h2 ? 1L : 0L);
     return p->opts->http_version == CURL_HTTP_VERSION_NONE && version == CURL_HTTP_VERSION_3;
 }
 
@@ -1305,7 +1306,9 @@ static bool select_stream_pool(struct priv *p)
     int http_mode = p->opts->http_mode;
     int effective_http_mode = (http_mode == 0 && p->auto_h3_active) ? 3
         : (http_mode == 0 && p->auto_prefer_h1) ? 2 : http_mode;
-    bool isolated = receive_mode == 2 || effective_http_mode == 3 || effective_http_mode == 2;
+    if (effective_http_mode == 3 && p->http_limit)
+        effective_http_mode = 1;
+    bool isolated = receive_mode == 2 || effective_http_mode >= 2 || p->split_h2;
     CURLM *selected = ctx->multi;
     int64_t id = 1;
     if (isolated) {
@@ -1330,7 +1333,7 @@ static bool select_stream_pool(struct priv *p)
             ctx->trial_receive_bytes = receive_mode == 2 ? desired_receive : 0;
             ctx->trial_http_mode = effective_http_mode;
             curl_multi_setopt(ctx->trial, CURLMOPT_PIPELINING,
-                              effective_http_mode == 2 ? CURLPIPE_NOTHING : CURLPIPE_MULTIPLEX);
+                              effective_http_mode == 2 || p->split_h2 ? CURLPIPE_NOTHING : CURLPIPE_MULTIPLEX);
             curl_multi_setopt(ctx->trial, CURLMOPT_MAXCONNECTS, 64L);
             curl_multi_setopt(ctx->trial, CURLMOPT_MAX_HOST_CONNECTIONS, 18L);
         }
@@ -2633,7 +2636,7 @@ static void read_metrics(void *arg)
         if (metrics->num_streams < MP_CURL_MAX_METRIC_STREAMS) {
             metrics->streams[metrics->num_streams++] = (struct mp_curl_stream_metrics) {
                 .id = p->stream_id,
-                .effective_http_version = p->primary_ref.http_version,
+                .effective_http_version = p->evidence_http ? p->evidence_http : p->primary_ref.http_version,
                 .http_fallbacks = p->http_fallbacks,
                 .urgency = p->urgency,
                 .udp_requested = p->udp_requested,
@@ -3828,11 +3831,11 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
         protocol = p->primary_ref.http_version;
     o.profile = (struct mp_curl_profile){
         .requests = p->selected_requests,
-        .connections = protocol == 11 ? p->selected_requests : 1,
+        .connections = protocol == 11 || p->split_h2 ? p->selected_requests : 1,
         .http_mode = p->http_mode, .http_version = protocol,
         .receive_profile = p->receive_mode == 2,
         .receive_bytes = p->receive_mode == 2 ? p->receive_bytes : 0,
-        .range_bytes = p->segment_size, .udp_receive_bytes = p->udp_requested,
+        .range_bytes = p->segment_size, .udp_receive_bytes = protocol == 30 ? p->udp_requested : 0,
     };
     inspect_tcp_sockets(p, &o.rtt_ms, NULL, NULL);
     o.rtt_ms = mp_curl_path_rtt_ms(o.rtt_ms, p->connect_rtt_ms, 0);
@@ -3987,7 +3990,7 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
             requests, effective_rtt_ms, ctx->media_bitrate, rcv_wnd, h2_hol);
 
         // Check whether Alt-Svc HTTP/3 is eligible via curl_policy.
-        if (multi_socket_needed && !p->auto_h3_active && p->h3_advertised && !p->udp_limited) {
+        if (multi_socket_needed && !p->http_limit && !p->auto_h3_active && p->h3_advertised && !p->udp_limited) {
             struct mp_curl_capabilities cap;
             mp_curl_get_capabilities(&cap);
             int64_t cooldown_until = 0;
@@ -4120,6 +4123,21 @@ static void update_adaptation(struct priv *p)
     int selected = p->selected_requests;
     if (complete || ordinary) {
         if (ctx->stream_id == p->stream_id && !o.blocked && !o.foreign) {
+            // QUIC can keep making progress yet miss the playback deadline
+            // by a wide margin. Drain once, then try TCP for this stream.
+            // A slow path alone is not evidence of a broken origin.
+            double demand = MPMAX(ctx->media_bitrate, ctx->declared_bitrate) / 8;
+            if (ordinary && o.profile.http_version == 30 && !p->http_limit &&
+                p->opts->http_version == CURL_HTTP_VERSION_NONE &&
+                ctx->capacity > 0 && ctx->capacity < demand && o.capacity < demand &&
+                !o.paused && !o.seeking && !o.cache_target_reached && o.consumer_progress)
+            {
+                p->http_limit = 20;
+                p->auto_h3_active = false;
+                p->http_fallbacks++;
+                p->last_reason = MP_CURL_REASON_H3_PATH;
+                p->pool_transition = true;
+            }
             struct mp_curl_concurrency_metrics *point = &ctx->concurrency[selected - 1];
             point->capacity_bytes_per_second = o.capacity;
             point->ttfb_ms = p->ttfb_ms;
@@ -4455,9 +4473,22 @@ static void fill_dynamic(struct priv *p)
     if (!p->startup)
         update_adaptation(p);
     size_ranges(p);
+    // Keep ALPN and the primary's warm connection for short files. For a
+    // long transfer with at least two batches left, parallel HTTP/2 sockets
+    // can amortize setup and grow independent congestion and receive windows.
+    if (p->http_mode == 1 && !p->split_h2 && !p->http_limit && !p->control_phase &&
+        p->opts->http_version == CURL_HTTP_VERSION_NONE && !p->receive_mode &&
+        p->primary_ref.http_version == 20 && p->connect_rtt_ms >= 100 &&
+        p->selected_requests > 1 && p->next_schedule == p->primary_end &&
+        dynamic_limit(p) - p->next_schedule >= 2ULL * p->segment_size * p->selected_requests)
+    {
+        p->split_h2 = true;
+        if (!select_stream_pool(p))
+            p->split_h2 = false;
+    }
     // Drain a configuration generation before beginning the next trial.
     // Otherwise a new request can contribute only half its time/body.
-    if (p->transitioning)
+    if (p->transitioning || p->pool_transition)
         return;
     int scheduled = p->primary_ref.pool != NULL;
     for (int n = 0; n < p->num_requests; n++) {

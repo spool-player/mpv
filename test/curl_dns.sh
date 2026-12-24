@@ -25,7 +25,9 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns:
         player = Player(sys.argv[1], **{"curl-http-mode": mode})
         try:
             player.command("loadfile", f"http://silent-{mode}.example/fixture.wav")
-            dns.recv(1024)
+            # A/AAAA queries from the previous lookup can still be queued.
+            while f"silent-{mode}".encode() not in dns.recv(1024):
+                pass
             start = time.monotonic()
             if mode == "http1":
                 # Retiring the isolated pool must leave the worker free

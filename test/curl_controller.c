@@ -82,7 +82,7 @@ static void acceptance_and_noise(void)
     struct mp_curl_observation h2 = observation(2);
     h2.profile.http_version = 20;
     h2.profile.http_mode = 1;
-    h2.buffer_seconds = 1;
+    h2.buffer_seconds = 2.25; // enough runway for all three batches
     h2.ordered_ratio = .4;
     h2.capacity = 6000000;
     h2.demand_bps = 120000000;
@@ -92,6 +92,7 @@ static void acceptance_and_noise(void)
     assert(complete(&split, &h2, 6000000) == 4);
     h2.profile_generation++;
     assert(complete(&split, &h2, 20000000) == 2);
+    assert(split.experiment && split.state == MP_CURL_BASELINE_AFTER);
     h2.profile_generation++;
     assert(complete(&split, &h2, 6100000) == 4);
     assert(split.reason == MP_CURL_REASON_ACCEPTED);

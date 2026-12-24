@@ -5,6 +5,13 @@
 
 #include "curl_controller.h"
 
+// Linux charges twice the SO_RCVBUF request for protocol overhead.
+#if defined(__linux__)
+#define MP_CURL_RMEM_FACTOR 2ULL
+#else
+#define MP_CURL_RMEM_FACTOR 1ULL
+#endif
+
 // All rates below are bits/s except explicitly named byte rates. CPU is a
 // fraction of one worker core. No function opens sockets or changes policy.
 struct mp_curl_policy_decision {
@@ -29,7 +36,8 @@ struct mp_curl_h3_input {
 struct mp_curl_window_input {
     double file_average_bps, delivery_average_bps, observed_peak_bps, observed_steady_bps;
     double playback_speed, rtt_ms, producer_backpressure;
-    bool rtt_available, consumer_draining, receive_ceiling_suspected;
+    double capacity_bytes_per_second;
+    bool rtt_available, consumer_draining;
     bool receive_window_available, manual_ceiling_available, autotune_ceiling_available;
     bool windows, slow_connection_ramp, socket_budget_available;
     uint64_t receive_window_bytes, manual_ceiling_bytes, autotune_ceiling_bytes;

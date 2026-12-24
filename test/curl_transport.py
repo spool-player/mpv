@@ -319,6 +319,7 @@ class Origin:
         self.peers: list[tuple[str, int]] = []  # per GET: the client end of its connection
         self.heads: list[tuple[str, int]] = []  # the same, per HEAD
         self.authorizations: list[tuple[str, str | None]] = []  # per request: method, credentials
+        self.cookie_seen = False
         self.redirects: dict[str, str] = {}  # request path: the Location a GET of it answers
         self.redirect_status = 302
         self.redirect_ranges = None
@@ -375,6 +376,7 @@ class Origin:
                 location = origin.redirects.get(self.path)
                 with origin.lock:
                     origin.authorizations.append(("GET", self.headers.get("Authorization")))
+                    origin.cookie_seen |= bool(self.headers.get("Cookie"))
                     if origin.requests and origin.redirect_ranges:
                         location = origin.redirect_ranges
                     origin.referrers.append(self.headers.get("Referer"))
@@ -1456,6 +1458,47 @@ class CurlTransport(unittest.TestCase):
             finally:
                 player.close()
         self.assertEqual(set(entry.tokens), {("redirect", "secret"), ("media", "secret")})
+
+    def test_expired_redirect_refreshes_without_credentials(self):
+        for status in (401, 403, 410):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory, \
+                    Origin(size=4096) as entry, \
+                    Origin(size=3 << 20, latency=.005, per_lane=8 << 20, etag='"v1"') as media:
+                entry.redirects["/fixture.wav"] = media.url + "?old"
+                cookies = pathlib.Path(directory) / "cookies"
+                cookies.write_text("127.0.0.1\tFALSE\t/\tFALSE\t0\tfixture\tsecret\n")
+                output = pathlib.Path(directory) / "actual.pcm"
+
+                def expire(path, start):
+                    if path.endswith("?old") and start >= 1 << 20:
+                        entry.redirects["/fixture.wav"] = media.url + "?new"
+                        return status, None
+
+                media.reject = expire
+                with contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",
+                        "cookies": "yes", "cookies-file": cookies,
+                        "ao": "pcm", "ao-pcm-file": output, "ao-pcm-waveheader": "no", "audio-format": "s16",
+                        "http-header-fields": "X-Fixture-Token: secret", "referrer": entry.url})) as player:
+                    result = player.play(entry.authenticated_url, timeout=10)
+                self.assertEqual(entry.tokens, [("redirect", "secret")] * 2)
+                self.assertEqual(set(entry.authorizations), {("GET", BASIC_AUTH)})
+                self.assertTrue(entry.cookie_seen)
+                self.assertFalse(media.cookie_seen)
+                self.assertEqual(set(media.tokens), {("media", None)})
+                self.assertEqual(set(media.authorizations), {("GET", None)})
+                self.assertEqual(set(media.referrers), {None})
+                self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
+                self.assertTrue(output.read_bytes() == media.pcm)
+
+    def test_refresh_is_bounded_when_the_new_target_also_refuses(self):
+        with Origin(size=4096) as entry, Origin(size=4096) as media, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            entry.redirects["/fixture.wav"] = media.url
+            media.reject = lambda path, start: (403, None)
+            with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+                player.play(entry.url, timeout=5)
+            self.assertEqual(len(entry.tokens), 2)
+            self.assertEqual(len(media.tokens), 2)
 
     def test_only_http_and_https_can_open_or_receive_a_redirect(self):
         # A failed load alone wouldn't show whether curl contacted an FTP

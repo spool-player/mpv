@@ -493,8 +493,7 @@ struct priv {
     struct curl_slist *range_headers; // shared by dynamic handles; owns If-Range
     char *url;
     const bstr *scheme;
-    // Requests still carry --http-header-fields or --referrer.
-    bool credentialed;
+    bool refreshing, refreshed;
     char *redirect; // a cross-origin Location the opening request stopped at
     int redirects;
 
@@ -916,6 +915,7 @@ static bool init_primary(struct priv *p);
 static void reset_phase(struct priv *p, int64_t now);
 static void start_request(struct priv *p);
 static struct curl_slist *build_header_list(struct priv *p, bool custom);
+static void apply_request_origin(struct priv *p, CURL *c, struct curl_slist *headers);
 static void on_done(struct priv *p, CURLcode code);
 static void start_dynamic(struct priv *p);
 static void fill_dynamic(struct priv *p);
@@ -3213,12 +3213,9 @@ static bool identity_encoding(CURL *c)
 }
 
 
-// --http-header-fields and --referrer can carry account tokens, and
-// curl sends these explicit headers to every redirect
-// target. So a request that carries them stops at a redirect to another
-// origin. Returns the target (empty for invalid URLs or userinfo) for
-// a Location line of a 3xx leading elsewhere, else NULL. The caller frees it:
-// like all the curl thread allocates, it has no parent another thread touches.
+// curl would forward custom headers to every redirect. Stop at an origin
+// change and return the new target, an empty string for a forbidden URL
+// (including userinfo), or NULL to let curl continue.
 static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
 {
     if (!bstr_case_startswith(line, bstr0("Location:")))
@@ -3242,12 +3239,8 @@ static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
         curl_url_get(u, CURLUPART_URL, &resolved, 0);
     curl_url_cleanup(u);
     talloc_free(location);
-    // Once stripped, keep tracking the opening chain so ranges start
-    // at the final origin and use its protocol policy.
-    if (resolved && !p->credentialed && (!p->redirects || p->probed)) {
-        curl_free(resolved);
-        return NULL;
-    }
+    // Track the whole chain even without custom headers. All subsequent
+    // ranges can then use the signed target directly.
     char origin[512];
     bool known = resolved && canonical_origin(resolved, origin, sizeof(origin));
     char *target = NULL;
@@ -3257,32 +3250,32 @@ static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
     return target;
 }
 
-// Sends the stream's requests to the redirect target its opening request
-// stopped at, without origin-specific headers. Ranges, retries and reconnects
-// all start there, so none of them carries the fields elsewhere either.
+// Only the original address receives credentials. Ranges and retries use
+// the same target and stripped headers as the primary request.
 // Takes ownership of target if it succeeds.
-static bool follow_cross_origin(struct priv *p, char *target)
+static bool set_request_target(struct priv *p, char *target, bool original)
 {
     char origin[512];
-    if (!target[0] || !canonical_origin(target, origin, sizeof(origin))) {
+    if (!target || !target[0] || !canonical_origin(target, origin, sizeof(origin))) {
         MP_ERR(p, "Redirect requires an HTTP(S) URL without userinfo\n");
         return false;
     }
-    if (++p->redirects > p->opts->max_redirects) {
+    if (original)
+        p->redirects = 0;
+    else if (++p->redirects > p->opts->max_redirects) {
         MP_ERR(p, "Too many redirects\n");
         return false;
     }
-    MP_VERBOSE(p, "Redirected to %s, which gets no origin-specific headers\n", origin);
-    struct curl_slist *headers = build_header_list(p, false);
-    curl_easy_setopt(p->curl, CURLOPT_URL, target);
-    curl_easy_setopt(p->curl, CURLOPT_HTTPHEADER, headers);
-    curl_slist_free_all(p->headers);
-    p->headers = headers;
+    struct curl_slist *headers = build_header_list(p, original);
     talloc_free(p->url);
     p->url = target;
+    if (p->net_opts->cookies_enabled)
+        curl_easy_setopt(p->curl, CURLOPT_COOKIELIST, "ALL");
+    apply_request_origin(p, p->curl, headers);
+    curl_slist_free_all(p->headers);
+    p->headers = headers;
     snprintf(p->origin, sizeof(p->origin), "%s", origin);
     p->http_limit = 0;
-    p->credentialed = false;
     return true;
 }
 
@@ -3299,6 +3292,11 @@ static void refuse_range_redirect(struct priv *p, char *target)
 static bool server_busy(long status)
 {
     return status == 429 || (status >= 500 && status < 600);
+}
+
+static bool expired_link(long status)
+{
+    return status == 401 || status == 403 || status == 410;
 }
 
 static void retry_succeeded(struct priv *p, bool *pending)
@@ -3332,7 +3330,7 @@ static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
     struct range_desc *range = request->range;
     if (!range)
         return bytes;
-    if (server_busy(resp))
+    if (server_busy(resp) || expired_link(resp))
         return 0; // do not wait for an error body
     uint64_t first = range->start + request->fetch_pos;
     uint64_t start = 0;
@@ -3638,7 +3636,7 @@ static size_t header_callback(char *buffer, size_t size, size_t nitems, void *us
     if (redirect) {
         // The opening request follows it without the fields; a later one
         // to the same file is refused rather than leak them.
-        if (!p->probed)
+        if (!p->probed || p->refreshing)
             p->redirect = redirect;
         else
             refuse_range_redirect(p, redirect);
@@ -3648,15 +3646,17 @@ static size_t header_callback(char *buffer, size_t size, size_t nitems, void *us
     if (!line.len) {
         long status = 0;
         curl_easy_getinfo(p->curl, CURLINFO_RESPONSE_CODE, &status);
-        if (server_busy(status))
+        if (server_busy(status) || expired_link(status))
             return 0; // keep the opener waiting for a successful probe
     }
     if (p->probed)
         validate_http_response(p, line);
     else
         probe_http(p, line);
-    if (p->response_ok)
+    if (p->response_ok) {
+        p->refreshing = false;
         retry_succeeded(p, &p->retry.primary);
+    }
     return bytes;
 }
 
@@ -4948,12 +4948,47 @@ static void fallback_dynamic(struct priv *p)
         start_request(p);
 }
 
+// Coalesce simultaneous expirations before tearing down the old ranges.
+// The ring still precedes the queue and the validator still belongs to the
+// original file. validate_http_response checks it on the new target.
+static void refresh_link(struct priv *p)
+{
+    if (p->stream_error || atomic_load(&p->aborted))
+        return;
+    bool queued = p->queue_open;
+    stop_stream(p, false);
+    mp_mutex_lock(&p->mtx);
+    p->request_start = queued ? p->queue_pos : p->request_start + p->request_received;
+    p->paused = false;
+    mp_mutex_unlock(&p->mtx);
+    p->refreshing = p->refreshed = true;
+    p->retry = (struct server_retry){0};
+    p->retry_count = 0;
+    p->ctx->retry_attempts++;
+    char *original = talloc_strdup(NULL, p->s->url);
+    if (!set_request_target(p, original, true)) {
+        talloc_free(original);
+        request_failed(p);
+        return;
+    }
+    start_request(p);
+}
+
 // Called after detaching the easy handle. Only the worker owns the timer,
 // so removal and seek cancel it without sleeping or queuing a callback.
 static bool retry_server_error(struct priv *p, CURL *curl, struct range_desc *range)
 {
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    if (expired_link(status)) {
+        if (p->redirects && !p->refreshed) {
+            p->deferred = refresh_link;
+        } else {
+            MP_ERR(p, "HTTP %ld, access denied\n", status);
+            request_failed(p);
+        }
+        return true;
+    }
     if (!server_busy(status))
         return false;
     int *attempts = range ? &range->retry_count : &p->retry_count;
@@ -5084,16 +5119,12 @@ static void on_done(struct priv *p, CURLcode code)
     char *redirect = p->redirect;
     p->redirect = NULL;
     if (redirect && !aborted) {
-        if (follow_cross_origin(p, redirect)) {
+        if (set_request_target(p, redirect, false)) {
             start_request(p);
             return;
         }
-        // follow_cross_origin() said why the open fails.
         talloc_free(redirect);
-        mp_mutex_lock(&p->mtx);
-        p->probed = true;
-        mp_cond_broadcast(&p->cond);
-        mp_mutex_unlock(&p->mtx);
+        request_failed(p);
         return;
     }
     talloc_free(redirect);
@@ -5254,6 +5285,31 @@ static struct curl_slist *build_header_list(struct priv *p, bool custom)
     return list;
 }
 
+static void apply_request_origin(struct priv *p, CURL *c, struct curl_slist *headers)
+{
+    curl_easy_setopt(c, CURLOPT_URL, p->url);
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
+    struct mp_network_opts net = *p->net_opts;
+    if (p->redirects) {
+        net.tls_cert_file = net.tls_key_file = NULL;
+        curl_easy_setopt(c, CURLOPT_SSLCERT, NULL);
+        curl_easy_setopt(c, CURLOPT_SSLKEY, NULL);
+    }
+    apply_connection_identity(c, p->global, &net, p->ctx->hw_aes);
+    if (!p->redirects && net.cookies_enabled) {
+        curl_easy_setopt(c, CURLOPT_COOKIEFILE, "");
+        bstr buf = p->cookies;
+        while (buf.len) {
+            bstr line = bstr_strip_linebreaks(bstr_getline(buf, &buf));
+            if (line.len) {
+                char *value = bstrto0(NULL, line);
+                curl_easy_setopt(c, CURLOPT_COOKIELIST, value);
+                talloc_free(value);
+            }
+        }
+    }
+}
+
 static CURL *setup_curl(struct curl_handle_ref *ref)
 {
     struct priv *p = ref->p;
@@ -5271,7 +5327,6 @@ static CURL *setup_curl(struct curl_handle_ref *ref)
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, xferinfo_callback);
     curl_easy_setopt(c, CURLOPT_XFERINFODATA, p);
-    curl_easy_setopt(c, CURLOPT_URL, p->url);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
 
     // Enable verbose output with trace level logging.
@@ -5305,22 +5360,7 @@ static CURL *setup_curl(struct curl_handle_ref *ref)
                          (long)MPMAX(1, ceil(p->net_opts->timeout)));
     }
 
-    apply_connection_identity(c, p->global, p->net_opts, p->ctx->hw_aes);
-
-    if (p->net_opts->cookies_enabled) {
-        curl_easy_setopt(c, CURLOPT_COOKIEFILE, "");
-        bstr buf = p->cookies;
-        while (buf.len) {
-            bstr line = bstr_strip_linebreaks(bstr_getline(buf, &buf));
-            if (line.len) {
-                char *value = bstrto0(NULL, line);
-                curl_easy_setopt(c, CURLOPT_COOKIELIST, value);
-                talloc_free(value);
-            }
-        }
-    }
-    curl_easy_setopt(c, CURLOPT_HTTPHEADER,
-                     !primary && p->range_headers ? p->range_headers : p->headers);
+    apply_request_origin(p, c, !primary && p->range_headers ? p->range_headers : p->headers);
 #if HAVE_SOCKET_PROBES
     curl_easy_setopt(c, CURLOPT_OPENSOCKETFUNCTION, open_socket_cb);
     curl_easy_setopt(c, CURLOPT_OPENSOCKETDATA, p);
@@ -5536,8 +5576,6 @@ static void curl_close(struct stream *s)
 static bool init_primary(struct priv *p)
 {
     p->headers = build_header_list(p, true);
-    p->credentialed = (p->net_opts->referrer && p->net_opts->referrer[0]) ||
-                      (p->net_opts->http_header_fields && p->net_opts->http_header_fields[0]);
     p->primary_ref = (struct curl_handle_ref) {
         .kind = CURL_HANDLE_PRIMARY,
         .p = p,

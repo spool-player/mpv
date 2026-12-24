@@ -207,6 +207,7 @@ struct demux_internal {
 
     bool warned_queue_overflow;
     bool eof;                   // whether we're in EOF state
+    bool read_error;
     double min_secs;
     double hyst_secs;           // stop reading till there's hyst_secs remaining
     size_t hyst_bytes;          // stop reading till there's hyst_bytes remaining
@@ -2458,8 +2459,12 @@ static bool read_packet(struct demux_internal *in)
     struct demux_packet *pkt = NULL;
 
     bool eof = true;
+    if (demux->stream)
+        demux->stream->reader = demux;
     if (demux->desc->read_packet && !demux_read_interrupted(demux))
         eof = !demux->desc->read_packet(demux, &pkt);
+    if (demux->stream)
+        demux->stream->reader = NULL;
 
     mp_mutex_lock(&in->lock);
     update_cache(in);
@@ -2482,6 +2487,7 @@ static bool read_packet(struct demux_internal *in)
             }
         }
         in->eof = eof;
+        in->read_error = eof && demux->stream && demux->stream->read_error;
         in->reading = !eof;
     }
     return true;
@@ -4930,6 +4936,7 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
 
     *r = (struct demux_reader_state){
         .eof = in->eof,
+        .read_error = in->eof && in->read_error,
         .ts_info = {
             .reader = MP_NOPTS_VALUE,
             .end = MP_NOPTS_VALUE,

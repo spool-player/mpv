@@ -97,6 +97,7 @@ static const bstr curl_schemes[] = {
 // `offset` is the inclusive starting byte.
 // `end_offset` is the exclusive upper bound (0 = unbounded).
 struct curl_open_args {
+    struct demuxer *reader;
     int64_t offset;
     int64_t end_offset;
 };
@@ -399,6 +400,14 @@ struct preconnect {
 
 #define MP_CURL_MAX_RANGES 32
 
+// One server, one backoff. Keep the deadline until all rejected requests
+// have received valid headers, even if other lanes are still succeeding.
+struct server_retry {
+    int64_t resume_ns, deadline_ns;
+    int pending;
+    bool primary;
+};
+
 // One ordered byte range of the parallel queue. Its storage belongs to the
 // range until the consumer has read every byte of it, so a retry can verify
 // already published bytes and a later range can never overwrite them.
@@ -410,6 +419,7 @@ struct range_desc {
     size_t received;      // contiguous bytes stored from start
     struct dynamic_request *request; // transfer filling it, NULL if none
     int retry_count;
+    bool retry_pending;
     bool rescued;
     // Protected by priv.mtx.
     size_t published;     // bytes the consumer may read, <= received
@@ -504,6 +514,7 @@ struct priv {
     uint64_t request_received; // bytes received in the current request
     uint64_t request_end;      // exclusive byte cap (0 = unbounded)
     int retry_count;           // consecutive failed attempts at request_start
+    struct server_retry retry;
     bool response_ok;          // current response matches the requested bytes
     bool reply_ranged;         // current response is a 206 byte range
     bool reply_eof;            // current response marks the end of the file
@@ -1577,6 +1588,7 @@ static void seek_stream(void *arg)
     mp_mutex_unlock(&p->mtx);
     p->request_start = seek->pos;
     p->retry_count = 0;
+    p->retry = (struct server_retry){0};
     reset_phase(p, mp_time_ns());
     // Keep rejection and capacity evidence across seek.
     p->startup = !p->long_request && !p->opts->fixed_requests && p->opts->max_request_size > 0;
@@ -2290,8 +2302,25 @@ static MP_THREAD_VOID curl_thread(void *arg)
         }
         ctx->in_completions = false;
         int64_t service_now = mp_time_ns();
+        int64_t next_retry = INT64_MAX;
         release_overdue_preconnects(ctx, service_now);
         for (struct priv *p = ctx->streams; p; p = p->metric_next) {
+            if (p->retry.pending && !p->stream_error && !atomic_load(&p->aborted)) {
+                if (service_now >= p->retry.deadline_ns) {
+                    MP_ERR(p, "HTTP retry deadline exceeded\n");
+                    request_failed(p);
+                } else {
+                    if (p->retry.resume_ns && service_now >= p->retry.resume_ns) {
+                        p->retry.resume_ns = 0;
+                        if (p->retry.primary && !p->primary_ref.pool)
+                            start_request(p);
+                        p->next_service_ns = 0;
+                    }
+                    next_retry = MPMIN(next_retry, p->retry.deadline_ns);
+                    if (p->retry.resume_ns)
+                        next_retry = MPMIN(next_retry, p->retry.resume_ns);
+                }
+            }
             if (p->dynamic_started && service_now >= p->next_service_ns) {
                 p->next_service_ns = service_now + RATE_BUCKET_NS;
                 rescue_stalled_range(p, service_now);
@@ -2321,7 +2350,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
         if (timeout < 0 || timeout > 250)
             timeout = 250;
         int64_t poll_start = mp_time_ns();
-        int64_t next = ctx->next_tick_ns;
+        int64_t next = MPMIN(ctx->next_tick_ns, next_retry);
 #if HAVE_SOCKET_PROBES
         next = MPMIN(next, ctx->next_socket_sample_ns);
 #endif
@@ -3267,6 +3296,19 @@ static void refuse_range_redirect(struct priv *p, char *target)
     talloc_free(target);
 }
 
+static bool server_busy(long status)
+{
+    return status == 429 || (status >= 500 && status < 600);
+}
+
+static void retry_succeeded(struct priv *p, bool *pending)
+{
+    if (*pending) {
+        *pending = false;
+        p->retry.pending--;
+    }
+}
+
 static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
                                       void *userdata)
 {
@@ -3290,6 +3332,8 @@ static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
     struct range_desc *range = request->range;
     if (!range)
         return bytes;
+    if (server_busy(resp))
+        return 0; // do not wait for an error body
     uint64_t first = range->start + request->fetch_pos;
     uint64_t start = 0;
     uint64_t end = 0;
@@ -3319,6 +3363,8 @@ static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
                    " rejected (HTTP %ld)\n", first, range->end - 1, resp);
     }
     request->response_ok = valid;
+    if (valid)
+        retry_succeeded(p, &range->retry_pending);
     return bytes;
 }
 
@@ -3599,10 +3645,18 @@ static size_t header_callback(char *buffer, size_t size, size_t nitems, void *us
         return 0;
     }
 
+    if (!line.len) {
+        long status = 0;
+        curl_easy_getinfo(p->curl, CURLINFO_RESPONSE_CODE, &status);
+        if (server_busy(status))
+            return 0; // keep the opener waiting for a successful probe
+    }
     if (p->probed)
         validate_http_response(p, line);
     else
         probe_http(p, line);
+    if (p->response_ok)
+        retry_succeeded(p, &p->retry.primary);
     return bytes;
 }
 
@@ -4233,6 +4287,9 @@ static void update_adaptation(struct priv *p)
     p->urgency = p->controller.urgency;
     if (!p->http_limit)
         p->last_reason = p->controller.reason;
+    // A 429 can lower the ceiling in the middle of a trial. Its old
+    // baseline is no longer an admissible target when the trial retires.
+    selected = MPMIN(selected, p->opts->parallel_requests);
     if (selected != p->selected_requests) {
         MP_INFO(p, "streaming requests: %d -> %d (reason %d)\n",
                 p->selected_requests, selected, p->last_reason);
@@ -4297,7 +4354,8 @@ static bool start_range_transfer(struct dynamic_request *request,
 // prefix verification rules still govern the suffix; no duplicate is published.
 static void rescue_stalled_range(struct priv *p, int64_t now)
 {
-    if (p->ctx->playback_paused || !p->dynamic_started || p->selected_requests < 2)
+    if (p->ctx->playback_paused || !p->dynamic_started || p->selected_requests < 2 ||
+        p->retry.pending || p->stream_error)
         return;
     mp_mutex_lock(&p->mtx);
     struct range_desc *head = p->range_count ? &p->ranges[p->range_head] : NULL;
@@ -4348,6 +4406,20 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
 // entry still holds unread bytes.
 static struct range_desc *queue_next_range(struct priv *p)
 {
+    // Retry in queue order. A 429 can leave more holes than active lanes.
+    if (p->retry.pending) {
+        struct range_desc *next = NULL;
+        mp_mutex_lock(&p->mtx);
+        for (int n = 0; n < p->range_count; n++) {
+            struct range_desc *range = &p->ranges[(p->range_head + n) % p->num_ranges];
+            if (range->retry_pending && !range->request) {
+                next = range;
+                break;
+            }
+        }
+        mp_mutex_unlock(&p->mtx);
+        return next;
+    }
     uint64_t limit = dynamic_limit(p);
     if (p->control_phase)
         limit = MPMIN(limit, p->control_end);
@@ -4447,6 +4519,8 @@ static void check_dynamic_eof(struct priv *p)
 
 static void fill_dynamic(struct priv *p)
 {
+    if (p->retry.resume_ns || p->stream_error || atomic_load(&p->aborted))
+        return;
     if ((int64_t)p->ctx->budget.desired_extra != p->grant_seen)
         p->pool_transition = true;
     if (p->pool_transition) {
@@ -4551,7 +4625,7 @@ static void fill_dynamic(struct priv *p)
     uint64_t unread = p->ordered_pos - p->queue_pos;
     mp_mutex_unlock(&p->mtx);
     int wanted = p->selected_requests - scheduled;
-    if (wanted > 0 && room < wanted && unread >= p->segment_size) {
+    if (!p->retry.pending && wanted > 0 && room < wanted && unread >= p->segment_size) {
         begin_ring_wait(p, mp_time_ns());
         return;
     }
@@ -4561,7 +4635,7 @@ static void fill_dynamic(struct priv *p)
             continue;
         struct range_desc *range = queue_next_range(p);
         if (!range) {
-            if (p->next_schedule < dynamic_limit(p))
+            if (!p->retry.pending && p->next_schedule < dynamic_limit(p))
                 begin_ring_wait(p, mp_time_ns());
             break;
         }
@@ -4695,6 +4769,10 @@ static void stop_dynamic(struct priv *p)
     p->num_ranges = 0;
     p->num_requests = 0;
     p->dynamic_started = false;
+    if (!p->retry.primary)
+        p->retry = (struct server_retry){0};
+    else
+        p->retry.pending = 1;
 }
 
 static bool prepare_range_headers(struct priv *p)
@@ -4870,6 +4948,47 @@ static void fallback_dynamic(struct priv *p)
         start_request(p);
 }
 
+// Called after detaching the easy handle. Only the worker owns the timer,
+// so removal and seek cancel it without sleeping or queuing a callback.
+static bool retry_server_error(struct priv *p, CURL *curl, struct range_desc *range)
+{
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    if (!server_busy(status))
+        return false;
+    int *attempts = range ? &range->retry_count : &p->retry_count;
+    if (*attempts >= p->opts->max_retries) {
+        MP_ERR(p, "HTTP %ld, retries exhausted\n", status);
+        request_failed(p);
+        return true;
+    }
+    // A single seek probe can briefly overlap the cancelled requests on
+    // the server. Only a rejected parallel request shows a lane limit.
+    if (status == 429 && range && p->selected_requests > 1) {
+        p->opts->parallel_requests = --p->selected_requests;
+        if (p->ctx->stream_id == p->stream_id)
+            p->ctx->selected_requests = p->selected_requests;
+        p->phase_invalid = true;
+    }
+    curl_off_t after = 0; // libcurl parses both HTTP dates and delta-seconds
+    curl_easy_getinfo(curl, CURLINFO_RETRY_AFTER, &after);
+    int64_t now = mp_time_ns();
+    int64_t delay = after > 0 ? MP_TIME_S_TO_NS(MPMIN(15, after))
+                              : MP_TIME_MS_TO_NS(250 << MPMIN(*attempts, 4));
+    bool *pending = range ? &range->retry_pending : &p->retry.primary;
+    if (!p->retry.pending)
+        p->retry.deadline_ns = now + MP_TIME_S_TO_NS(15);
+    if (!*pending) {
+        *pending = true;
+        p->retry.pending++;
+    }
+    p->retry.resume_ns = MPMAX(p->retry.resume_ns, now + delay);
+    (*attempts)++;
+    p->ctx->retry_attempts++;
+    MP_WARN(p, "HTTP %ld, retrying in %.2f s\n", status, MP_TIME_NS_TO_S(delay));
+    return true;
+}
+
 static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
 {
     struct priv *p = request->ref.p;
@@ -4903,6 +5022,8 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
     }
     range->request = NULL;
 
+    if (!aborted && retry_server_error(p, request->curl, range))
+        return;
     if (request->changed) {
         // Bytes already delivered no longer match the server's file.
         MP_ERR(p, "parallel range %" PRIu64 "-%" PRIu64 " changed while "
@@ -4977,6 +5098,8 @@ static void on_done(struct priv *p, CURLcode code)
     }
     talloc_free(redirect);
 
+    if (!aborted && retry_server_error(p, p->curl, NULL))
+        return;
     if (!p->probed && !aborted && downgrade_http(p, &p->primary_ref, code)) {
         start_request(p);
         return;
@@ -5278,13 +5401,20 @@ static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
         p->consumer_wait_started_ns = started;
         p->consumer_waiting = true;
         update_gap(p, started);
-        mp_cond_wait(&p->cond, &p->mtx);
+        // A queued demuxer seek discards this read, but unlike stop it
+        // cannot cancel the whole stream. Only a blocked reader checks it.
+        if (s->reader)
+            mp_cond_timedwait(&p->cond, &p->mtx, MP_TIME_MS_TO_NS(50));
+        else
+            mp_cond_wait(&p->cond, &p->mtx);
         int64_t now = mp_time_ns();
         p->consumer_wait_ns += now - started;
         p->consumer_wait_started_ns = 0;
         p->consumer_waiting = false;
         update_gap(p, now);
         sample_consumer_cpu(p);
+        if (s->reader && demux_read_interrupted(s->reader))
+            break;
     }
 
     size_t copy = MPMIN((size_t)max_len, p->count);
@@ -5329,6 +5459,7 @@ static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
         p->service_pending = true;
     }
     p->delivered_bytes += copy;
+    s->read_error = !copy && p->stream_error;
     update_gap(p, 0);
 
     mp_mutex_unlock(&p->mtx);
@@ -5345,6 +5476,7 @@ static int curl_seek(struct stream *s, int64_t pos)
     if (pos < 0)
         return 0;
     struct seek_request seek = {p, pos};
+    s->read_error = false;
     mp_dispatch_run(p->ctx->dispatch, seek_stream, &seek);
     return 1;
 }
@@ -5458,6 +5590,7 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
 
     if (args->special_arg) {
         const struct curl_open_args *oa = args->special_arg;
+        s->reader = oa->reader;
         if (oa->offset > 0) {
             p->start_offset = oa->offset;
             p->request_start = oa->offset;
@@ -5475,8 +5608,16 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     mp_dispatch_run(p->ctx->dispatch, add_stream, p);
 
     mp_mutex_lock(&p->mtx);
-    while (!p->probed && !atomic_load_explicit(&p->aborted, memory_order_relaxed))
-        mp_cond_wait(&p->cond, &p->mtx);
+    while (!p->probed && !atomic_load_explicit(&p->aborted, memory_order_relaxed)) {
+        if (s->reader && demux_read_interrupted(s->reader)) {
+            mp_mutex_unlock(&p->mtx);
+            return STREAM_ERROR;
+        }
+        if (s->reader)
+            mp_cond_timedwait(&p->cond, &p->mtx, MP_TIME_MS_TO_NS(50));
+        else
+            mp_cond_wait(&p->cond, &p->mtx);
+    }
     mp_mutex_unlock(&p->mtx);
 
     // Cancellation can wake us before any probe results have been published.
@@ -5590,7 +5731,7 @@ static int curl_avio_read(void *opaque, uint8_t *buf, int size)
 {
     struct curl_avio_cookie *c = opaque;
     int ret = stream_read_partial(c->stream, buf, size);
-    return ret > 0 ? ret : AVERROR_EOF;
+    return ret > 0 ? ret : c->stream->read_error ? AVERROR(EIO) : AVERROR_EOF;
 }
 
 static int64_t curl_avio_seek(void *opaque, int64_t pos, int whence)
@@ -5644,7 +5785,7 @@ static int open_curl_transport(struct demuxer *demuxer, AVIOContext **pb_out,
     if (curl_failed(demuxer->global->curl, demuxer->log, MSGL_V))
         return AVERROR(ENOSYS);
 
-    struct curl_open_args oa = {0};
+    struct curl_open_args oa = {.reader = demuxer};
     if (options && *options) {
         AVDictionaryEntry *e;
         // lavf's http demuxer exposes initial/final byte offsets as AVOptions

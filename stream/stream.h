@@ -308,6 +308,8 @@ typedef struct stream {
 
     int64_t pos;
     int eof; // valid only after read calls that returned a short result
+    bool read_error; // a terminal I/O failure caused the short read
+    struct demuxer *reader; // interruptible packet read, on the reader thread
     int mode; //STREAM_READ or STREAM_WRITE
     int stream_origin; // any STREAM_ORIGIN_*
     void *priv; // used for DVD, TV, RTSP etc

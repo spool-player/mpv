@@ -6036,6 +6036,9 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     re-attempted after a recoverable error (timeout, connection drop,
     HTTP/2 stream reset, ...) before the stream gives up (default: 5).
     Non-seekable transfers cannot be retried and ignore this option.
+    An HTTP 429 or 5xx also retries the initial request. The stream waits for
+    Retry-After, or backs off from 250 ms to 4 seconds, with a 15 second total
+    limit per outage. A 429 on a parallel range reduces the lane count.
 
 ``--curl-connect-timeout=<seconds>``
     TCP/TLS connect timeout in seconds (default: 30, range 0-600). 0 lets

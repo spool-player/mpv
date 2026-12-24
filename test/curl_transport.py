@@ -328,6 +328,7 @@ class Origin:
         self.pause_started = threading.Event()
         self.pause_window = None
         self.active = 0
+        self.reject = None  # under lock, (path, offset) -> (HTTP status, Retry-After) or None
         self.lock = threading.Lock()
         self.disk = threading.Lock()
         self.next_shared = 0
@@ -401,6 +402,15 @@ class Origin:
                 if origin.cap and match:
                     end = min(end, start + origin.cap)
                 with origin.lock:
+                    rejection = origin.reject and origin.reject(self.path, start)
+                    if rejection:
+                        status, delay = rejection
+                        self.send_response(status)
+                        if delay is not None:
+                            self.send_header("Retry-After", str(delay))
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     origin.peers.append(self.client_address)
                     if origin.tls:
                         origin.resumed.append(self.connection.session_reused)
@@ -753,6 +763,84 @@ class CurlTransport(unittest.TestCase):
                 finally:
                     player.close()
                 self.assertEqual(output.read_bytes(), origin.pcm)
+
+    def test_transient_server_errors_preserve_pcm(self):
+        for probe, delay in ((True, 1), (False, None)):
+            with self.subTest(probe=probe), Origin(size=4 << 20, latency=.005,
+                    per_lane=8 << 20, etag='"v1"') as origin, tempfile.TemporaryDirectory() as directory:
+                attempts = []
+
+                def reject(path, start):
+                    if probe or start >= 1 << 20:
+                        attempts.append(time.monotonic())
+                        if attempts[-1] - attempts[0] < .3:
+                            return 503, delay
+
+                origin.reject = reject
+                output = pathlib.Path(directory) / "actual.pcm"
+                with contextlib.closing(Player(LIBRARY, **{
+                        "ao": "pcm", "ao-pcm-file": output, "ao-pcm-waveheader": "no",
+                        "audio-format": "s16", "curl-fixed-requests": "4"})) as player:
+                    player.play(origin.url, timeout=10)
+                self.assertTrue(output.read_bytes() == origin.pcm)
+                self.assertGreaterEqual(attempts[1 if probe else -1] - attempts[0], .95 if probe else .7)
+
+    def test_rate_limit_keeps_two_lanes(self):
+        with Origin(size=4 << 20, latency=.02, per_lane=4 << 20) as origin:
+            refused = []
+
+            def reject(path, start):
+                if origin.active >= 2:
+                    refused.append(start)
+                    return 429, None
+
+            origin.reject = reject
+            with contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4"})) as player:
+                metrics = player.play(origin.url, timeout=12)["metrics"]
+            self.assertTrue(refused)
+            self.assertEqual(metrics["selected-requests"], 2)
+            self.assertGreaterEqual(metrics["consumer-delivered-bytes"], len(origin.payload))
+
+    def test_exhausted_server_errors_are_not_eof(self):
+        with Origin(size=8 << 20, latency=.004, per_lane=8 << 20) as origin:
+            origin.reject = lambda path, start: (503, None) if start >= 6 << 20 else None
+            with contextlib.closing(Player(LIBRARY, **{"curl-max-retries": "1",
+                    "curl-fixed-requests": "4"})) as player:
+                with self.assertRaisesRegex(AssertionError, "reason=4, error=-"):
+                    player.play(origin.url, timeout=10)
+
+    def test_seek_stop_and_quit_interrupt_retry_after(self):
+        for command in ("seek", "stop", "quit"):
+            with self.subTest(command=command), Origin(size=12 << 20, latency=.002,
+                    per_lane=16 << 20) as origin, contextlib.closing(Player(LIBRARY, **{
+                        "curl-fixed-requests": "1", "curl-buffer-size": "512KiB"})) as player:
+                waiting = threading.Event()
+
+                def reject(path, start):
+                    if 6 << 20 <= start < 9 << 20:
+                        waiting.set()
+                        return 503, 12
+
+                origin.reject = reject
+                player.command("loadfile", origin.url)
+                self.assertTrue(waiting.wait(6))
+                time.sleep(.1)
+                t = time.monotonic()
+                if command == "quit":
+                    player.close()
+                else:
+                    if command == "seek":
+                        player.command("seek", 55, "absolute+exact")
+                    else:
+                        player.command("stop")
+                    while time.monotonic() - t < 2:
+                        if player.lib.mpv_wait_event(player.handle, .02).contents.id == 7:
+                            break
+                    else:
+                        self.fail("playback did not finish")
+                    if command == "seek":
+                        self.assertTrue(any(start >= 9 << 20 for start, _ in origin.requests))
+                self.assertLess(time.monotonic() - t, 2)
 
     def test_published_prefix_is_read_before_its_range_completes(self):
         # The first parallel range goes quiet halfway while later ranges are

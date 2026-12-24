@@ -1425,13 +1425,12 @@ static void handle_eof(struct MPContext *mpctx)
                         !mpctx->vo_chain->track->dec) ||
                        (mpctx->ao_chain && mpctx->ao_chain->track &&
                         !mpctx->ao_chain->track->dec);
-        if (waiting) {
-            struct demux_reader_state s;
+        struct demux_reader_state s = {0};
+        if (mpctx->demuxer)
             demux_get_reader_state(mpctx->demuxer, &s);
-            if (!s.eof)
-                return;
-        }
-        mpctx->stop_play = AT_END_OF_FILE;
+        if (waiting && !s.eof)
+            return;
+        mpctx->stop_play = s.read_error ? PT_ERROR : AT_END_OF_FILE;
     }
 }
 

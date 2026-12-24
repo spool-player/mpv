@@ -33,6 +33,7 @@ API changes
 ::
 
  --- Spool fork ---
+ 2.9    - distinguish network read interruptions with MPV_ERROR_NETWORK.
  2.8    - expose mpv_initialize_opts() to apply command-line overrides after
           config parsing and before input, script and video initialization.
         - expose mpv_get_audio_decode_cpu_time_ns() for decoder diagnostics.

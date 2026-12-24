@@ -376,7 +376,12 @@ typedef enum mpv_error {
     /**
      * Unspecified error.
      */
-    MPV_ERROR_GENERIC           = -20
+    MPV_ERROR_GENERIC           = -20,
+    /**
+     * A network interruption ended a media read. Opening an unreadable
+     * file still reports MPV_ERROR_LOADING_FAILED.
+     */
+    MPV_ERROR_NETWORK           = -21
 } mpv_error;
 
 /**

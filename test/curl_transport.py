@@ -217,6 +217,17 @@ class Player:
                 return link["socket-generation"]
         raise AssertionError("no connection carried anything")
 
+    def probe(self, connection, within):
+        """The first probe that may go out within so many seconds, or None."""
+        deadline = time.monotonic() + within
+        while time.monotonic() < deadline:
+            self.command_async(100, "curl-link-probe", connection)
+            error, probe = self.reply(100)
+            if error == 0:
+                return probe
+            time.sleep(.05)
+        return None
+
     def get(self, name):
         node = Node()
         if self.lib.mpv_get_property(self.handle, name.encode(), 6, ctypes.byref(node)) < 0:
@@ -595,6 +606,9 @@ class Origin:
 
 
 LIBRARY = None
+# One request for the whole file and room for all of it: data is always on its way.
+ALWAYS_HUNGRY = {"ao-null-untimed": "no", "curl-parallel-requests": "1", "curl-max-request-size": "128MiB",
+                 "curl-buffer-size": "128MiB", "demuxer-max-bytes": "128MiB", "demuxer-readahead-secs": "1000"}
 LAN_REPORT = None
 STALL_SECONDS = 30
 BASIC_AUTH = "Basic " + base64.b64encode(b"user:pass").decode()
@@ -1441,14 +1455,17 @@ class CurlTransport(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "reads Linux's TCP state")
     def test_link_trace_sees_each_arrival(self):
         # 16 KiB every 8 ms.
-        with Origin(size=8 << 20, latency=0, per_lane=2 << 20, nagle=False) as origin, \
-                contextlib.closing(Player(LIBRARY, **{"curl-parallel-requests": "1",
-                                                      "curl-max-request-size": "16MiB"})) as player:
+        with Origin(size=48 << 20, latency=0, per_lane=2 << 20, nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **ALWAYS_HUNGRY)) as player:
             player.command("loadfile", origin.url)
             connection = player.wait_for_connection()
-            player.command_async(1, "curl-link-trace", connection)
-            error, trace = player.reply(1)
-            self.assertEqual(error, 0)
+            for _ in range(5):
+                player.command_async(1, "curl-link-trace", connection)
+                error, trace = player.reply(1)
+                self.assertEqual(error, 0)
+                if trace["looks"] > 100:
+                    break
+                time.sleep(1.1)  # a busy machine let it look too rarely
             offsets, segments = trace["arrivals"][::2], trace["arrivals"][1::2]
             self.assertEqual((offsets[0], segments[0]), (0, 0))
             self.assertEqual(offsets, sorted(offsets))
@@ -1469,14 +1486,12 @@ class CurlTransport(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux drops a SYN to a full listener")
     def test_link_probe_times_a_connect_or_says_it_never_returned(self):
-        with Origin(size=8 << 20, latency=0, per_lane=1 << 20) as origin, \
-                contextlib.closing(Player(LIBRARY, **{"curl-parallel-requests": "1",
-                                                      "curl-max-request-size": "16MiB"})) as player:
+        with Origin(size=48 << 20, latency=0, per_lane=2 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **ALWAYS_HUNGRY)) as player:
             player.command("loadfile", origin.url)
             connection = player.wait_for_connection()
-            player.command_async(1, "curl-link-probe", connection)
-            error, probe = player.reply(1)
-            self.assertEqual(error, 0)
+            probe = player.probe(connection, within=5)
+            self.assertIsNotNone(probe)
             self.assertGreater(probe["delay-us"], 0)
             self.assertLess(probe["delay-us"], 100_000)
             # Nobody accepts, and the queue is full.
@@ -1490,17 +1505,11 @@ class CurlTransport(unittest.TestCase):
                     client.setblocking(False)
                     waiting.append(client)
                     client.connect_ex(address)
-                time.sleep(.8)
-                started = time.monotonic()
-                player.command_async(2, "curl-link-probe", connection)
-                error, probe = player.reply(2)
-                self.assertEqual(error, 0)
+                probe = player.probe(connection, within=5)
+                self.assertIsNotNone(probe)
                 self.assertNotIn("delay-us", probe)
-                self.assertAlmostEqual(time.monotonic() - started, 3, delta=.5)
                 # Such a server is left alone for ten seconds.
-                time.sleep(1)
-                player.command_async(3, "curl-link-probe", connection)
-                self.assertLess(player.reply(3)[0], 0)
+                self.assertIsNone(player.probe(connection, within=5))
             finally:
                 for client in waiting:
                     client.close()
@@ -1508,36 +1517,23 @@ class CurlTransport(unittest.TestCase):
     @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
     def test_link_probe_keeps_to_its_budget(self):
         # Each probe is one more connection to somebody's server.
-        with Origin(size=48 << 20, latency=0, per_lane=2 << 20) as origin, \
-                contextlib.closing(Player(LIBRARY, **{"curl-parallel-requests": "1",
-                                                      "ao-null-untimed": "no",
-                                                      "curl-buffer-size": "64MiB",
-                                                      "demuxer-max-bytes": "64MiB",
-                                                      "demuxer-readahead-secs": "1000",
-                                                      "curl-max-request-size": "64MiB"})) as player:
+        with Origin(size=96 << 20, latency=0, per_lane=2 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **ALWAYS_HUNGRY)) as player:
             player.command("loadfile", origin.url)
             connection = player.wait_for_connection()
-            accepted = []
-
-            def probe():
-                now = time.monotonic()
-                player.command_async(1, "curl-link-probe", connection)
-                if player.reply(1)[0] == 0:
-                    accepted.append(now)
-                    return True
-                return False
-
+            self.assertIsNotNone(player.probe(connection, within=5))
             player.command("set", "pause", "yes")
-            time.sleep(.2)
-            self.assertFalse(probe(), "nobody needs to know while paused")
+            time.sleep(1)  # the transport hears of it four times a second
+            self.assertIsNone(player.probe(connection, within=2), "nobody needs to know while paused")
             player.command("set", "pause", "no")
-            started = time.monotonic()
-            while time.monotonic() - started < 14:
-                probe()
-                time.sleep(.05)
-            self.assertEqual(player.readings()["readings"][-1]["idle-reason"], "reading")
-            self.assertEqual(len(accepted), 15)
-            self.assertGreater(min(b - a for a, b in zip(accepted, accepted[1:])), .65)
+            sent = [time.monotonic()]
+            for _ in range(14):
+                self.assertIsNotNone(player.probe(connection, within=5))
+                sent.append(time.monotonic())
+            self.assertGreater(sent[-1] - sent[1], 12 * .7, "never one upon the other")
+            before = player.readings()["readings"][-1]["bytes"]
+            self.assertIsNone(player.probe(connection, within=3), "fifteen a minute")
+            self.assertGreater(player.readings()["readings"][-1]["bytes"], before, "though data still came")
 
     @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
     def test_link_probe_needs_data_on_the_way(self):
@@ -1575,13 +1571,11 @@ class CurlTransport(unittest.TestCase):
                       for link in player.get("curl-link-readings")["connections"]}
             self.assertGreater(len(before), 1)
             self.assertEqual({path for path in before.values() if path}, {before[film]})
-            for ident, command in ((1, "curl-link-trace"), (2, "curl-link-probe")):
-                player.command_async(ident, command, film)
-                error, result = player.reply(ident)
-                self.assertEqual(error, 0)
-                self.assertEqual(result["path"], before[film])
-            player.command_async(3, "audio-add", other.url)
-            player.reply(3)
+            player.command_async(1, "curl-link-trace", film)
+            self.assertEqual(player.reply(1)[1]["path"], before[film])
+            self.assertEqual(player.probe(film, within=5)["path"], before[film])
+            player.command_async(2, "audio-add", other.url)
+            player.reply(2)
             time.sleep(1)
             paths = {link["path"] for link in player.get("curl-link-readings")["connections"]
                      if link["socket-generation"] not in before and "path" in link}

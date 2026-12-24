@@ -8,6 +8,7 @@ The fixture is the real HTTP boundary. It does not mock scheduling or metrics.
 
 import argparse
 import array
+import base64
 import contextlib
 import ctypes
 import hashlib
@@ -148,6 +149,7 @@ class Player:
         if not self.handle:
             raise RuntimeError("mpv_create failed")
         defaults = {"config": "no", "terminal": "no", "vid": "no", "ao": "null",
+                    "ytdl": "no",
                     "ao-null-untimed": "yes", "idle": "yes", "cache": "yes",
                     "demuxer-max-bytes": "64KiB", "demuxer-readahead-secs": "0.1",
                     "curl-enabled": "yes", "curl-max-request-size": "256KiB",
@@ -155,10 +157,12 @@ class Player:
         defaults.update(options)
         try:
             for key, value in defaults.items():
-                self.check(
-                    self.lib.mpv_set_option_string(self.handle, key.encode(), str(value).encode()),
-                    key,
-                )
+                result = self.lib.mpv_set_option_string(self.handle, key.encode(), str(value).encode())
+                # Refused loads must not launch an external downloader. Builds
+                # without Lua have no ytdl option (MPV_ERROR_OPTION_NOT_FOUND).
+                if key == "ytdl" and result == -5:
+                    continue
+                self.check(result, key)
             self.check(self.lib.mpv_initialize(self.handle), "initialize")
         except BaseException:
             self.close()
@@ -222,7 +226,7 @@ class Player:
             priors = []
             if self.initial_requests:
                 priors.append({"requests": self.initial_requests, "http-version": 0,
-                    "receive-profile": 0, "receive-bytes": 0, "range-bytes": 0,
+                    "range-bytes": 0,
                     "ordered-bytes-per-second": 1 << 20, "ttfb-ms": self.prior_ttfb_ms,
                     "updated-at-ms": int(time.time() * 1000), "source": 1, "samples": 1})
             self.configure(epoch, max_requests=self.maximum_requests,
@@ -249,9 +253,9 @@ class Player:
             if first_progress is None and position is not None and position > 0:
                 first_progress = time.monotonic() - started
             if event.id == 7:
-                if not was_loaded:
-                    raise AssertionError("transport failed before file-loaded")
                 end = ctypes.cast(event.data, ctypes.POINTER(EndFile)).contents
+                if not was_loaded:
+                    raise AssertionError(f"transport failed before file-loaded: error={end.error}")
                 if end.reason != 0:
                     raise AssertionError(
                         f"playback did not reach EOF: reason={end.reason}, error={end.error}",
@@ -315,6 +319,7 @@ class Origin:
         self.peers: list[tuple[str, int]] = []  # per GET: the client end of its connection
         self.heads: list[tuple[str, int]] = []  # the same, per HEAD
         self.authorizations: list[tuple[str, str | None]] = []  # per request: method, credentials
+        self.cookie_seen = False
         self.redirects: dict[str, str] = {}  # request path: the Location a GET of it answers
         self.redirect_status = 302
         self.redirect_ranges = None
@@ -324,6 +329,7 @@ class Origin:
         self.pause_started = threading.Event()
         self.pause_window = None
         self.active = 0
+        self.reject = None  # under lock, (path, offset) -> (HTTP status, Retry-After) or None
         self.lock = threading.Lock()
         self.disk = threading.Lock()
         self.next_shared = 0
@@ -369,6 +375,8 @@ class Origin:
             def do_GET(self):
                 location = origin.redirects.get(self.path)
                 with origin.lock:
+                    origin.authorizations.append(("GET", self.headers.get("Authorization")))
+                    origin.cookie_seen |= bool(self.headers.get("Cookie"))
                     if origin.requests and origin.redirect_ranges:
                         location = origin.redirect_ranges
                     origin.referrers.append(self.headers.get("Referer"))
@@ -396,8 +404,16 @@ class Origin:
                 if origin.cap and match:
                     end = min(end, start + origin.cap)
                 with origin.lock:
+                    rejection = origin.reject and origin.reject(self.path, start)
+                    if rejection:
+                        status, delay = rejection
+                        self.send_response(status)
+                        if delay is not None:
+                            self.send_header("Retry-After", str(delay))
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     origin.peers.append(self.client_address)
-                    origin.authorizations.append(("GET", self.headers.get("Authorization")))
                     if origin.tls:
                         origin.resumed.append(self.connection.session_reused)
                     inject = bool(
@@ -527,10 +543,15 @@ class Origin:
         scheme = "https" if self.tls else "http"
         return f"{scheme}://127.0.0.1:{self.server.server_port}/fixture.wav"
 
+    @property
+    def authenticated_url(self):
+        return self.url.replace("://", "://user:pass@")
+
 
 LIBRARY = None
 LAN_REPORT = None
 STALL_SECONDS = 30
+BASIC_AUTH = "Basic " + base64.b64encode(b"user:pass").decode()
 
 
 def make_certificate(directory):
@@ -744,6 +765,201 @@ class CurlTransport(unittest.TestCase):
                 finally:
                     player.close()
                 self.assertEqual(output.read_bytes(), origin.pcm)
+
+    def test_transient_server_errors_preserve_pcm(self):
+        for case in ("probe", "outage", "backoff"):
+            with self.subTest(case=case), Origin(size=4 << 20, latency=.005,
+                    per_lane=8 << 20, etag='"v1"') as origin, tempfile.TemporaryDirectory() as directory:
+                attempts = []
+
+                def reject(path, start):
+                    # Let the WAV probe seek back to the audio payload first.
+                    if case != "probe" and start < 2 << 20:
+                        return
+                    # A late first retry may already outlast a 300 ms outage.
+                    # Force two rejections of the same range to time both waits.
+                    if case == "backoff" and attempts and start != attempts[0][0]:
+                        return
+                    attempts.append((start, time.monotonic()))
+                    if case == "backoff":
+                        if len(attempts) <= 2:
+                            return 503, None
+                    elif attempts[-1][1] - attempts[0][1] < .3:
+                        return 503, 1 if case == "probe" else None
+
+                origin.reject = reject
+                output = pathlib.Path(directory) / "actual.pcm"
+                with contextlib.closing(Player(LIBRARY, **{
+                        "ao": "pcm", "ao-pcm-file": output, "ao-pcm-waveheader": "no",
+                        "audio-format": "s16", "curl-fixed-requests": "4"})) as player:
+                    player.play(origin.url, timeout=10)
+                self.assertTrue(output.read_bytes() == origin.pcm)
+                times = [t for start, t in attempts if start == attempts[0][0]]
+                if case == "backoff":
+                    self.assertGreaterEqual(times[1] - times[0], .24)
+                    self.assertGreaterEqual(times[2] - times[1], .48)
+                    self.assertGreaterEqual(times[2] - times[0], .7)
+                elif case == "probe":
+                    self.assertGreaterEqual(times[1] - times[0], .95)
+                else:
+                    self.assertGreaterEqual(times[-1] - times[0], .3)
+
+    def test_rate_limit_keeps_two_lanes(self):
+        with Origin(size=4 << 20, latency=.02, per_lane=4 << 20) as origin:
+            refused = []
+
+            def reject(path, start):
+                if origin.active >= 2:
+                    refused.append(start)
+                    return 429, None
+
+            origin.reject = reject
+            with contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4"})) as player:
+                metrics = player.play(origin.url, timeout=12)["metrics"]
+            self.assertTrue(refused)
+            self.assertEqual(metrics["selected-requests"], 2)
+            self.assertGreaterEqual(metrics["consumer-delivered-bytes"], len(origin.payload))
+
+    def test_busy_lanes_recover_one_at_a_time(self):
+        with Origin(size=12 << 20, latency=.04, per_lane=2 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",
+                    "curl-buffer-size": "1MiB"})) as player:
+            # Both refusals belong to the same burst. If the first
+            # reply races ahead of the next request the lane can recover
+            # before the server even sees the second one.
+            burst = threading.Condition(origin.lock)
+            limited = []
+
+            def reject(path, start):
+                if start > 3 << 20 and len(limited) < 2:
+                    limited.append(start)
+                    burst.notify_all()
+                    burst.wait_for(lambda: len(limited) == 2, timeout=1)
+                    return 503, None
+
+            origin.reject = reject
+            result = player.play(origin.url, timeout=12)
+            self.assertEqual(len(limited), 2)
+            lanes = [m["selected-requests"] for _, m in result["samples"]]
+            first = lanes.index(2)
+            third = lanes.index(3, first)
+            self.assertIn(4, lanes[third:])
+
+    def test_pause_does_not_consume_the_outage_limit(self):
+        with Origin(size=5 << 20, latency=.005, per_lane=8 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "1",
+                    "curl-buffer-size": "512KiB"})) as player:
+            online = threading.Event()
+            refused = threading.Event()
+
+            def reject(path, start):
+                if start >= 3 << 20 and not online.is_set():
+                    refused.set()
+                    return 503, 1
+
+            def pause(p):
+                self.assertTrue(refused.wait(3))
+                p.set("pause", "yes")
+                epoch = p.get("curl-transport-metrics")["playback-epoch"]
+                update = {"format": 2, "op": 1, "playback-epoch": epoch}
+                self.assertGreaterEqual(p.transport_control(dict(update, **{"suspend-retries": True})), 0)
+                refused.clear()
+                self.assertFalse(refused.wait(16), "retried during background suspension")
+                online.set()
+                self.assertGreaterEqual(p.transport_control(dict(update, **{"suspend-retries": False})), 0)
+                p.set("pause", "no")
+
+            origin.reject = reject
+            player.configure(1)
+            player.play(origin.url, loaded=pause, timeout=26)
+
+    def test_exhausted_server_errors_are_not_eof(self):
+        with Origin(size=8 << 20, latency=.004, per_lane=8 << 20) as origin:
+            origin.reject = lambda path, start: (503, None) if start >= 6 << 20 else None
+            with contextlib.closing(Player(LIBRARY, **{"curl-max-retries": "1",
+                    "curl-fixed-requests": "4"})) as player:
+                started = time.monotonic()
+                with self.assertRaisesRegex(AssertionError, "reason=4, error=-21"):
+                    player.play(origin.url, timeout=22)
+                self.assertGreaterEqual(time.monotonic() - started, 14.9)
+
+    def test_corrective_seeks_do_not_restart_an_outage(self):
+        with Origin(size=32 << 20, latency=.005, per_lane=16 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "1",
+                    "curl-buffer-size": "512KiB"})) as player:
+            dry = threading.Event()
+
+            def reject(path, start):
+                if start >= 6 << 20:
+                    dry.set()
+                    return 503, None
+
+            def chase_clock(p):
+                self.assertTrue(dry.wait(3))
+                for second in range(40, 53, 3):
+                    time.sleep(2)
+                    p.command("seek", second, "absolute+exact")
+
+            origin.reject = reject
+            with self.assertRaisesRegex(AssertionError, "reason=4, error=-21"):
+                player.play(origin.url, loaded=chase_clock, timeout=20)
+
+    def test_external_audio_read_error_reaches_player(self):
+        with Origin(size=8 << 20, latency=.005, per_lane=8 << 20) as origin, \
+                tempfile.TemporaryDirectory() as directory:
+            main = pathlib.Path(directory) / "local.wav"
+            main.write_bytes(origin.payload)
+            origin.reject = lambda path, start: (403, None) if start >= 6 << 20 else None
+            with contextlib.closing(Player(LIBRARY, aid="2")) as player:
+                keep = []
+                tracks = encode([origin.url], keep)
+                player.check(player.lib.mpv_set_property(
+                    player.handle, b"audio-files", 6, ctypes.byref(tracks)), "audio-files")
+                with self.assertRaisesRegex(AssertionError, "reason=4, error=-"):
+                    player.play(str(main), timeout=8)
+                self.assertGreater(len(origin.tokens), len(origin.requests))
+
+    def test_retry_after_cannot_extend_the_outage_deadline(self):
+        with Origin(size=4096) as origin, contextlib.closing(Player(LIBRARY)) as player:
+            origin.reject = lambda path, start: (503, 60)
+            started = time.monotonic()
+            with self.assertRaisesRegex(AssertionError, "before file-loaded: error=-21"):
+                player.play(origin.url, timeout=20)
+            self.assertGreaterEqual(time.monotonic() - started, 14.9)
+            self.assertEqual(len(origin.tokens), 4)
+
+    def test_seek_stop_and_quit_interrupt_retry_after(self):
+        for command in ("seek", "stop", "quit"):
+            with self.subTest(command=command), Origin(size=12 << 20, latency=.002,
+                    per_lane=16 << 20) as origin, contextlib.closing(Player(LIBRARY, **{
+                        "curl-fixed-requests": "1", "curl-buffer-size": "512KiB"})) as player:
+                waiting = threading.Event()
+
+                def reject(path, start):
+                    if 6 << 20 <= start < 9 << 20:
+                        waiting.set()
+                        return 503, 12
+
+                origin.reject = reject
+                player.command("loadfile", origin.url)
+                self.assertTrue(waiting.wait(6))
+                time.sleep(.1)
+                t = time.monotonic()
+                if command == "quit":
+                    player.close()
+                else:
+                    if command == "seek":
+                        player.command("seek", 55, "absolute+exact")
+                    else:
+                        player.command("stop")
+                    while time.monotonic() - t < 2:
+                        if player.lib.mpv_wait_event(player.handle, .02).contents.id == 7:
+                            break
+                    else:
+                        self.fail("playback did not finish")
+                    if command == "seek":
+                        self.assertTrue(any(start >= 9 << 20 for start, _ in origin.requests))
+                self.assertLess(time.monotonic() - t, 2)
 
     def test_published_prefix_is_read_before_its_range_completes(self):
         # The first parallel range goes quiet halfway while later ranges are
@@ -1043,60 +1259,29 @@ class CurlTransport(unittest.TestCase):
             self.assertLess(demand, 1536000 * 1.25)
 
     @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
-    def test_fixed_receive_windows_are_applied_before_connect_and_clamps_are_reported(self):
-        # This owns the real socket contract, including Linux's doubled
-        # accounting. User-space curl buffer settings cannot make it pass.
-        for mode in ("os-auto", "measured", "fixed"):
-            with (
-                self.subTest(mode=mode),
-                Origin(size=4 << 20, latency=0.04) as origin,
-                tempfile.TemporaryDirectory() as directory,
-            ):
-                output = pathlib.Path(directory) / "receive-window.pcm"
-                player = Player(LIBRARY, **{"curl-fixed-requests": "4",
-                    "curl-receive-mode": mode, "curl-receive-bytes": "4MiB",
-                    "ao": "pcm", "ao-pcm-file": output,
-                    "ao-pcm-waveheader": "no", "audio-format": "s16"})
-                try:
-                    receive_mode = 2 if mode == "fixed" else 1 if mode == "measured" else 0
-                    player.configure(1, max_requests=4, fixed_requests=4,
-                        receive_mode=receive_mode, receive_bytes=4 << 20)
-                    player.check(player.transport_control({"format": 2, "op": 1,
-                        "playback-epoch": 1, "joint-extra-grant-bytes": 64 << 20,
-                        "background-network": False}), "grant")
-                    result = player.play(origin.url)
-                finally:
-                    player.close()
-                connections = [row for _, metrics in result["samples"]
-                    for row in metrics["connections"] if row["socket-generation"]]
-                self.assertTrue(connections)
-                for row in connections:
-                    requested = row["receive-requested-bytes"]
-                    self.assertEqual(requested, 4 << 20 if mode == "fixed" else 0)
-                    effective = row["receive-effective-bytes"]
-                    self.assertGreater(effective, 0)
-                    if mode == "fixed":
-                        accounted = (
-                            effective // 2 if sys.platform.startswith("linux") else effective
-                        )
-                        self.assertEqual(row["receive-status"], 1 if accounted >= requested else 2)
-                    else:
-                        self.assertEqual(row["receive-status"], 0)
-                self.assertEqual(output.read_bytes(), origin.pcm)
+    def test_tcp_leaves_receive_buffers_to_the_kernel(self):
+        with Origin(size=4 << 20) as origin, contextlib.closing(Player(LIBRARY)) as player:
+            result = player.play(origin.url)
+            connections = [row for _, metrics in result["samples"]
+                           for row in metrics["connections"] if row["socket-generation"]]
+            self.assertTrue(connections)
+            for row in connections:
+                self.assertEqual(row["receive-requested-bytes"], 0)
+                self.assertGreater(row["receive-effective-bytes"], 0)
+                self.assertEqual(row["receive-status"], 0)
 
     def test_transport_restrictions_are_validated_atomically(self):
         player = Player(LIBRARY)
         try:
             player.configure(1, max_requests=3, fixed_requests=2,
-                explore=False, http_mode=2, receive_mode=2, receive_bytes=4 << 20,
+                explore=False, http_mode=2,
                 primary_origin="https://example.invalid:443", transport_samples=[])
             invalid_controls: tuple[dict[str, object], ...] = (
                 {"max-requests": 0},
                 {"max-requests": 17},
                 {"max-requests": 2, "fixed-requests": 3},
-                {"receive-mode": 3},
-                {"receive-bytes": 1024},
-                {"receive-bytes": 17 << 20},
+                {"receive-mode": 2},
+                {"receive-bytes": 4 << 20},
                 {"http-mode": 4},
                 {"explore": 1},
                 {"primary-origin": "https://example.invalid/media"},
@@ -1110,8 +1295,7 @@ class CurlTransport(unittest.TestCase):
                     self.assertLess(player.transport_control(
                         {"format": 2, "op": 0, "playback-epoch": 2, **bad}), 0)
                     self.assertEqual(player.get("curl-transport-metrics")["playback-epoch"], 1)
-            sample = {"requests": 2, "http-version": 20, "receive-profile": 0,
-                      "receive-bytes": 0, "range-bytes": 524288,
+            sample = {"requests": 2, "http-version": 20, "range-bytes": 524288,
                       "ordered-bytes-per-second": 8000000, "ttfb-ms": 70.0,
                       "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3}
             player.configure(2, transport_samples=[sample])
@@ -1120,6 +1304,36 @@ class CurlTransport(unittest.TestCase):
                 "playback-epoch": 2, "joint-extra-grant-bytes": 129 << 20}), 0)
         finally:
             player.close()
+
+    def test_matching_playback_sample_guides_startup(self):
+        # A healthy single request already covers this stream. A saved
+        # playback measurement has a concrete HTTP version and range size,
+        # unlike the protocol-agnostic speed probe.
+        with Origin(size=1 << 20, latency=.025, per_lane=2 << 20) as origin:
+            player = Player(LIBRARY)
+            sample = {"requests": 1, "http-version": 11, "range-bytes": 64 << 10,
+                      "ordered-bytes-per-second": 2000000, "ttfb-ms": 25.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3}
+            try:
+                player.configure(1, max_requests=4, delivery_bitrate=1536000.,
+                                 primary_origin=origin.url.rsplit("/", 1)[0],
+                                 transport_samples=[sample])
+                result = player.play(origin.url)
+                self.assertEqual(result["metrics"]["peak-active-requests"], 1)
+            finally:
+                player.close()
+
+    def test_saved_larger_range_guides_growth(self):
+        with Origin(size=1 << 20, latency=.11, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            sample = {"requests": 1, "http-version": 11, "range-bytes": 256 << 10,
+                      "ordered-bytes-per-second": 2000000, "ttfb-ms": 110.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3}
+            player.configure(1, max_requests=4, fixed_requests=1,
+                             primary_origin=origin.url.rsplit("/", 1)[0], transport_samples=[sample])
+            player.play(origin.url)
+            start, end = origin.requests[1]
+            self.assertEqual(end - start, 256 << 10)
 
     def test_socket_and_host_probes_match_the_kernel(self):
         # RTT comes from the kernel's TCP state, not request timing, and host
@@ -1139,6 +1353,21 @@ class CurlTransport(unittest.TestCase):
         # Loopback RTT is far below the origin's 50 ms response delay.
         self.assertLess(max(rtts), 20)
         self.assertTrue(any(metrics["max-socket-receive-buffer-bytes"] > 0 for metrics in live))
+        connections = [row for sample in live for row in sample["connections"]
+                       if row["transport"] == 1 and row["socket-generation"]]
+        self.assertTrue(any(row["unread-bytes"] >= 0 for row in connections))
+        self.assertTrue(any(row["idle-reason"] == 1 for row in connections))
+        # Linux 4.6 added the receive byte counter. Older kernels must report
+        # unavailable, not a fabricated zero or a different TCP statistic.
+        totals = {}
+        for row in connections:
+            key = row["socket-generation"]
+            received = row["tcp-bytes-received"]
+            self.assertGreaterEqual(received, totals.get(key, -1))
+            totals[key] = received
+            self.assertGreaterEqual(row["tcp-out-of-order-packets"], -1)
+        if any(total >= 0 for total in totals.values()):
+            self.assertGreater(sum(totals.values()), 0)
         metrics = result["metrics"]
         self.assertGreater(metrics["sockets-opened"], 0)
         rmem_max = int(pathlib.Path("/proc/sys/net/core/rmem_max").read_text())
@@ -1198,6 +1427,25 @@ class CurlTransport(unittest.TestCase):
             self.assertTrue(metrics["background-network"])
             # Throughout background traffic no capacity sample is accepted.
             self.assertEqual(metrics["capacity-samples"], after["capacity-samples"])
+
+    def test_paused_core_does_not_stop_another_core_learning(self):
+        # The first player's ring is full. Its open request uses no bandwidth.
+        with Origin(size=2 << 20) as idle, Origin(size=5 << 20, per_lane=1 << 20) as active:
+            parked = Player(LIBRARY, **{"pause": "yes", "curl-buffer-size": "64KiB",
+                                        "curl-max-request-size": "0"})
+            playing = Player(LIBRARY, **{"curl-fixed-requests": "1"})
+            try:
+                parked.command("loadfile", idle.url)
+                deadline = time.monotonic() + 5
+                while parked.get("curl-transport-metrics")["ring-wait-seconds"] <= 0:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.025)
+                result = playing.play(active.url)
+                self.assertEqual(parked.get("curl-transport-metrics")["active-requests"], 1)
+                self.assertGreater(result["metrics"]["capacity-samples"], 0)
+            finally:
+                playing.close()
+                parked.close()
 
     def test_cores_share_tls_sessions(self):
         # Every playback starts a new core. A second core must resume the
@@ -1284,6 +1532,119 @@ class CurlTransport(unittest.TestCase):
             finally:
                 player.close()
         self.assertEqual(set(entry.tokens), {("redirect", "secret"), ("media", "secret")})
+
+    def test_expired_redirect_refreshes_without_credentials(self):
+        for status in (401, 403, 404, 410):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory, \
+                    Origin(size=4096) as entry, \
+                    Origin(size=16 * 192000, latency=.005, per_lane=8 << 20, etag='"v1"') as media:
+                # Whole seconds of raw PCM need neither a probe seek nor
+                # final packet padding. Tie each expiry to a byte offset.
+                media.payload = media.pcm
+                entry.redirects["/fixture.wav"] = media.url + "?0"
+                cookies = pathlib.Path(directory) / "cookies"
+                cookies.write_text("127.0.0.1\tFALSE\t/\tFALSE\t0\tfixture\tsecret\n")
+                output = pathlib.Path(directory) / "actual.pcm"
+
+                def expire(path, start):
+                    generation = int(path.split("?")[1])
+                    if start >= (generation + 1) << 20:
+                        entry.redirects["/fixture.wav"] = media.url + f"?{generation + 1}"
+                        return status, None
+
+                media.reject = expire
+                with contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                        "cookies": "yes", "cookies-file": cookies,
+                        "ao": "pcm", "ao-pcm-file": output, "ao-pcm-waveheader": "no", "audio-format": "s16",
+                        "http-header-fields": "X-Fixture-Token: secret", "referrer": entry.url})) as player:
+                    result = player.play(entry.authenticated_url, timeout=10)
+                self.assertEqual(entry.tokens, [("redirect", "secret")] * 3)
+                self.assertEqual(set(entry.authorizations), {("GET", BASIC_AUTH)})
+                self.assertTrue(entry.cookie_seen)
+                self.assertFalse(media.cookie_seen)
+                self.assertEqual(set(media.tokens), {("media", None)})
+                self.assertEqual(set(media.authorizations), {("GET", None)})
+                self.assertEqual(set(media.referrers), {None})
+                self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
+                self.assertTrue(output.read_bytes() == media.pcm)
+
+    def test_refresh_is_bounded_when_the_new_target_also_refuses(self):
+        with Origin(size=4096) as entry, Origin(size=4096) as media, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            entry.redirects["/fixture.wav"] = media.url
+            media.reject = lambda path, start: (403, None)
+            with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+                player.play(entry.url, timeout=5)
+            self.assertEqual(len(entry.tokens), 2)
+            self.assertEqual(len(media.tokens), 2)
+
+    def test_only_http_and_https_can_open_or_receive_a_redirect(self):
+        # A failed load alone wouldn't show whether curl contacted an FTP
+        # server. Leave its listen queue untouched until the load ends.
+        with socket.socket() as target, Origin(size=1 << 20) as entry:
+            target.bind(("127.0.0.1", 0))
+            target.listen()
+            target.setblocking(False)
+            ftp = f"ftp://127.0.0.1:{target.getsockname()[1]}/fixture.wav"
+            entry.redirects = {"/fixture.wav": ftp}
+            for url in (ftp, entry.url):
+                with self.subTest(url=url), contextlib.closing(Player(LIBRARY)) as player:
+                    with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+                        player.play(url, timeout=5)
+                    with self.assertRaises(BlockingIOError):
+                        target.accept()
+            self.assertEqual(entry.tokens, [("redirect", None)])
+
+    def test_initial_userinfo_authenticates_every_range(self):
+        with Origin(size=1 << 20, etag='"v1"') as media, contextlib.closing(Player(LIBRARY)) as player:
+            player.play(media.authenticated_url)
+            self.assertGreater(len(media.requests), 1)
+            self.assertEqual(set(media.authorizations), {("GET", BASIC_AUTH)})
+
+    def test_relative_redirect_keeps_initial_userinfo(self):
+        with Origin(size=1 << 20) as entry, contextlib.closing(Player(LIBRARY)) as player:
+            entry.redirects = {"/fixture.wav": "/moved.wav"}
+            player.play(entry.authenticated_url)
+            self.assertEqual(set(entry.tokens), {("redirect", None), ("media", None)})
+            self.assertEqual(set(entry.authorizations), {("GET", BASIC_AUTH)})
+
+    def test_cross_origin_redirect_drops_initial_userinfo(self):
+        for custom in (False, True):
+            with self.subTest(custom=custom), Origin(size=1 << 20) as entry, Origin(size=1 << 20) as media:
+                entry.redirects = {"/fixture.wav": media.url}
+                options = {"referrer": entry.url} if custom else {}
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    player.play(entry.authenticated_url)
+                self.assertEqual(set(entry.authorizations), {("GET", BASIC_AUTH)})
+                self.assertGreater(len(media.requests), 1)
+                self.assertEqual(set(media.authorizations), {("GET", None)})
+
+    def test_redirect_refuses_userinfo(self):
+        # Cover automatic following and the manual cross-origin restart.
+        for custom in (False, True):
+            with self.subTest(custom=custom), Origin(size=1 << 20) as entry, Origin(size=1 << 20) as media:
+                target = media.url.replace("http://", "//user:pass@" if custom else "http://user@")
+                entry.redirects = {"/fixture.wav": "/next", "/next": target}
+                options = {"referrer": entry.url} if custom else {}
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+                        player.play(entry.url)
+                self.assertEqual(entry.tokens, [("redirect", None)] * 2)
+                self.assertEqual(media.tokens, [])
+
+    def test_https_redirect_to_http_media(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            make_certificate(tls)
+            with Origin(size=1 << 20, tls=tls) as entry, Origin(size=1 << 20) as media:
+                entry.redirects = {"/fixture.wav": media.url}
+                options = {"tls-ca-file": tls / "cert.pem", "tls-verify": "yes"}
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    player.play(entry.url)
+                self.assertTrue(media.requests)
 
     def test_redirect_strips_referrer(self):
         for status in (301, 302, 303, 307, 308):

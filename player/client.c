@@ -2096,6 +2096,7 @@ static const char *const err_table[] = {
     [-MPV_ERROR_UNSUPPORTED] = "not supported",
     [-MPV_ERROR_NOT_IMPLEMENTED] = "operation not implemented",
     [-MPV_ERROR_GENERIC] = "something happened",
+    [-MPV_ERROR_NETWORK] = "network read interrupted",
 };
 
 const char *mpv_error_string(int error)

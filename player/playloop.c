@@ -1409,6 +1409,20 @@ static void handle_eof(struct MPContext *mpctx)
      * drains and the menu frame is shown. Hold it until the user navigates,
      * rather than ending the file. */
     prevent_eof |= mpctx->disc_nav_still_frame;
+    // A selected external track has its own demuxer. Don't let video
+    // play on silently or mask a failed audio read with a clean EOF.
+    struct track *audio = mpctx->current_track[0][STREAM_AUDIO];
+    if (audio && audio->demuxer && audio->demuxer != mpctx->demuxer &&
+        mpctx->audio_status == STATUS_EOF && !mpctx->stop_play)
+    {
+        struct demux_reader_state state;
+        demux_get_reader_state(audio->demuxer, &state);
+        if (state.read_error) {
+            mpctx->error_playing = state.read_error;
+            mpctx->stop_play = PT_ERROR;
+            return;
+        }
+    }
     /* It's possible for the user to simultaneously switch both audio
      * and video streams to "disabled" at runtime. Handle this by waiting
      * rather than immediately stopping playback due to EOF.
@@ -1425,13 +1439,14 @@ static void handle_eof(struct MPContext *mpctx)
                         !mpctx->vo_chain->track->dec) ||
                        (mpctx->ao_chain && mpctx->ao_chain->track &&
                         !mpctx->ao_chain->track->dec);
-        if (waiting) {
-            struct demux_reader_state s;
+        struct demux_reader_state s = { 0 };
+        if (mpctx->demuxer)
             demux_get_reader_state(mpctx->demuxer, &s);
-            if (!s.eof)
-                return;
-        }
-        mpctx->stop_play = AT_END_OF_FILE;
+        if (waiting && !s.eof)
+            return;
+        if (s.read_error)
+            mpctx->error_playing = s.read_error;
+        mpctx->stop_play = s.read_error ? PT_ERROR : AT_END_OF_FILE;
     }
 }
 

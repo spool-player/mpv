@@ -33,6 +33,7 @@ API changes
 ::
 
  --- Spool fork ---
+ 2.8    - distinguish network read interruptions with MPV_ERROR_NETWORK.
  2.7    - add MPV_RENDER_PARAM_BACKEND for selecting the render API backend.
         - expose mpv_initialize_opts(): apply command-line overrides after
           config parsing and before input, script and video initialization.

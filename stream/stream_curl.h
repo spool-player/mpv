@@ -102,6 +102,8 @@ struct mp_curl_connection_metrics {
     int64_t receive_requested;
     int receive_status; // 0 untouched, 1 applied, 2 clamped, 3 denied
     int64_t receive_buffer, receive_window; // -1 unavailable
+    int64_t unread_bytes, tcp_bytes_received, tcp_out_of_order; // -1 unavailable
+    int idle_reason; // 0 active, 1 awaiting body, 2 gap, 3 full ring, 4 warm
     double rtt_ms; // -1 unavailable
 };
 
@@ -114,8 +116,8 @@ struct mp_curl_protocol_metrics {
 
 #define MP_CURL_MAX_SAMPLES 64
 struct mp_curl_sample {
-    int requests, http_version, receive_profile, source;
-    int64_t receive_bytes, range_bytes, ordered_bps, updated_ms, samples;
+    int requests, http_version, source;
+    int64_t range_bytes, ordered_bps, updated_ms, samples;
     double ttfb_ms;
 };
 
@@ -216,9 +218,9 @@ bool mp_curl_get_metrics(struct mpv_global *global,
 // installs one playback's media facts under a strictly newer epoch; an update
 // changes live host state for the current epoch only. Facts <= 0 are unknown.
 struct mp_curl_control {
-    int max_requests, fixed_requests, receive_mode, http_mode;
+    int max_requests, fixed_requests, http_mode;
     bool explore;
-    int64_t receive_bytes, joint_extra_grant;
+    int64_t joint_extra_grant;
     char primary_origin[512];
     int num_samples;
     struct mp_curl_sample samples[MP_CURL_MAX_SAMPLES];
@@ -231,6 +233,7 @@ struct mp_curl_control {
     bool direct_file; // delivered bytes are the original file
     // op 1: the host is fetching other data from the network (e.g. previews).
     bool background_network;
+    bool suspend_retries; // app is in the background without audio playback
 };
 
 // False when a configure conflicts with the installed one for its epoch.

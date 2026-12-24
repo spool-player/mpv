@@ -76,7 +76,7 @@ struct mp_curl_policy_decision mp_curl_h3_eligible(const struct mp_curl_h3_input
         .requested_bytes = mp_curl_udp_receive_bytes(i->demand_bps, i->scheduling_lateness_p99_ms),
         .projected_cpu = -1,
     };
-    result.reserved_bytes = result.requested_bytes * 2;
+    result.reserved_bytes = result.requested_bytes * MP_CURL_RMEM_FACTOR;
     if (!i->https || !i->http3_supported)
         return denied(result, MP_CURL_REASON_UNSUPPORTED);
     if (i->cooldown_until_ns > i->now_ns)
@@ -113,51 +113,6 @@ struct mp_curl_policy_decision mp_curl_h3_eligible(const struct mp_curl_h3_input
     if (!i->quic_batching)
         return denied(result, MP_CURL_REASON_BATCHING);
     result.eligible = true;
-    return result;
-}
-
-struct mp_curl_policy_decision mp_curl_window_candidate(const struct mp_curl_window_input *i)
-{
-    struct mp_curl_policy_decision result = { 0 };
-    if (!i->rtt_available || !positive(i->rtt_ms) || i->rtt_ms < 100 || i->physical_connections < 1
-        || i->physical_connections > 64 || !i->consumer_draining || !isfinite(i->producer_backpressure)
-        || i->producer_backpressure < 0 || i->producer_backpressure >= .05)
-        return denied(result, MP_CURL_REASON_INVALID);
-    double average = fmax(positive(i->file_average_bps) ? i->file_average_bps : 0,
-        positive(i->delivery_average_bps) ? i->delivery_average_bps : 0);
-    double burst = fmax(2 * average, positive(i->observed_peak_bps) ? i->observed_peak_bps : 0);
-    if (!positive(burst) && positive(i->observed_steady_bps))
-        burst = 2 * i->observed_steady_bps;
-    // A lone instantaneous peak is not an average-demand prior.
-    if (!positive(average) && !positive(i->observed_steady_bps))
-        return denied(result, MP_CURL_REASON_INVALID);
-    if (!positive(burst))
-        return denied(result, MP_CURL_REASON_INVALID);
-    double speed = positive(i->playback_speed) ? i->playback_speed : 1;
-    double bdp = burst * speed / 8 * i->rtt_ms / 1000 / i->physical_connections;
-    if (!positive(bdp))
-        return denied(result, MP_CURL_REASON_INVALID);
-    double target = 1.5 * bdp;
-    result.requested_bytes = rounded_mib(target, MIB, 16 * MIB);
-    result.policy_limited = target > 16 * MIB;
-    result.reserved_bytes = result.requested_bytes * 2 * i->physical_connections;
-    bool suspicion
-        = (i->receive_window_available && (double)i->receive_window_bytes < bdp) || i->receive_ceiling_suspected;
-    if (!suspicion)
-        return denied(result, MP_CURL_REASON_AUTOTUNE);
-    if (!i->manual_ceiling_available || !i->autotune_ceiling_available)
-        return denied(result, MP_CURL_REASON_UNSUPPORTED);
-    if (result.requested_bytes > i->manual_ceiling_bytes)
-        return denied(result, MP_CURL_REASON_RECEIVE_CLAMP);
-    bool short_range = i->range_bytes > 0 && (double)i->range_bytes < 8 * bdp;
-    if (i->windows && !i->slow_connection_ramp)
-        return denied(result, MP_CURL_REASON_AUTOTUNE);
-    if (i->autotune_ceiling_bytes >= result.requested_bytes && !short_range && !i->slow_connection_ramp)
-        return denied(result, MP_CURL_REASON_AUTOTUNE);
-    if (!i->socket_budget_available || result.reserved_bytes > i->available_socket_bytes)
-        return denied(result, MP_CURL_REASON_SOCKET_BUDGET);
-    result.eligible = true;
-    result.reason = MP_CURL_REASON_WINDOW;
     return result;
 }
 

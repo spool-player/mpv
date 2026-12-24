@@ -977,7 +977,8 @@ static void update_metadata(demuxer_t *demuxer)
 
 static int interrupt_cb(void *ctx)
 {
-    return demux_read_interrupted(ctx);
+    struct demuxer *demuxer = ctx;
+    return demuxer->nested_error || demux_read_interrupted(demuxer);
 }
 
 static int block_io_open(struct AVFormatContext *s, AVIOContext **pb,
@@ -995,6 +996,11 @@ static int nested_io_open(struct AVFormatContext *s, AVIOContext **pb,
     struct demuxer *demuxer = s->opaque;
     mp_require(demuxer);
     lavf_priv_t *priv = demuxer->priv;
+
+    // HLS skips failed segments. Once a read is terminal, never start
+    // another segment's retry budget while unwinding av_read_frame().
+    if (interrupt_cb(demuxer))
+        return AVERROR_EXIT;
 
     if (options && priv->opts->propagate_opts) {
         // Copy av_opts to options, but only entries that are not present in
@@ -1768,7 +1774,7 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
     update_read_stats(demux);
     if (r < 0) {
         av_packet_free(&pkt);
-        if (r == AVERROR_EOF)
+        if (r == AVERROR_EOF || demux->nested_error)
             return false;
         if (demux_read_interrupted(demux)) {
             MP_VERBOSE(demux, "read interrupted: %s.\n", av_err2str(r));

@@ -27,7 +27,6 @@ enum mp_curl_reason {
     MP_CURL_REASON_HOL = 3,
     MP_CURL_REASON_CPU = 4,
     MP_CURL_REASON_EXPLORE = 5,
-    MP_CURL_REASON_WINDOW = 6,
     MP_CURL_REASON_PROTOCOL = 7,
     MP_CURL_REASON_RANGE = 8,
     MP_CURL_REASON_MEMORY = 9,
@@ -46,7 +45,6 @@ enum mp_curl_reason {
     MP_CURL_REASON_VALIDATOR = 22,
     MP_CURL_REASON_DESCRIPTORS = 23,
     MP_CURL_REASON_BATCH = 24,
-    MP_CURL_REASON_SOCKET_BUDGET = 25,
     MP_CURL_REASON_RAW_MEMORY = 26,
     MP_CURL_REASON_FOREIGN = 27,
     MP_CURL_REASON_H3_PATH = 28,
@@ -55,15 +53,13 @@ enum mp_curl_reason {
     MP_CURL_REASON_H3_DROPS = 31,
     MP_CURL_REASON_AES = 32,
     MP_CURL_REASON_BATCHING = 33,
-    MP_CURL_REASON_RECEIVE_CLAMP = 34,
-    MP_CURL_REASON_AUTOTUNE = 35,
     MP_CURL_REASON_FLOW_CONTROL = 36,
     MP_CURL_REASON_H3_FAILED = 37,
     MP_CURL_REASON_H2_FAILED = 38,
 };
 struct mp_curl_profile {
-    int requests, connections, http_mode, http_version, receive_profile;
-    uint64_t receive_bytes, range_bytes, udp_receive_bytes;
+    int requests, connections, http_mode, http_version;
+    uint64_t range_bytes, udp_receive_bytes;
 };
 struct mp_curl_count_evidence {
     double capacity;

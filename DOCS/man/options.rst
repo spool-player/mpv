@@ -5991,10 +5991,15 @@ Network
 Network backend (libcurl)
 -------------------------
 
-When mpv is built with libcurl support, ``http://``, ``https://``, ``ftp://``
-and ``ftps://`` URLs are served by an internal libcurl-based stream backend
-instead of FFmpeg. The backend fully supports all features of libcurl, making it
-more robust and compatible with a wide range of servers and CDNs, and faster too.
+When mpv is built with libcurl support, an internal libcurl-based stream
+backend handles ``http://`` and ``https://`` URLs instead of FFmpeg. The initial
+URL may include userinfo (``user:password@``). Redirect targets must use HTTP
+or HTTPS and must not supply userinfo. A relative redirect on the same origin
+can retain the initial credentials. An HTTPS server can redirect playback to
+an HTTP server. Ranges follow redirects afresh unless custom headers, a
+referrer or a client certificate require a separate request to the target.
+On HTTP 401, 403, 404 or 410 from a redirected URL the backend can resolve the
+original address again. A successful request permits another renewal.
 
 For HTTP transfers, the backend transparently negotiates HTTP/1.1, HTTP/2
 multiplexing or HTTP/3 (QUIC) when the server offers them, with HSTS enabled
@@ -6021,10 +6026,6 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     cleanup bug that can cause crashes or memory leaks. The issue happens only
     on transfer failures or aborts.
 
-``--curl-http-version=<auto|1.0|1.1|2|2tls|2-prior-knowledge|3|3only>``
-    Select the maximum HTTP protocol version libcurl is allowed to negotiate.
-    (default: ``auto``, i.e. let libcurl pick)
-
 ``--curl-max-redirects=<0-100>``
     Maximum number of HTTP redirects to follow before reporting an error
     (default: 16).
@@ -6034,6 +6035,15 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     re-attempted after a recoverable error (timeout, connection drop,
     HTTP/2 stream reset, ...) before the stream gives up (default: 5).
     Non-seekable transfers cannot be retried and ignore this option.
+    Dropped connections back off from 250 ms to 4 seconds. HTTP 429 and 5xx
+    responses also retry the initial request and ignore the attempt count.
+    They honor Retry-After, limiting a wait to 4 seconds if it would exceed
+    the remaining budget. Retries stop after 15 seconds of waiting for data,
+    excluding user pauses. A parallel range refused with 429, or with 503
+    while other lanes receive data, lowers the concurrency limit. It rises
+    one lane at a time, with longer waits on repeated refusals (up to
+    30 seconds). For HLS, a missing file or one failed segment is skipped.
+    If a different segment also fails, playback reports a network error.
 
 ``--curl-connect-timeout=<seconds>``
     TCP/TLS connect timeout in seconds (default: 30, range 0-600). 0 lets
@@ -6081,27 +6091,14 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     invalidate the comparison. The smallest count within 90% of a demonstrated
     matching profile wins near ties. Learning survives seek.
 
-``--curl-receive-mode=<os-auto|measured|fixed>``
-    Receive-window policy (default: measured). OS-auto leaves TCP autotuning
-    untouched. Measured starts with the same baseline and admits bounded fresh
-    socket comparisons when path, kernel ceilings and memory justify them.
-    Fixed requests the size below before connecting each new TCP socket. Socket
-    reservations share the host's extra-memory grant; insufficient admission
-    preserves baseline playback and reports the effective fallback.
-
-``--curl-receive-bytes=<bytes>``
-    Fixed receive-window request, 1..16 MiB (default: 4 MiB). The kernel may clamp
-    it; requested and effective values and the outcome are reported separately.
-    The transport never changes kernel settings or requests extra privileges.
-    UDP receive buffers are sized independently; TCP overrides never apply to
-    a QUIC socket.
-
 ``--curl-http-mode=<auto|tcp|http1|prefer-h3>``
     Automatic starts with negotiated HTTPS HTTP/2 or HTTP/1.1. HTTP/3 requires
     measured path benefit, CPU/crypto, verified batching and admitted UDP buffer
     capacity. TCP disables HTTP/3, HTTP1 forces HTTP/1.1, and prefer-H3 requests
-    HTTP/3 with curl's TCP connection race. Plain HTTP always uses HTTP/1.1.
-    An explicit ``--curl-http-version`` retains precedence.
+    HTTP/3 with curl's TCP connection race. A sustained HTTP/3 shortfall
+    can return this stream to TCP without penalizing future loads. TCP
+    can spread large transfers over separate HTTP/2 connections on long
+    paths. Plain HTTP always uses HTTP/1.1.
 
     Protocol failures downgrade an unfinished validated suffix over a fresh
     connection, including one retry beyond the ordinary retry budget. HTTP/3
@@ -6110,6 +6107,15 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     persisting or exposing origin addresses. TLS verification remains enabled.
 
 The read-only ``curl-transport-capabilities`` property reports build features.
+``curl-transport-metrics/connections`` identifies active sockets by generation.
+TCP rows report ``tcp-rtt-ms``, advertised ``receive-window-bytes``, unread
+socket data in ``unread-bytes``, and cumulative ``tcp-bytes-received`` and
+``tcp-out-of-order-packets`` where the kernel supplies them. Unavailable
+readings are -1. Reordering alone does not prove loss. The ``idle-reason``
+field is 0 for recent body data, 1 before the first byte, 2 after at least
+250 ms without progress, 3 for a full ring and 4 for a discarded warm tail.
+On multiplexed connections the lowest code among active requests wins.
+
 ``curl-transport-metrics`` reports bounded numeric stream, connection, profile,
 origin-cooldown and desired/committed memory state. Socket reservations are
 conservative charges and raw-memory limits do not claim to cap process RSS or

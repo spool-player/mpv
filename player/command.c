@@ -1868,6 +1868,10 @@ static int mp_property_curl_transport_metrics(void *ctx,
         node_map_add_flag(entry, "socket-receive-buffer-available", connection->receive_buffer >= 0);
         node_map_add_int64(entry, "receive-window-bytes", connection->receive_window);
         node_map_add_flag(entry, "receive-window-available", connection->receive_window >= 0);
+        node_map_add_int64(entry, "unread-bytes", connection->unread_bytes);
+        node_map_add_int64(entry, "tcp-bytes-received", connection->tcp_bytes_received);
+        node_map_add_int64(entry, "tcp-out-of-order-packets", connection->tcp_out_of_order);
+        node_map_add_int64(entry, "idle-reason", connection->idle_reason);
         node_map_add_double(entry, "tcp-rtt-ms", connection->rtt_ms);
         node_map_add_flag(entry, "tcp-rtt-available", connection->rtt_ms >= 0);
         node_map_add_flag(entry, "http-version-available", connection->http_version != 0);
@@ -1952,8 +1956,6 @@ static int mp_property_curl_transport_metrics(void *ctx,
         struct mpv_node *entry = node_array_add(samples, MPV_FORMAT_NODE_MAP);
         node_map_add_int64(entry, "requests", sample->requests);
         node_map_add_int64(entry, "http-version", sample->http_version);
-        node_map_add_int64(entry, "receive-profile", sample->receive_profile);
-        node_map_add_int64(entry, "receive-bytes", sample->receive_bytes);
         node_map_add_int64(entry, "range-bytes", sample->range_bytes);
         node_map_add_int64(entry, "ordered-bytes-per-second", sample->ordered_bps);
         node_map_add_double(entry, "ttfb-ms", sample->ttfb_ms);
@@ -2018,10 +2020,6 @@ static bool curl_sample_field(struct mpv_node *node, const char *key,
         sample->requests = value;
     else if (!strcmp(key, "http-version") && (value == 0 || value == 11 || value == 20 || value == 30))
         sample->http_version = value;
-    else if (!strcmp(key, "receive-profile") && value <= 1)
-        sample->receive_profile = value;
-    else if (!strcmp(key, "receive-bytes") && value <= (16 << 20))
-        sample->receive_bytes = value;
     else if (!strcmp(key, "range-bytes") && value <= (16 << 20))
         sample->range_bytes = value;
     else if (!strcmp(key, "ordered-bytes-per-second") && value > 0)
@@ -2062,13 +2060,18 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
             c->joint_extra_grant = node->u.int64;
             return true;
         }
-        if (strcmp(key, "background-network") || node->format != MPV_FORMAT_FLAG)
+        if (node->format != MPV_FORMAT_FLAG)
             return false;
-        c->background_network = node->u.flag;
+        if (!strcmp(key, "background-network"))
+            c->background_network = node->u.flag;
+        else if (!strcmp(key, "suspend-retries"))
+            c->suspend_retries = node->u.flag;
+        else
+            return false;
         return true;
     }
     if (!strcmp(key, "max-requests") || !strcmp(key, "fixed-requests") ||
-        !strcmp(key, "receive-mode") || !strcmp(key, "http-mode")) {
+        !strcmp(key, "http-mode")) {
         if (!count)
             return false;
         int64_t restriction = node->u.int64;
@@ -2076,8 +2079,6 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
             c->max_requests = restriction;
         else if (!strcmp(key, "fixed-requests") && restriction <= 16)
             c->fixed_requests = restriction;
-        else if (!strcmp(key, "receive-mode") && restriction <= 2)
-            c->receive_mode = restriction;
         else if (!strcmp(key, "http-mode") && restriction <= 3)
             c->http_mode = restriction;
         else
@@ -2086,12 +2087,6 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
     }
     if (!strcmp(key, "explore") && node->format == MPV_FORMAT_FLAG) {
         c->explore = node->u.flag;
-        return true;
-    }
-    if (!strcmp(key, "receive-bytes")) {
-        if (!count || node->u.int64 < (1 << 20) || node->u.int64 > (16 << 20))
-            return false;
-        c->receive_bytes = node->u.int64;
         return true;
     }
     if (!strcmp(key, "primary-origin")) {
@@ -2173,8 +2168,7 @@ static int mp_property_curl_transport_control(void *ctx,
         return M_PROPERTY_ERROR;
     }
     struct mp_curl_control control = { .op = op->u.int64,
-        .max_requests = 4, .explore = true, .receive_mode = 1,
-        .receive_bytes = 4 << 20 };
+        .max_requests = 4, .explore = true };
     for (int n = 0; n < map->u.list->num; n++) {
         for (int previous = 0; previous < n; previous++) {
             if (!strcmp(map->u.list->keys[previous], map->u.list->keys[n]))

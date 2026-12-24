@@ -44,6 +44,7 @@ struct demux_ctrl_ts_info {
 
 struct demux_reader_state {
     bool eof, underrun, idle;
+    int read_error;
     bool bof_cached, eof_cached;
     struct demux_ctrl_ts_info ts_info;
     struct demux_ctrl_ts_info ts_per_stream[STREAM_TYPE_COUNT];
@@ -224,7 +225,7 @@ struct demuxer_params {
     struct stream *external_stream; // if set, use this, don't open or close streams
     bool allow_playlist_create;
     // result
-    bool demuxer_failed;
+    bool demuxer_failed, network_error;
 };
 
 typedef struct demuxer {
@@ -295,6 +296,9 @@ typedef struct demuxer {
     // thread-safe, only the demuxer is allowed to access the stream directly.
     // Also note that the stream can get replaced if fully_read is set.
     struct stream *stream;
+    char *failed_segment; // confirm an outage on a different segment
+    int64_t failed_offset;
+    int nested_error; // terminal error on a segment, cleared on seek
 } demuxer_t;
 
 void demux_free(struct demuxer *demuxer);

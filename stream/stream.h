@@ -61,6 +61,7 @@
 
 // end flags for stream_open_ext (the naming convention sucks)
 
+#define STREAM_NETWORK_ERROR -4
 #define STREAM_UNSAFE -3
 #define STREAM_NO_MATCH -2
 #define STREAM_UNSUPPORTED -1
@@ -308,6 +309,8 @@ typedef struct stream {
 
     int64_t pos;
     int eof; // valid only after read calls that returned a short result
+    int read_error; // negative mpv error for a terminal short read
+    struct demuxer *reader; // interruptible packet read, on the reader thread
     int mode; //STREAM_READ or STREAM_WRITE
     int stream_origin; // any STREAM_ORIGIN_*
     void *priv; // used for DVD, TV, RTSP etc

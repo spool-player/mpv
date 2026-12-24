@@ -207,6 +207,7 @@ struct demux_internal {
 
     bool warned_queue_overflow;
     bool eof;                   // whether we're in EOF state
+    int read_error;
     double min_secs;
     double hyst_secs;           // stop reading till there's hyst_secs remaining
     size_t hyst_bytes;          // stop reading till there's hyst_bytes remaining
@@ -2458,8 +2459,12 @@ static bool read_packet(struct demux_internal *in)
     struct demux_packet *pkt = NULL;
 
     bool eof = true;
+    if (demux->stream)
+        demux->stream->reader = demux;
     if (demux->desc->read_packet && !demux_read_interrupted(demux))
         eof = !demux->desc->read_packet(demux, &pkt);
+    if (demux->stream)
+        demux->stream->reader = NULL;
 
     mp_mutex_lock(&in->lock);
     update_cache(in);
@@ -2482,6 +2487,8 @@ static bool read_packet(struct demux_internal *in)
             }
         }
         in->eof = eof;
+        in->read_error = demux->nested_error ? demux->nested_error :
+                         demux->stream ? demux->stream->read_error : 0;
         in->reading = !eof;
     }
     return true;
@@ -2632,6 +2639,8 @@ static void execute_seek(struct demux_internal *in)
     double pts = in->seek_pts;
     in->eof = false;
     in->seeking = false;
+    in->d_thread->nested_error = 0;
+    TA_FREEP(&in->d_thread->failed_segment);
     in->seeking_in_progress = pts;
     in->demux_ts = MP_NOPTS_VALUE;
     in->low_level_seeks += 1;
@@ -3687,6 +3696,8 @@ static struct demuxer *open_given_type(struct mpv_global *global,
         return demuxer;
     }
 
+    if (in->d_thread->failed_segment)
+        params->network_error = true;
     demuxer->stream = NULL;
     demux_free(demuxer);
     return NULL;
@@ -3797,8 +3808,11 @@ struct demuxer *demux_open_url(const char *url,
         mp_cancel_set_parent(priv_cancel, cancel);
     struct stream *s = params->external_stream;
     if (!s) {
-        s = stream_create(url, STREAM_READ | params->stream_flags,
-                          priv_cancel, global);
+        struct stream_open_args args = {
+            .url = url, .global = global, .cancel = priv_cancel,
+            .flags = STREAM_READ | params->stream_flags,
+        };
+        params->network_error = stream_create_with_args(&args, &s) == STREAM_NETWORK_ERROR;
         if (s && params->init_fragment.len) {
             s = create_webshit_concat_stream(global, priv_cancel,
                                              params->init_fragment, s);
@@ -4930,6 +4944,7 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
 
     *r = (struct demux_reader_state){
         .eof = in->eof,
+        .read_error = in->eof ? in->read_error : 0,
         .ts_info = {
             .reader = MP_NOPTS_VALUE,
             .end = MP_NOPTS_VALUE,

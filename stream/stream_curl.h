@@ -116,8 +116,8 @@ struct mp_curl_protocol_metrics {
 
 #define MP_CURL_MAX_SAMPLES 64
 struct mp_curl_sample {
-    int requests, http_version, receive_profile, source;
-    int64_t receive_bytes, range_bytes, ordered_bps, updated_ms, samples;
+    int requests, http_version, source;
+    int64_t range_bytes, ordered_bps, updated_ms, samples;
     double ttfb_ms;
 };
 
@@ -218,9 +218,9 @@ bool mp_curl_get_metrics(struct mpv_global *global,
 // installs one playback's media facts under a strictly newer epoch; an update
 // changes live host state for the current epoch only. Facts <= 0 are unknown.
 struct mp_curl_control {
-    int max_requests, fixed_requests, receive_mode, http_mode;
+    int max_requests, fixed_requests, http_mode;
     bool explore;
-    int64_t receive_bytes, joint_extra_grant;
+    int64_t joint_extra_grant;
     char primary_origin[512];
     int num_samples;
     struct mp_curl_sample samples[MP_CURL_MAX_SAMPLES];

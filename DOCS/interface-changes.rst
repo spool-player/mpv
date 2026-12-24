@@ -77,7 +77,7 @@ Interface changes
     - add support for (a subset of) tunable parameter for `vo=gpu`
     - add optional `pretty` argument to `utils.format_json()`
     - add libcurl-based stream backend (http, https, ftp, ftps), with new
-      options `--curl-enabled`, `--curl-http-version`, `--curl-max-redirects`,
+      options `--curl-enabled`, `--curl-http-mode`, `--curl-max-redirects`,
       `--curl-max-retries`, `--curl-connect-timeout`, `--curl-buffer-size` and
       `--curl-max-request-size`
     - add `video_colorspace`, `max_luma`, `primaries` and `transfer` arguments

@@ -767,16 +767,25 @@ class CurlTransport(unittest.TestCase):
                 self.assertEqual(output.read_bytes(), origin.pcm)
 
     def test_transient_server_errors_preserve_pcm(self):
-        for probe, delay in ((True, 1), (False, None)):
-            with self.subTest(probe=probe), Origin(size=4 << 20, latency=.005,
+        for case in ("probe", "outage", "backoff"):
+            with self.subTest(case=case), Origin(size=4 << 20, latency=.005,
                     per_lane=8 << 20, etag='"v1"') as origin, tempfile.TemporaryDirectory() as directory:
                 attempts = []
 
                 def reject(path, start):
-                    if probe or start >= 1 << 20:
-                        attempts.append(time.monotonic())
-                        if attempts[-1] - attempts[0] < .3:
-                            return 503, delay
+                    # Let the WAV probe seek back to the audio payload first.
+                    if case != "probe" and start < 2 << 20:
+                        return
+                    # A late first retry may already outlast a 300 ms outage.
+                    # Force two rejections of the same range to time both waits.
+                    if case == "backoff" and attempts and start != attempts[0][0]:
+                        return
+                    attempts.append((start, time.monotonic()))
+                    if case == "backoff":
+                        if len(attempts) <= 2:
+                            return 503, None
+                    elif attempts[-1][1] - attempts[0][1] < .3:
+                        return 503, 1 if case == "probe" else None
 
                 origin.reject = reject
                 output = pathlib.Path(directory) / "actual.pcm"
@@ -785,7 +794,15 @@ class CurlTransport(unittest.TestCase):
                         "audio-format": "s16", "curl-fixed-requests": "4"})) as player:
                     player.play(origin.url, timeout=10)
                 self.assertTrue(output.read_bytes() == origin.pcm)
-                self.assertGreaterEqual(attempts[1 if probe else -1] - attempts[0], .95 if probe else .7)
+                times = [t for start, t in attempts if start == attempts[0][0]]
+                if case == "backoff":
+                    self.assertGreaterEqual(times[1] - times[0], .24)
+                    self.assertGreaterEqual(times[2] - times[1], .48)
+                    self.assertGreaterEqual(times[2] - times[0], .7)
+                elif case == "probe":
+                    self.assertGreaterEqual(times[1] - times[0], .95)
+                else:
+                    self.assertGreaterEqual(times[-1] - times[0], .3)
 
     def test_rate_limit_keeps_two_lanes(self):
         with Origin(size=4 << 20, latency=.02, per_lane=4 << 20) as origin:

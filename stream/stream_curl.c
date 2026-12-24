@@ -1855,13 +1855,13 @@ static int check_peer(void *data, char *ip, char *local, int port, int local_por
     return CURL_PREREQFUNC_OK;
 }
 
-#if HAVE_SOCKET_PROBES
 // Lets one trace read a socket until its owner closes it.
 struct socket_watch {
     curl_socket_t fd; // CURL_SOCKET_BAD once closed; under watch_lock
     struct socket_watch *next;
 };
 
+#if HAVE_SOCKET_PROBES
 static void record_link(struct curl_ctx *ctx, struct curl_socket_info *info,
                         int64_t now, enum mp_curl_idle reason)
 {
@@ -2297,9 +2297,9 @@ static MP_THREAD_VOID curl_thread(void *arg)
             ctx->next_socket_sample_ns = mp_time_ns() + MP_TIME_MS_TO_NS(500);
             sample_sockets(ctx);
         }
-#endif
         if (mp_time_ns() >= ctx->next_link_sample_ns)
             sample_links(ctx, mp_time_ns());
+#endif
 
         // Stop early to avoid delays, this happens only when player is closing.
         if (ctx->exit)
@@ -2451,8 +2451,8 @@ static MP_THREAD_VOID curl_thread(void *arg)
             timeout = 250;
         int64_t poll_start = mp_time_ns();
         int64_t next = MPMIN(ctx->next_tick_ns, next_retry);
-        next = MPMIN(next, ctx->next_link_sample_ns);
 #if HAVE_SOCKET_PROBES
+        next = MPMIN(next, ctx->next_link_sample_ns);
         next = MPMIN(next, ctx->next_socket_sample_ns);
 #endif
         // Round up. A zero timeout busy-polls the last fraction of every tick.

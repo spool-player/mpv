@@ -103,7 +103,7 @@ static void read_tcp_info(curl_socket_t fd, struct mp_curl_tcp_state *s)
             r->base_delay_us = tcp.min_rtt;
     }
     // Before the first data this counts from the start of the machine.
-    if (s->received || r->segments > 0)
+    if (s->received > 0 || r->segments > 0)
         r->idle_ms = tcp.last_data_recv;
     if (HAS(rcv_ooopack))
         r->out_of_order = tcp.rcv_ooopack;

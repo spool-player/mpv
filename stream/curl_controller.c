@@ -24,7 +24,9 @@ static double clamp(double value, double minimum, double maximum)
 static bool same_shape(const struct mp_curl_profile *a, const struct mp_curl_profile *b)
 {
     return a->http_version == b->http_version && a->http_mode == b->http_mode
-        && (a->http_version == 11 || a->connections == b->connections) && a->receive_profile == b->receive_profile
+        && (a->http_version == 11 || a->connections == b->connections
+            || (a->http_version == 20 && a->connections == a->requests && b->connections == b->requests))
+        && a->receive_profile == b->receive_profile
         && a->receive_bytes == b->receive_bytes && a->range_bytes == b->range_bytes
         && a->udp_receive_bytes == b->udp_receive_bytes;
 }

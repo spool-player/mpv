@@ -116,56 +116,6 @@ struct mp_curl_policy_decision mp_curl_h3_eligible(const struct mp_curl_h3_input
     return result;
 }
 
-struct mp_curl_policy_decision mp_curl_window_candidate(const struct mp_curl_window_input *i)
-{
-    struct mp_curl_policy_decision result = { 0 };
-    if (!i->rtt_available || !positive(i->rtt_ms) || i->rtt_ms < 100 || i->physical_connections < 1
-        || i->physical_connections > 64 || !i->consumer_draining || !isfinite(i->producer_backpressure)
-        || i->producer_backpressure < 0 || i->producer_backpressure >= .05)
-        return denied(result, MP_CURL_REASON_INVALID);
-    double average = fmax(positive(i->file_average_bps) ? i->file_average_bps : 0,
-        positive(i->delivery_average_bps) ? i->delivery_average_bps : 0);
-    double burst = fmax(2 * average, positive(i->observed_peak_bps) ? i->observed_peak_bps : 0);
-    if (!positive(burst) && positive(i->observed_steady_bps))
-        burst = 2 * i->observed_steady_bps;
-    // A lone instantaneous peak is not an average-demand prior.
-    if (!positive(average) && !positive(i->observed_steady_bps))
-        return denied(result, MP_CURL_REASON_INVALID);
-    if (!positive(burst))
-        return denied(result, MP_CURL_REASON_INVALID);
-    double speed = positive(i->playback_speed) ? i->playback_speed : 1;
-    double bdp = burst * speed / 8 * i->rtt_ms / 1000 / i->physical_connections;
-    if (!positive(bdp))
-        return denied(result, MP_CURL_REASON_INVALID);
-    double target = 1.5 * bdp;
-    result.requested_bytes = rounded_mib(target, MIB, 16 * MIB);
-    result.policy_limited = target > 16 * MIB;
-    uint64_t charge = result.requested_bytes * MP_CURL_RMEM_FACTOR;
-    result.reserved_bytes = charge * i->physical_connections;
-    // Compare against the rate actually delivered. A slow sender can miss
-    // demand even with ample space for several round trips of its data.
-    double flight = i->capacity_bytes_per_second * i->rtt_ms / 1000 / i->physical_connections;
-    if (!positive(flight) || !i->receive_window_available || !i->receive_window_bytes
-        || i->receive_window_bytes >= fmin(bdp, 2 * flight))
-        return denied(result, MP_CURL_REASON_AUTOTUNE);
-    if (!i->manual_ceiling_available || !i->autotune_ceiling_available)
-        return denied(result, MP_CURL_REASON_UNSUPPORTED);
-    if (result.requested_bytes > i->manual_ceiling_bytes)
-        return denied(result, MP_CURL_REASON_RECEIVE_CLAMP);
-    if (charge <= i->autotune_ceiling_bytes)
-        return denied(result, MP_CURL_REASON_AUTOTUNE);
-    bool short_range = i->range_bytes > 0 && (double)i->range_bytes < 8 * bdp;
-    if (i->windows && !i->slow_connection_ramp)
-        return denied(result, MP_CURL_REASON_AUTOTUNE);
-    if (i->autotune_ceiling_bytes >= result.requested_bytes && !short_range && !i->slow_connection_ramp)
-        return denied(result, MP_CURL_REASON_AUTOTUNE);
-    if (!i->socket_budget_available || result.reserved_bytes > i->available_socket_bytes)
-        return denied(result, MP_CURL_REASON_SOCKET_BUDGET);
-    result.eligible = true;
-    result.reason = MP_CURL_REASON_WINDOW;
-    return result;
-}
-
 int mp_curl_h3_revert(struct mp_curl_h3_watch *watch, const struct mp_curl_h3_window *window)
 {
     if (window->end_ns <= 0 || window->end_ns < watch->last_observed_ns)

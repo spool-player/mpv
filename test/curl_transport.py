@@ -1171,7 +1171,7 @@ class CurlTransport(unittest.TestCase):
     def test_fixed_receive_windows_are_applied_before_connect_and_clamps_are_reported(self):
         # This owns the real socket contract, including Linux's doubled
         # accounting. User-space curl buffer settings cannot make it pass.
-        for mode in ("os-auto", "measured", "fixed"):
+        for mode in ("os-auto", "fixed"):
             with (
                 self.subTest(mode=mode),
                 Origin(size=4 << 20, latency=0.04) as origin,
@@ -1183,7 +1183,7 @@ class CurlTransport(unittest.TestCase):
                     "ao": "pcm", "ao-pcm-file": output,
                     "ao-pcm-waveheader": "no", "audio-format": "s16"})
                 try:
-                    receive_mode = 2 if mode == "fixed" else 1 if mode == "measured" else 0
+                    receive_mode = 2 if mode == "fixed" else 0
                     player.configure(1, max_requests=4, fixed_requests=4,
                         receive_mode=receive_mode, receive_bytes=4 << 20)
                     player.check(player.transport_control({"format": 2, "op": 1,
@@ -1219,6 +1219,7 @@ class CurlTransport(unittest.TestCase):
                 {"max-requests": 0},
                 {"max-requests": 17},
                 {"max-requests": 2, "fixed-requests": 3},
+                {"receive-mode": 1},
                 {"receive-mode": 3},
                 {"receive-bytes": 1024},
                 {"receive-bytes": 17 << 20},

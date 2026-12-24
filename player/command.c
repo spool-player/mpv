@@ -2080,7 +2080,7 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
             c->max_requests = restriction;
         else if (!strcmp(key, "fixed-requests") && restriction <= 16)
             c->fixed_requests = restriction;
-        else if (!strcmp(key, "receive-mode") && restriction <= 2)
+        else if (!strcmp(key, "receive-mode") && (restriction == 0 || restriction == 2))
             c->receive_mode = restriction;
         else if (!strcmp(key, "http-mode") && restriction <= 3)
             c->http_mode = restriction;
@@ -2177,7 +2177,7 @@ static int mp_property_curl_transport_control(void *ctx,
         return M_PROPERTY_ERROR;
     }
     struct mp_curl_control control = { .op = op->u.int64,
-        .max_requests = 4, .explore = true, .receive_mode = 1,
+        .max_requests = 4, .explore = true,
         .receive_bytes = 4 << 20 };
     for (int n = 0; n < map->u.list->num; n++) {
         for (int previous = 0; previous < n; previous++) {

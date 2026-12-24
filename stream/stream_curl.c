@@ -154,7 +154,7 @@ const struct m_sub_options curl_conf = {
         {"parallel-requests", OPT_INT(parallel_requests), M_RANGE(1, 16)},
         {"fixed-requests", OPT_INT(fixed_requests), M_RANGE(0, 16)},
         {"explore", OPT_BOOL(explore)},
-        {"receive-mode", OPT_CHOICE(receive_mode, {"os-auto", 0}, {"measured", 1}, {"fixed", 2})},
+        {"receive-mode", OPT_CHOICE(receive_mode, {"os-auto", 0}, {"fixed", 2})},
         {"receive-bytes", OPT_BYTE_SIZE(receive_bytes), M_RANGE(1 << 20, 16 << 20)},
         {"http-mode", OPT_CHOICE(http_mode, {"auto", 0}, {"tcp", 1}, {"http1", 2}, {"prefer-h3", 3})},
         {0}
@@ -172,7 +172,6 @@ const struct m_sub_options curl_conf = {
         .max_request_size = 16 << 20,
         .parallel_requests = 4,
         .explore = true,
-        .receive_mode = 1,
         .receive_bytes = 4 << 20,
     },
     .size = sizeof(struct curl_opts),
@@ -466,7 +465,6 @@ struct priv {
     int64_t pool_id, grant_seen;
     int receive_mode, http_mode;
     int64_t receive_bytes;
-    int64_t measured_receive_bytes;
     bool pool_transition;
     int http_limit; // monotonic downgrade: 0, 20 (TCP), 11 (HTTP/1.1)
     int http_fallbacks, last_reason;
@@ -1329,17 +1327,16 @@ static bool select_stream_pool(struct priv *p)
 {
     struct curl_ctx *ctx = p->ctx;
     bool manual = p->opts->receive_mode == 2;
-    bool measured = p->opts->receive_mode == 1 && p->measured_receive_bytes > 0;
-    int64_t desired_receive = manual ? p->opts->receive_bytes : measured ? p->measured_receive_bytes : 0;
+    int64_t desired_receive = manual ? p->opts->receive_bytes : 0;
     bool enough = desired_receive > 0
         && MP_CURL_RMEM_FACTOR * (uint64_t)desired_receive
             <= (ctx->budget.desired_extra > ctx->budget.sockets ? ctx->budget.desired_extra - ctx->budget.sockets : 0);
-    // Existing committed manual/measured sockets remain valid under an unchanged
+    // Existing committed fixed sockets remain valid under an unchanged
     // grant; pressure prevents creating another socket/profile, not delivery.
     if (p->pool == ctx->trial && p->receive_mode == 2 && p->receive_bytes == desired_receive &&
         ctx->budget.desired_extra >= ctx->budget.sockets && p->receive_admitted)
         enough = true;
-    int receive_mode = (manual || measured) && enough ? 2 : 0;
+    int receive_mode = enough ? 2 : 0;
     int http_mode = p->opts->http_mode;
     int effective_http_mode = (http_mode == 0 && p->auto_h3_active) ? 3
         : (http_mode == 0 && p->auto_prefer_h1) ? 2 : http_mode;
@@ -4030,8 +4027,7 @@ static void size_ranges(struct priv *p)
 }
 
 // Wire curl_policy decisions for auto HTTP version selection (escaping the
-// HTTP/2 single-socket multiplexing trap or promoting eligible HTTP/3) and
-// measured TCP receive-window overrides.
+// HTTP/2 single-socket multiplexing trap or promoting eligible HTTP/3).
 static void evaluate_auto_transport(struct priv *p, int64_t now,
                                     bool h2_prefix_shortfall)
 {
@@ -4160,48 +4156,6 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
                 // HTTP/1.1 sockets isolated from primary_ref's HTTP/2 pool.
                 select_stream_pool(p);
             }
-        }
-    }
-
-    // Do not lock a TCP socket just because its initial window is small.
-    // Require a completed measurement below the playback headroom target.
-    if (p->opts->receive_mode == 1 && !p->startup && !p->control_phase && !p->pool_transition && tcp_rtt_ms >= 100
-        && tcp_conns >= 1 && ctx->stream_id == p->stream_id && ctx->capacity > 0
-        && ctx->capacity < 1.5 * ctx->media_bitrate / 8) {
-        uint64_t avail_sock = ctx->budget.desired_extra > ctx->budget.sockets
-            ? ctx->budget.desired_extra - ctx->budget.sockets : 0;
-        struct mp_curl_window_input win = {
-            .file_average_bps = ctx->declared_bitrate,
-            .delivery_average_bps = ctx->media_bitrate,
-            .observed_peak_bps = ctx->recent_demand,
-            .observed_steady_bps = ctx->demand_ewma,
-            .playback_speed = ctx->playback_state.speed > 0 ? ctx->playback_state.speed : 1.0,
-            .rtt_ms = tcp_rtt_ms,
-            .producer_backpressure = p->ring_waiting ? 0.5 : 0.0,
-            .rtt_available = true,
-            .consumer_draining = !ctx->playback_paused && !ctx->playback_state.eof,
-            .capacity_bytes_per_second = ctx->capacity,
-            .receive_window_available = rcv_wnd > 0,
-            .receive_window_bytes = rcv_wnd,
-            .manual_ceiling_available = ctx->host_rmem_max > 0,
-            .manual_ceiling_bytes = ctx->host_rmem_max > 0 ? (uint64_t)ctx->host_rmem_max : 0,
-            .autotune_ceiling_available = ctx->host_autotune_max > 0,
-            .autotune_ceiling_bytes = ctx->host_autotune_max > 0 ? (uint64_t)ctx->host_autotune_max : 0,
-#if defined(_WIN32)
-            .windows = true,
-#endif
-            .socket_budget_available = avail_sock > 0,
-            .range_bytes = p->segment_size,
-            .available_socket_bytes = avail_sock,
-            .physical_connections = tcp_conns,
-        };
-        struct mp_curl_policy_decision wdec = mp_curl_window_candidate(&win);
-        if (wdec.eligible && (int64_t)wdec.requested_bytes > p->measured_receive_bytes) {
-            MP_INFO(p, "adopting measured SO_RCVBUF %" PRIu64 " bytes (rtt %.0f ms, conns %d)\n",
-                    wdec.requested_bytes, tcp_rtt_ms, tcp_conns);
-            p->measured_receive_bytes = (int64_t)wdec.requested_bytes;
-            p->pool_transition = true;
-            p->last_reason = wdec.reason;
         }
     }
 }

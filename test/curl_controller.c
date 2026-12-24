@@ -78,7 +78,7 @@ static void acceptance_and_noise(void)
 {
     // Split HTTP/2 has one connection per lane. The worker bumps its
     // generation on every phase change, including both sides of the trial.
-    struct mp_curl_controller split = {0};
+    struct mp_curl_controller split = { 0 };
     struct mp_curl_observation h2 = observation(2);
     h2.profile.http_version = 20;
     h2.profile.http_mode = 1;

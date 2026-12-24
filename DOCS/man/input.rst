@@ -2862,10 +2862,11 @@ Property list
 ``curl-link-readings``
     The last few seconds of every connection of the curl transport as its
     receiver sees it, for a host that wants to find out what holds a stream
-    back. Available when the curl backend is initialized. Ten readings a second
-    while data is on its way, two while everything waits for room; five seconds
-    are kept, also of connections that have closed. A reading the platform or
-    kernel does not supply is absent, never zero.
+    back. Available when the curl backend is initialized. About ten readings a
+    second while data is on its way, unevenly spaced so that they do not keep
+    step with the requests, and two while everything waits for room. Five
+    seconds are kept, also of connections that have closed. A reading the
+    platform or kernel does not supply is absent, never zero.
 
     ``now-us``
         The time of the query. All times share this clock.

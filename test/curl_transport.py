@@ -1397,7 +1397,10 @@ class CurlTransport(unittest.TestCase):
             rows = [row for _, row in sorted(max(seen.values(), key=len).items())]
         self.assertGreater(len(rows), 25)
         steps = [b["t-us"] - a["t-us"] for a, b in zip(rows, rows[1:])]
-        self.assertAlmostEqual(statistics.median(steps), 100_000, delta=15_000)
+        self.assertAlmostEqual(statistics.mean(steps), 100_000, delta=15_000)
+        # Requests may follow one another every 100 ms. At an even pace every
+        # reading would catch them at the same point.
+        self.assertGreater(sum(abs(step - 100_000) > 10_000 for step in steps), len(steps) / 3)
         self.assertLess(max(steps), 300_000)
         moving = [(b["t-us"] - a["t-us"], b["bytes"] - a["bytes"]) for a, b in zip(rows, rows[1:])
                   if a["idle-reason"] == b["idle-reason"] == "reading" and a.get("bytes")]

@@ -77,6 +77,7 @@
 #include "misc/ctype.h"
 #include "misc/dispatch.h"
 #include "misc/path_utils.h"
+#include "misc/random.h"
 #include "misc/thread_tools.h"
 #include "mpv/client.h"
 #include "mpv_talloc.h"
@@ -294,6 +295,7 @@ struct curl_ctx {
     int64_t open_socket_count;
     bool socket_snapshot_truncated;
     int64_t next_socket_sample_ns, next_link_sample_ns;
+    mp_rand_state link_sample_rand;
     mp_mutex watch_lock; // a trace reads a socket this thread may close
     struct socket_watch *watches;
     struct mp_curl_trial last_trial;
@@ -1881,7 +1883,9 @@ static void record_link(struct curl_ctx *ctx, struct curl_socket_info *info,
 
 // Ten readings a second while something is on its way, so that a queue or a
 // pause shows; twice a second while everything waits for the reader. A worker
-// with data to receive is awake far more often than either.
+// with data to receive is awake far more often than either. Requests may follow
+// one another every 100 ms too, so an even pace would always catch them at the
+// same point, all waiting or all receiving.
 static void sample_links(struct curl_ctx *ctx, int64_t now)
 {
     bool receiving = false;
@@ -1892,7 +1896,8 @@ static void sample_links(struct curl_ctx *ctx, int64_t now)
         if (!ref->first_byte_ns && !curl_easy_getinfo(ref->handle, CURLINFO_CONN_ID, &id) && id >= 0)
             ref->connection_id = (ref->pool_id << 32) | (id + 1);
     }
-    ctx->next_link_sample_ns = now + MP_TIME_MS_TO_NS(receiving ? 100 : 500);
+    ctx->next_link_sample_ns = now + MP_TIME_MS_TO_NS(receiving
+        ? mp_rand_in_range32(&ctx->link_sample_rand, 70, 131) : 500);
     // At rest, wake up once for both kinds of sample.
     if (!receiving && ctx->next_socket_sample_ns > now)
         ctx->next_link_sample_ns = ctx->next_socket_sample_ns;
@@ -2268,6 +2273,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
     ctx->next_tick_ns = ctx->thread_started_ns + RATE_BUCKET_NS;
     ctx->next_lateness_window_ns = ctx->thread_started_ns + MP_TIME_S_TO_NS(1);
     probe_host_limits(ctx);
+    ctx->link_sample_rand = mp_rand_seed(0);
 
     if (ctx->multi)
         ctx->share = acquire_share();

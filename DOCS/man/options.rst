@@ -6087,8 +6087,12 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     Receive-window policy (default: measured). OS-auto leaves TCP autotuning
     untouched. Measured starts with the same baseline. On a long path a
     measured shortfall can justify a larger buffer on fresh sockets only
-    when the kernel permits the request, the reserved size exceeds the
-    autotuning ceiling and the host grants enough memory.
+    when the advertised window holds less than two round trips of measured
+    traffic, the kernel permits the request, the reserved size exceeds the
+    autotuning ceiling and the host grants enough memory. On kernels without
+    an advertised-window reading the drain estimate guides startup only.
+    A shared HTTP/2 connection that falls short of demand can still split
+    at any RTT.
     Fixed requests the size below before connecting each new TCP socket. Socket
     reservations share the host's extra-memory grant. Insufficient admission
     preserves baseline playback and reports the effective fallback.

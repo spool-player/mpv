@@ -103,6 +103,7 @@ static struct mp_curl_window_input window(void)
 {
     return (struct mp_curl_window_input) {
         .file_average_bps = 75000000,
+        .capacity_bytes_per_second = 8000000,
         .playback_speed = 1,
         .rtt_ms = 300,
         .rtt_available = true,
@@ -112,7 +113,7 @@ static struct mp_curl_window_input window(void)
         .manual_ceiling_available = true,
         .manual_ceiling_bytes = 32 * MIB,
         .autotune_ceiling_available = true,
-        .autotune_ceiling_bytes = 16 * MIB,
+        .autotune_ceiling_bytes = 8 * MIB * MP_CURL_RMEM_FACTOR,
         .range_bytes = MIB,
         .physical_connections = 1,
         .socket_budget_available = true,
@@ -123,16 +124,26 @@ static struct mp_curl_window_input window(void)
 static void receive_window(void)
 {
     struct mp_curl_window_input i = window();
+    // A rate deficit by itself is not evidence of a receive ceiling.
+    i.receive_window_available = false;
+    assert(!mp_curl_window_candidate(&i).eligible);
+    i.receive_window_available = true;
+    i.capacity_bytes_per_second = 1000000;
+    // The measured flight is only 300 kB despite the high declared rate.
+    assert(!mp_curl_window_candidate(&i).eligible);
+    i.capacity_bytes_per_second = 0;
+    assert(!mp_curl_window_candidate(&i).eligible);
+    i = window();
     struct mp_curl_policy_decision decision = mp_curl_window_candidate(&i);
     assert(decision.eligible && decision.requested_bytes == 9 * MIB);
-    assert(decision.reserved_bytes == 18 * MIB && !decision.policy_limited);
+    assert(decision.reserved_bytes == 9 * MIB * MP_CURL_RMEM_FACTOR && !decision.policy_limited);
     i.file_average_bps = 150000000;
     decision = mp_curl_window_candidate(&i);
     assert(decision.eligible && decision.requested_bytes == 16 * MIB && decision.policy_limited);
     i = window();
     i.physical_connections = 4;
     decision = mp_curl_window_candidate(&i);
-    assert(decision.requested_bytes == 3 * MIB && decision.reserved_bytes == 24 * MIB);
+    assert(decision.requested_bytes == 3 * MIB && decision.reserved_bytes == 12 * MIB * MP_CURL_RMEM_FACTOR);
     // A short range and a slow ramp cannot justify locking a socket to
     // less than its kernel's receive autotuning ceiling.
     i.manual_ceiling_bytes = 4 * MIB;
@@ -146,19 +157,20 @@ static void receive_window(void)
     i.manual_ceiling_available = false;
     assert(mp_curl_window_candidate(&i).reason == MP_CURL_REASON_UNSUPPORTED);
     i = window();
+    i.autotune_ceiling_bytes = 16 * MIB;
     i.range_bytes = 0;
     assert(mp_curl_window_candidate(&i).reason == MP_CURL_REASON_AUTOTUNE);
     i.range_bytes = 64 * MIB;
     assert(mp_curl_window_candidate(&i).reason == MP_CURL_REASON_AUTOTUNE);
     i.slow_connection_ramp = true;
-    assert(mp_curl_window_candidate(&i).eligible);
+    assert(mp_curl_window_candidate(&i).eligible == (MP_CURL_RMEM_FACTOR == 2));
     i = window();
-    i.available_socket_bytes = 17 * MIB;
+    i.available_socket_bytes = 9 * MIB * MP_CURL_RMEM_FACTOR - 1;
     assert(mp_curl_window_candidate(&i).reason == MP_CURL_REASON_SOCKET_BUDGET);
     i = window();
     i.receive_window_bytes = 32 * MIB;
     assert(mp_curl_window_candidate(&i).reason == MP_CURL_REASON_AUTOTUNE);
-    i.receive_ceiling_suspected = true;
+    i.receive_window_bytes = 512 * 1024;
     assert(mp_curl_window_candidate(&i).eligible);
     i = window();
     i.windows = true;
@@ -229,6 +241,10 @@ int main(void)
     assert(mp_curl_use_multiple_tcp_connections(4, 300, 65000000, 256 << 10, false));
     // A shared HTTP/2 connection that measurably misses demand escapes on any path.
     assert(mp_curl_use_multiple_tcp_connections(4, 1, 65000000, 256 << 10, true));
+    // On older kernels the advertised window is unknown. A measured H2
+    // shortfall is sufficient to split even in the 35–50 ms interval.
+    assert(!mp_curl_use_multiple_tcp_connections(4, 40, 65000000, 0, false));
+    assert(mp_curl_use_multiple_tcp_connections(4, 40, 65000000, 0, true));
     assert(!mp_curl_use_multiple_tcp_connections(1, 1, 65000000, 256 << 10, true));
 
     // 65 Mbit/s needs 14.2 MB/s from one connection. A 256 KiB prefix over

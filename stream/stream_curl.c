@@ -1320,7 +1320,7 @@ static bool select_stream_pool(struct priv *p)
     bool manual = p->opts->receive_mode == 2;
     bool measured = p->opts->receive_mode == 1 && p->measured_receive_bytes > 0;
     int64_t desired_receive = manual ? p->opts->receive_bytes : measured ? p->measured_receive_bytes : 0;
-    bool enough = desired_receive > 0 && 2ULL * (uint64_t)desired_receive <=
+    bool enough = desired_receive > 0 && MP_CURL_RMEM_FACTOR * (uint64_t)desired_receive <=
         (ctx->budget.desired_extra > ctx->budget.sockets ? ctx->budget.desired_extra - ctx->budget.sockets : 0);
     // Existing committed manual/measured sockets remain valid under an unchanged
     // grant; pressure prevents creating another socket/profile, not delivery.
@@ -1842,9 +1842,9 @@ static curl_socket_t open_socket(struct curl_ctx *ctx, struct priv *p,
     if (requested) {
         status = 3;
         if (info && (udp || p->receive_mode == 2) &&
-            mp_curl_budget_reserve_socket(&ctx->budget, 2ULL * requested))
+            mp_curl_budget_reserve_socket(&ctx->budget, MP_CURL_RMEM_FACTOR * requested))
         {
-            charge = 2ULL * requested;
+            charge = MP_CURL_RMEM_FACTOR * requested;
             if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&requested, sizeof(requested)) == 0)
                 status = 1;
         }
@@ -4041,7 +4041,7 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
             int64_t cooldown_until = 0;
             origin_h3_state(p->origin, &cooldown_until);
             uint64_t udp_avail = ctx->budget.desired_extra > ctx->budget.sockets
-                ? (ctx->budget.desired_extra - ctx->budget.sockets) / 2 : 0;
+                ? (ctx->budget.desired_extra - ctx->budget.sockets) / MP_CURL_RMEM_FACTOR : 0;
             if (ctx->host_rmem_max > 0)
                 udp_avail = MPMIN(udp_avail, (uint64_t)ctx->host_rmem_max);
             struct mp_curl_h3_input h3_in = {
@@ -4111,7 +4111,7 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
 
     // Do not lock a TCP socket just because its initial window is small.
     // Require a completed measurement below the playback headroom target.
-    if (p->opts->receive_mode == 1 && !p->control_phase && !p->pool_transition &&
+    if (p->opts->receive_mode == 1 && !p->startup && !p->control_phase && !p->pool_transition &&
         tcp_rtt_ms >= 100 && tcp_conns >= 1 && ctx->stream_id == p->stream_id &&
         ctx->capacity > 0 && ctx->capacity < 1.5 * ctx->media_bitrate / 8) {
         uint64_t avail_sock = ctx->budget.desired_extra > ctx->budget.sockets
@@ -4126,7 +4126,7 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
             .producer_backpressure = p->ring_waiting ? 0.5 : 0.0,
             .rtt_available = true,
             .consumer_draining = !ctx->playback_paused && !ctx->playback_state.eof,
-            .receive_ceiling_suspected = true,
+            .capacity_bytes_per_second = ctx->capacity,
             .receive_window_available = rcv_wnd > 0,
             .receive_window_bytes = rcv_wnd,
             .manual_ceiling_available = ctx->host_rmem_max > 0,
@@ -4136,7 +4136,6 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
 #if defined(_WIN32)
             .windows = true,
 #endif
-            .slow_connection_ramp = true,
             .socket_budget_available = avail_sock > 0,
             .range_bytes = p->segment_size,
             .available_socket_bytes = avail_sock,

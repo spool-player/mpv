@@ -76,7 +76,7 @@ struct mp_curl_policy_decision mp_curl_h3_eligible(const struct mp_curl_h3_input
         .requested_bytes = mp_curl_udp_receive_bytes(i->demand_bps, i->scheduling_lateness_p99_ms),
         .projected_cpu = -1,
     };
-    result.reserved_bytes = result.requested_bytes * 2;
+    result.reserved_bytes = result.requested_bytes * MP_CURL_RMEM_FACTOR;
     if (!i->https || !i->http3_supported)
         return denied(result, MP_CURL_REASON_UNSUPPORTED);
     if (i->cooldown_until_ns > i->now_ns)
@@ -140,18 +140,19 @@ struct mp_curl_policy_decision mp_curl_window_candidate(const struct mp_curl_win
     double target = 1.5 * bdp;
     result.requested_bytes = rounded_mib(target, MIB, 16 * MIB);
     result.policy_limited = target > 16 * MIB;
-    result.reserved_bytes = result.requested_bytes * 2 * i->physical_connections;
-    bool suspicion
-        = (i->receive_window_available && (double)i->receive_window_bytes < bdp) || i->receive_ceiling_suspected;
-    if (!suspicion)
+    uint64_t charge = result.requested_bytes * MP_CURL_RMEM_FACTOR;
+    result.reserved_bytes = charge * i->physical_connections;
+    // Compare against the rate actually delivered. A slow sender can miss
+    // demand even with ample space for several round trips of its data.
+    double flight = i->capacity_bytes_per_second * i->rtt_ms / 1000 / i->physical_connections;
+    if (!positive(flight) || !i->receive_window_available || !i->receive_window_bytes
+        || i->receive_window_bytes >= fmin(bdp, 2 * flight))
         return denied(result, MP_CURL_REASON_AUTOTUNE);
     if (!i->manual_ceiling_available || !i->autotune_ceiling_available)
         return denied(result, MP_CURL_REASON_UNSUPPORTED);
     if (result.requested_bytes > i->manual_ceiling_bytes)
         return denied(result, MP_CURL_REASON_RECEIVE_CLAMP);
-    // A manual lock cannot raise the ceiling if even its doubled kernel
-    // accounting fits inside the autotuning budget.
-    if (result.requested_bytes * 2 <= i->autotune_ceiling_bytes)
+    if (charge <= i->autotune_ceiling_bytes)
         return denied(result, MP_CURL_REASON_AUTOTUNE);
     bool short_range = i->range_bytes > 0 && (double)i->range_bytes < 8 * bdp;
     if (i->windows && !i->slow_connection_ramp)

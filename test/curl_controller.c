@@ -76,6 +76,26 @@ static int complete(struct mp_curl_controller *c, struct mp_curl_observation *o,
 
 static void acceptance_and_noise(void)
 {
+    // Split HTTP/2 has one connection per lane. The worker bumps its
+    // generation on every phase change, including both sides of the trial.
+    struct mp_curl_controller split = {0};
+    struct mp_curl_observation h2 = observation(2);
+    h2.profile.http_version = 20;
+    h2.profile.http_mode = 1;
+    h2.buffer_seconds = 1;
+    h2.ordered_ratio = .4;
+    h2.capacity = 6000000;
+    h2.demand_bps = 120000000;
+    mp_curl_controller_decide(&split, &h2);
+    assert(split.experiment && split.candidate == 4);
+    h2.profile_generation++;
+    assert(complete(&split, &h2, 6000000) == 4);
+    h2.profile_generation++;
+    assert(complete(&split, &h2, 20000000) == 2);
+    h2.profile_generation++;
+    assert(complete(&split, &h2, 6100000) == 4);
+    assert(split.reason == MP_CURL_REASON_ACCEPTED);
+
     struct mp_curl_controller c = { 0 };
     struct mp_curl_observation o = observation(1);
     start_recovery(&c, &o);

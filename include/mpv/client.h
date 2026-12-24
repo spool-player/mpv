@@ -248,7 +248,7 @@ extern "C" {
  * relational operators (<, >, <=, >=).
  */
 #define MPV_MAKE_VERSION(major, minor) (((major) << 16) | (minor) | 0UL)
-#define MPV_CLIENT_API_VERSION MPV_MAKE_VERSION(2, 7)
+#define MPV_CLIENT_API_VERSION MPV_MAKE_VERSION(2, 8)
 
 /**
  * The API user is allowed to "#define MPV_ENABLE_DEPRECATED 0" before
@@ -376,7 +376,12 @@ typedef enum mpv_error {
     /**
      * Unspecified error.
      */
-    MPV_ERROR_GENERIC           = -20
+    MPV_ERROR_GENERIC           = -20,
+    /**
+     * A network interruption ended a media read. Opening an unreadable
+     * file still reports MPV_ERROR_LOADING_FAILED.
+     */
+    MPV_ERROR_NETWORK           = -21
 } mpv_error;
 
 /**

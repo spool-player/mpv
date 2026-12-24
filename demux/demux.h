@@ -43,7 +43,8 @@ struct demux_ctrl_ts_info {
 };
 
 struct demux_reader_state {
-    bool eof, read_error, underrun, idle;
+    bool eof, underrun, idle;
+    int read_error;
     bool bof_cached, eof_cached;
     struct demux_ctrl_ts_info ts_info;
     struct demux_ctrl_ts_info ts_per_stream[STREAM_TYPE_COUNT];
@@ -295,6 +296,7 @@ typedef struct demuxer {
     // thread-safe, only the demuxer is allowed to access the stream directly.
     // Also note that the stream can get replaced if fully_read is set.
     struct stream *stream;
+    int nested_error; // terminal error on a segment, cleared on seek
 } demuxer_t;
 
 void demux_free(struct demuxer *demuxer);

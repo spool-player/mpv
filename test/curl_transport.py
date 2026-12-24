@@ -820,13 +820,79 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(metrics["selected-requests"], 2)
             self.assertGreaterEqual(metrics["consumer-delivered-bytes"], len(origin.payload))
 
+    def test_busy_lanes_recover_one_at_a_time(self):
+        with Origin(size=8 << 20, latency=.02, per_lane=4 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",
+                    "curl-buffer-size": "1MiB", "pause": "yes"})) as player:
+            limited = []
+
+            def reject(path, start):
+                if origin.active >= 2 and len(limited) < 2:
+                    limited.append(time.monotonic())
+                    return 503, None
+
+            def wait_for_recovery(p):
+                deadline = time.monotonic() + 38
+                while time.monotonic() < deadline:
+                    lanes = p.get("curl-transport-metrics")["selected-requests"]
+                    if len(limited) == 2 and time.monotonic() - limited[-1] >= 1:
+                        if lanes == 3:
+                            self.assertGreaterEqual(time.monotonic() - limited[-1], 29)
+                            p.set("pause", "no")
+                            return
+                        self.assertEqual(lanes, 2)
+                    time.sleep(.1)
+                self.fail("a quiet server did not regain a lane")
+
+            origin.reject = reject
+            player.play(origin.url, loaded=wait_for_recovery, timeout=44)
+
+    def test_pause_does_not_consume_the_outage_limit(self):
+        with Origin(size=5 << 20, latency=.005, per_lane=8 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "1",
+                    "curl-buffer-size": "512KiB"})) as player:
+            online = threading.Event()
+            refused = threading.Event()
+
+            def reject(path, start):
+                if start >= 3 << 20 and not online.is_set():
+                    refused.set()
+                    return 503, 1
+
+            def pause(p):
+                self.assertTrue(refused.wait(3))
+                p.set("pause", "yes")
+                time.sleep(16)
+                online.set()
+                p.set("pause", "no")
+
+            origin.reject = reject
+            player.play(origin.url, loaded=pause, timeout=26)
+
     def test_exhausted_server_errors_are_not_eof(self):
         with Origin(size=8 << 20, latency=.004, per_lane=8 << 20) as origin:
             origin.reject = lambda path, start: (503, None) if start >= 6 << 20 else None
             with contextlib.closing(Player(LIBRARY, **{"curl-max-retries": "1",
                     "curl-fixed-requests": "4"})) as player:
+                started = time.monotonic()
+                with self.assertRaisesRegex(AssertionError, "reason=4, error=-21"):
+                    player.play(origin.url, timeout=22)
+                self.assertGreaterEqual(time.monotonic() - started, 14.9)
+
+    def test_external_audio_read_error_reaches_player(self):
+        with Origin(size=8 << 20, latency=.005, per_lane=8 << 20) as origin, \
+                tempfile.TemporaryDirectory() as directory:
+            main = pathlib.Path(directory) / "local.wav"
+            main.write_bytes(origin.payload)
+            origin.reject = lambda path, start: (403, None) if start >= 6 << 20 else None
+            with contextlib.closing(Player(LIBRARY, aid="2")) as player:
+                keep = []
+                tracks = encode([origin.url], keep)
+                player.check(player.lib.mpv_set_property(
+                    player.handle, b"audio-files", 6, ctypes.byref(tracks)), "audio-files")
                 with self.assertRaisesRegex(AssertionError, "reason=4, error=-"):
-                    player.play(origin.url, timeout=10)
+                    player.play(str(main), timeout=8)
+                self.assertGreater(len(origin.tokens), len(origin.requests))
 
     def test_retry_after_cannot_extend_the_outage_deadline(self):
         with Origin(size=4096) as origin, contextlib.closing(Player(LIBRARY)) as player:
@@ -835,7 +901,7 @@ class CurlTransport(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "before file-loaded"):
                 player.play(origin.url, timeout=20)
             self.assertGreaterEqual(time.monotonic() - started, 14.9)
-            self.assertEqual(len(origin.tokens), 1)
+            self.assertEqual(len(origin.tokens), 4)
 
     def test_seek_stop_and_quit_interrupt_retry_after(self):
         for command in ("seek", "stop", "quit"):
@@ -1482,23 +1548,28 @@ class CurlTransport(unittest.TestCase):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as directory, \
                     Origin(size=4096) as entry, \
                     Origin(size=3 << 20, latency=.005, per_lane=8 << 20, etag='"v1"') as media:
-                entry.redirects["/fixture.wav"] = media.url + "?old"
+                # Raw PCM needs no probe seek. Each expiry is tied to an
+                # offset, independent of the relative speed of four lanes.
+                media.payload = media.pcm
+                entry.redirects["/fixture.wav"] = media.url + "?0"
                 cookies = pathlib.Path(directory) / "cookies"
                 cookies.write_text("127.0.0.1\tFALSE\t/\tFALSE\t0\tfixture\tsecret\n")
                 output = pathlib.Path(directory) / "actual.pcm"
 
                 def expire(path, start):
-                    if path.endswith("?old") and start >= 1 << 20:
-                        entry.redirects["/fixture.wav"] = media.url + "?new"
+                    generation = int(path.split("?")[1])
+                    if start >= (generation + 1) << 20:
+                        entry.redirects["/fixture.wav"] = media.url + f"?{generation + 1}"
                         return status, None
 
                 media.reject = expire
                 with contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
                         "cookies": "yes", "cookies-file": cookies,
                         "ao": "pcm", "ao-pcm-file": output, "ao-pcm-waveheader": "no", "audio-format": "s16",
                         "http-header-fields": "X-Fixture-Token: secret", "referrer": entry.url})) as player:
                     result = player.play(entry.authenticated_url, timeout=10)
-                self.assertEqual(entry.tokens, [("redirect", "secret")] * 2)
+                self.assertEqual(entry.tokens, [("redirect", "secret")] * 3)
                 self.assertEqual(set(entry.authorizations), {("GET", BASIC_AUTH)})
                 self.assertTrue(entry.cookie_seen)
                 self.assertFalse(media.cookie_seen)

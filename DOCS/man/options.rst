@@ -5996,7 +5996,10 @@ backend handles ``http://`` and ``https://`` URLs instead of FFmpeg. The initial
 URL may include userinfo (``user:password@``). Redirect targets must use HTTP
 or HTTPS and must not supply userinfo. A relative redirect on the same origin
 can retain the initial credentials. An HTTPS server can redirect playback to
-an HTTP server.
+an HTTP server. Ranges follow redirects afresh unless custom headers, a
+referrer or a client certificate require a separate request to the target.
+On HTTP 401, 403 or 410 from a redirected URL the backend can resolve the
+original address again. A successful request permits another renewal.
 
 For HTTP transfers, the backend transparently negotiates HTTP/1.1, HTTP/2
 multiplexing or HTTP/3 (QUIC) when the server offers them, with HSTS enabled
@@ -6036,9 +6039,13 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     re-attempted after a recoverable error (timeout, connection drop,
     HTTP/2 stream reset, ...) before the stream gives up (default: 5).
     Non-seekable transfers cannot be retried and ignore this option.
-    An HTTP 429 or 5xx also retries the initial request. The stream waits for
-    Retry-After, or backs off from 250 ms to 4 seconds, with a 15 second total
-    limit per outage. A 429 on a parallel range reduces the lane count.
+    Dropped connections back off from 250 ms to 4 seconds. HTTP 429 and 5xx
+    responses also retry the initial request and ignore the attempt count.
+    They honor Retry-After, limiting a wait to 4 seconds if it would exceed
+    the remaining budget. Retries stop after 15 seconds of waiting for data,
+    excluding user pauses. A parallel range refused with 429, or with 503
+    while other lanes receive data, lowers the concurrency limit. It rises
+    by one after each 30 seconds without a refusal.
 
 ``--curl-connect-timeout=<seconds>``
     TCP/TLS connect timeout in seconds (default: 30, range 0-600). 0 lets

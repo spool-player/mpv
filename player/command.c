@@ -2060,9 +2060,14 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
             c->joint_extra_grant = node->u.int64;
             return true;
         }
-        if (strcmp(key, "background-network") || node->format != MPV_FORMAT_FLAG)
+        if (node->format != MPV_FORMAT_FLAG)
             return false;
-        c->background_network = node->u.flag;
+        if (!strcmp(key, "background-network"))
+            c->background_network = node->u.flag;
+        else if (!strcmp(key, "suspend-retries"))
+            c->suspend_retries = node->u.flag;
+        else
+            return false;
         return true;
     }
     if (!strcmp(key, "max-requests") || !strcmp(key, "fixed-requests") ||

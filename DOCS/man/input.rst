@@ -2853,8 +2853,14 @@ Property list
     ``op`` 1 updates the current epoch: ``background-network`` (boolean) says
     the host is fetching other data over the network. While it is set,
     capacity evidence is not accepted, as when another core in the process
+<<<<<<< HEAD
     is transferring. Updates for any other epoch fail and increment
     ``stale-controls``.
+=======
+    is transferring. Set ``suspend-retries`` (boolean) while the app is in
+    the background without audio playback to hold pending retries until
+    the next update clears it. Updates for any other epoch are ignored.
+>>>>>>> ab1a1fe6b6 (fix(curl): suspend pending retries at the request of a background host)
 
 
 ``demuxer-cache-duration``

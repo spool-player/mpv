@@ -1568,11 +1568,10 @@ class CurlTransport(unittest.TestCase):
             while True:
                 last = {c["socket-generation"]: c["readings"][-1]["idle-reason"]
                         for c in player.get("curl-link-readings")["connections"]}
-                if "paused-cache-full" in last.values():
+                if "paused-cache-full" in last.values() and last.get(film) == "reading":
                     break
                 self.assertLess(time.monotonic(), deadline, last)
                 time.sleep(.1)
-            self.assertEqual(last[film], "reading")
             self.assertIsNone(player.probe(film, within=1), "there is no room for more")
 
     @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")

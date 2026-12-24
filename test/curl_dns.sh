@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
 # Run with the path to libmpv.so. Keep the silent resolver private to this test.
 set -eu
-if [[ ${1:-} != --isolated ]]; then
-    tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
-    echo 'nameserver 127.0.0.9' > "$tmp/resolv.conf"
-    echo 'hosts: files dns' > "$tmp/nsswitch.conf"
-    unshare -rmn bash "$0" --isolated "$tmp" "$1"
-    exit
-fi
-ip link set lo up
-mount --bind "$2/resolv.conf" "$(readlink -f /etc/resolv.conf)"
-mount --bind "$2/nsswitch.conf" "$(readlink -f /etc/nsswitch.conf)"
-if test -d /run/nscd; then mount -t tmpfs none /run/nscd; fi
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+echo 'nameserver 127.0.0.9' > "$tmp/resolv.conf"
+echo 'hosts: files dns' > "$tmp/nsswitch.conf"
 export no_proxy="*" PYTHONPATH="$(dirname "$0")"
-python3 -c '
+unshare -rmn bash -ec '
+    ip link set lo up
+    mount --bind "$1/resolv.conf" "$(readlink -f /etc/resolv.conf)"
+    mount --bind "$1/nsswitch.conf" "$(readlink -f /etc/nsswitch.conf)"
+    if test -d /run/nscd; then mount -t tmpfs none /run/nscd; fi
+    shift
+    exec "$@"
+' bash "$tmp" python3 -c '
 import socket, sys, time
 from curl_transport import Origin, Player
 
@@ -41,4 +40,4 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns:
             player.close()
         elapsed = time.monotonic() - start
         assert elapsed < 3, (mode, elapsed)
-' "$3"
+' "$1"

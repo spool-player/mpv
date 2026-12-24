@@ -2640,6 +2640,7 @@ static void execute_seek(struct demux_internal *in)
     in->eof = false;
     in->seeking = false;
     in->d_thread->nested_error = 0;
+    TA_FREEP(&in->d_thread->failed_segment);
     in->seeking_in_progress = pts;
     in->demux_ts = MP_NOPTS_VALUE;
     in->low_level_seeks += 1;
@@ -3695,6 +3696,8 @@ static struct demuxer *open_given_type(struct mpv_global *global,
         return demuxer;
     }
 
+    if (in->d_thread->failed_segment)
+        params->network_error = true;
     demuxer->stream = NULL;
     demux_free(demuxer);
     return NULL;
@@ -3805,8 +3808,11 @@ struct demuxer *demux_open_url(const char *url,
         mp_cancel_set_parent(priv_cancel, cancel);
     struct stream *s = params->external_stream;
     if (!s) {
-        s = stream_create(url, STREAM_READ | params->stream_flags,
-                          priv_cancel, global);
+        struct stream_open_args args = {
+            .url = url, .global = global, .cancel = priv_cancel,
+            .flags = STREAM_READ | params->stream_flags,
+        };
+        params->network_error = stream_create_with_args(&args, &s) == STREAM_NETWORK_ERROR;
         if (s && params->init_fragment.len) {
             s = create_webshit_concat_stream(global, priv_cancel,
                                              params->init_fragment, s);

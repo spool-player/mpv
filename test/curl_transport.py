@@ -253,9 +253,9 @@ class Player:
             if first_progress is None and position is not None and position > 0:
                 first_progress = time.monotonic() - started
             if event.id == 7:
-                if not was_loaded:
-                    raise AssertionError("transport failed before file-loaded")
                 end = ctypes.cast(event.data, ctypes.POINTER(EndFile)).contents
+                if not was_loaded:
+                    raise AssertionError(f"transport failed before file-loaded: error={end.error}")
                 if end.reason != 0:
                     raise AssertionError(
                         f"playback did not reach EOF: reason={end.reason}, error={end.error}",
@@ -821,31 +821,23 @@ class CurlTransport(unittest.TestCase):
             self.assertGreaterEqual(metrics["consumer-delivered-bytes"], len(origin.payload))
 
     def test_busy_lanes_recover_one_at_a_time(self):
-        with Origin(size=8 << 20, latency=.02, per_lane=4 << 20) as origin, \
+        with Origin(size=12 << 20, latency=.04, per_lane=2 << 20) as origin, \
                 contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",
-                    "curl-buffer-size": "1MiB", "pause": "yes"})) as player:
+                    "curl-buffer-size": "1MiB"})) as player:
             limited = []
 
             def reject(path, start):
-                if origin.active >= 2 and len(limited) < 2:
+                if start > 3 << 20 and origin.active >= 2 and len(limited) < 2:
                     limited.append(time.monotonic())
                     return 503, None
 
-            def wait_for_recovery(p):
-                deadline = time.monotonic() + 38
-                while time.monotonic() < deadline:
-                    lanes = p.get("curl-transport-metrics")["selected-requests"]
-                    if len(limited) == 2 and time.monotonic() - limited[-1] >= 1:
-                        if lanes == 3:
-                            self.assertGreaterEqual(time.monotonic() - limited[-1], 29)
-                            p.set("pause", "no")
-                            return
-                        self.assertEqual(lanes, 2)
-                    time.sleep(.1)
-                self.fail("a quiet server did not regain a lane")
-
             origin.reject = reject
-            player.play(origin.url, loaded=wait_for_recovery, timeout=44)
+            result = player.play(origin.url, timeout=10)
+            self.assertEqual(len(limited), 2)
+            lanes = [m["selected-requests"] for _, m in result["samples"]]
+            first = lanes.index(2)
+            third = lanes.index(3, first)
+            self.assertIn(4, lanes[third:])
 
     def test_pause_does_not_consume_the_outage_limit(self):
         with Origin(size=5 << 20, latency=.005, per_lane=8 << 20) as origin, \
@@ -879,6 +871,27 @@ class CurlTransport(unittest.TestCase):
                     player.play(origin.url, timeout=22)
                 self.assertGreaterEqual(time.monotonic() - started, 14.9)
 
+    def test_corrective_seeks_do_not_restart_an_outage(self):
+        with Origin(size=32 << 20, latency=.005, per_lane=16 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "1",
+                    "curl-buffer-size": "512KiB"})) as player:
+            dry = threading.Event()
+
+            def reject(path, start):
+                if start >= 6 << 20:
+                    dry.set()
+                    return 503, None
+
+            def chase_clock(p):
+                self.assertTrue(dry.wait(3))
+                for second in range(40, 53, 3):
+                    time.sleep(2)
+                    p.command("seek", second, "absolute+exact")
+
+            origin.reject = reject
+            with self.assertRaisesRegex(AssertionError, "reason=4, error=-21"):
+                player.play(origin.url, loaded=chase_clock, timeout=20)
+
     def test_external_audio_read_error_reaches_player(self):
         with Origin(size=8 << 20, latency=.005, per_lane=8 << 20) as origin, \
                 tempfile.TemporaryDirectory() as directory:
@@ -898,7 +911,7 @@ class CurlTransport(unittest.TestCase):
         with Origin(size=4096) as origin, contextlib.closing(Player(LIBRARY)) as player:
             origin.reject = lambda path, start: (503, 60)
             started = time.monotonic()
-            with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+            with self.assertRaisesRegex(AssertionError, "before file-loaded: error=-21"):
                 player.play(origin.url, timeout=20)
             self.assertGreaterEqual(time.monotonic() - started, 14.9)
             self.assertEqual(len(origin.tokens), 4)
@@ -1544,7 +1557,7 @@ class CurlTransport(unittest.TestCase):
         self.assertEqual(set(entry.tokens), {("redirect", "secret"), ("media", "secret")})
 
     def test_expired_redirect_refreshes_without_credentials(self):
-        for status in (401, 403, 410):
+        for status in (401, 403, 404, 410):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as directory, \
                     Origin(size=4096) as entry, \
                     Origin(size=16 * 192000, latency=.005, per_lane=8 << 20, etag='"v1"') as media:

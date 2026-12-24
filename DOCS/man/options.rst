@@ -5998,7 +5998,7 @@ or HTTPS and must not supply userinfo. A relative redirect on the same origin
 can retain the initial credentials. An HTTPS server can redirect playback to
 an HTTP server. Ranges follow redirects afresh unless custom headers, a
 referrer or a client certificate require a separate request to the target.
-On HTTP 401, 403 or 410 from a redirected URL the backend can resolve the
+On HTTP 401, 403, 404 or 410 from a redirected URL the backend can resolve the
 original address again. A successful request permits another renewal.
 
 For HTTP transfers, the backend transparently negotiates HTTP/1.1, HTTP/2
@@ -6045,7 +6045,9 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     the remaining budget. Retries stop after 15 seconds of waiting for data,
     excluding user pauses. A parallel range refused with 429, or with 503
     while other lanes receive data, lowers the concurrency limit. It rises
-    by one after each 30 seconds without a refusal.
+    one lane at a time, with longer waits on repeated refusals (up to
+    30 seconds). For HLS, a missing file or one failed segment is skipped.
+    If a different segment also fails, playback reports a network error.
 
 ``--curl-connect-timeout=<seconds>``
     TCP/TLS connect timeout in seconds (default: 30, range 0-600). 0 lets

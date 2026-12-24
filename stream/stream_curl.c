@@ -449,6 +449,7 @@ struct priv {
     struct stream *s;
     struct priv *metric_next;
     bool metric_linked;
+    bool nested, confirming_outage;
 
     struct curl_opts *opts;
     struct mp_curl_controller controller;
@@ -515,6 +516,7 @@ struct priv {
     struct server_retry retry;
     int lane_limit;
     int64_t recover_lane_ns;
+    int lane_backoff_ms, recover_requests;
     bool response_ok;          // current response matches the requested bytes
     bool reply_ranged;         // current response is a 206 byte range
     bool reply_eof;            // current response marks the end of the file
@@ -1210,8 +1212,15 @@ static void end_measurement(struct curl_handle_ref *ref, bool succeeded)
 
 static void limit_lanes(struct priv *p, int refusals, int64_t now)
 {
+    if (p->lane_limit == p->opts->parallel_requests)
+        p->recover_requests = p->selected_requests;
     p->lane_limit = p->selected_requests = MPMAX(1, p->selected_requests - refusals);
-    p->recover_lane_ns = now + MP_TIME_S_TO_NS(30);
+    // A burst can reject every in-flight range. Probe promptly after
+    // the burst, but space probes further apart on a sustained limit.
+    if (now > p->recover_lane_ns + MP_TIME_S_TO_NS(30))
+        p->lane_backoff_ms = 0;
+    p->lane_backoff_ms = MPCLAMP(p->lane_backoff_ms * 2, 50, 30000);
+    p->recover_lane_ns = now + MP_TIME_MS_TO_NS(p->lane_backoff_ms);
     if (p->ctx->stream_id == p->stream_id)
         p->ctx->selected_requests = p->selected_requests;
     p->phase_invalid = true;
@@ -1602,6 +1611,9 @@ static void seek_stream(void *arg)
 {
     struct seek_request *seek = arg;
     struct priv *p = seek->p;
+    // Changing the requested byte cancels backoff, not an ongoing
+    // outage. The first successful read at the new offset ends it.
+    int64_t deadline = p->retry.pending ? p->retry.deadline_ns : 0;
     stop_stream(p, true);
     mp_mutex_lock(&p->mtx);
     p->head = p->tail = p->count = 0;
@@ -1616,7 +1628,9 @@ static void seek_stream(void *arg)
     if (p->redirects)
         p->refreshing = false;
     p->retry_count = 0;
-    p->retry = (struct server_retry) { 0 };
+    p->retry = (struct server_retry) {
+        .deadline_ns = deadline, .pending = !!deadline, .primary = !!deadline,
+    };
     reset_phase(p, mp_time_ns());
     // Keep rejection and capacity evidence across seek.
     p->startup = !p->long_request && !p->opts->fixed_requests && p->opts->max_request_size > 0;
@@ -3339,7 +3353,7 @@ static bool server_busy(long status)
 
 static bool expired_link(long status)
 {
-    return status == 401 || status == 403 || status == 410;
+    return status == 401 || status == 403 || status == 404 || status == 410;
 }
 
 static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
@@ -4526,11 +4540,13 @@ static void fill_dynamic(struct priv *p)
     int64_t now = mp_time_ns();
     if (p->lane_limit < p->opts->parallel_requests && now >= p->recover_lane_ns) {
         p->lane_limit++;
-        p->recover_lane_ns = now + MP_TIME_S_TO_NS(30);
+        p->recover_lane_ns = now + MP_TIME_MS_TO_NS(p->lane_backoff_ms);
         if (p->selected_requests == p->lane_limit - 1 &&
-            (!p->opts->fixed_requests || p->selected_requests < p->opts->fixed_requests))
+            p->selected_requests < p->recover_requests)
         {
             p->selected_requests++;
+            if (p->ctx->stream_id == p->stream_id)
+                p->ctx->selected_requests = p->selected_requests;
             p->phase_invalid = true;
         }
     }
@@ -4993,10 +5009,14 @@ static bool retry_transfer(struct priv *p, CURL *curl, struct range_desc *range,
             return false;
         // A live body cannot resume at a byte offset. A segment open
         // belongs to an existing playback and can retry from the start.
-        if (!range && !p->seekable && (p->probed || !p->s->reader))
+        if (!range && !p->seekable && (p->probed || !p->nested))
             return false;
     }
 
+    if (p->confirming_outage && !p->probed) {
+        request_failed(p, MPV_ERROR_NETWORK);
+        return true;
+    }
     int64_t now = mp_time_ns();
     if (range && status == 429)
         limit_lanes(p, 1, now);
@@ -5136,10 +5156,8 @@ static void on_done(struct priv *p, CURLcode code)
         // Connection died before any headers arrived.
         if (code != CURLE_OK && !aborted)
             log_curl_error(p, "error", code);
-        mp_mutex_lock(&p->mtx);
-        p->probed = true;
-        mp_cond_broadcast(&p->cond);
-        mp_mutex_unlock(&p->mtx);
+        request_failed(p, is_recoverable_error(code) ? MPV_ERROR_NETWORK
+                                                     : MPV_ERROR_LOADING_FAILED);
         return;
     }
 
@@ -5632,6 +5650,8 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     if (args->special_arg) {
         const struct curl_open_args *oa = args->special_arg;
         s->reader = oa->reader;
+        p->nested = true;
+        p->confirming_outage = s->reader->failed_segment != NULL;
         if (oa->offset > 0) {
             p->start_offset = oa->offset;
             p->request_start = oa->offset;
@@ -5664,11 +5684,8 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     // libcurl may have failed while the request was in flight.
     if (!p->stream_ok && curl_failed(s->global->curl, s->log, MSGL_ERR))
         return STREAM_NO_MATCH;
-    if (!p->stream_ok) {
-        if (s->reader && !demux_read_interrupted(s->reader))
-            s->reader->nested_error = error ? error : MPV_ERROR_LOADING_FAILED;
-        return STREAM_ERROR;
-    }
+    if (!p->stream_ok)
+        return error == MPV_ERROR_NETWORK ? STREAM_NETWORK_ERROR : STREAM_ERROR;
 
     s->mime_type = talloc_strdup(s, p->probe_mime_type);
     s->server_filename = talloc_strdup(s, p->server_filename);
@@ -5864,6 +5881,23 @@ static int open_curl_transport(struct demuxer *demuxer, AVIOContext **pb_out,
 
     struct stream *s = NULL;
     int r = stream_create_with_args(&args, &s);
+    // Let lavf skip a missing rendition or an isolated bad segment.
+    // After spending the retry budget once, the next open probes the
+    // server without another wait. A second network failure ends the read.
+    if (!demux_read_interrupted(demuxer)) {
+        if (r != STREAM_NETWORK_ERROR) {
+            // A live playlist reload can come between attempts at the
+            // same segment. Only receiving media ends that outage.
+            if (s && !bstr_case_endswith(bstr0(s->mime_type), bstr0("mpegurl")) &&
+                !bstr_case_endswith(bstr_splice(bstr0(url), 0, strcspn(url, "?#")), bstr0(".m3u8")))
+                TA_FREEP(&demuxer->failed_segment);
+        } else if (!demuxer->failed_segment) {
+            demuxer->failed_segment = talloc_strdup(demuxer, url);
+            demuxer->failed_offset = oa.offset;
+        } else if (strcmp(demuxer->failed_segment, url) || demuxer->failed_offset != oa.offset) {
+            demuxer->nested_error = MPV_ERROR_NETWORK;
+        }
+    }
     if (r != STREAM_OK || !s) {
         talloc_free(cancel);
         return AVERROR(EIO);

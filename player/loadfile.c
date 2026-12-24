@@ -1287,7 +1287,9 @@ static MP_THREAD_VOID open_demux_thread(void *ctx)
     } else {
         MP_VERBOSE(mpctx, "Opening failed or was aborted: %s\n", mpctx->open_url);
 
-        if (p.demuxer_failed) {
+        if (p.network_error) {
+            mpctx->open_res_error = MPV_ERROR_NETWORK;
+        } else if (p.demuxer_failed) {
             mpctx->open_res_error = MPV_ERROR_UNKNOWN_FORMAT;
         } else {
             mpctx->open_res_error = MPV_ERROR_LOADING_FAILED;

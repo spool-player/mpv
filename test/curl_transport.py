@@ -22,6 +22,7 @@ import re
 import shutil
 import socket
 import ssl
+import statistics
 import struct
 import subprocess
 import sys
@@ -127,6 +128,9 @@ class Player:
             ),
             "mpv_initialize": ([ctypes.c_void_p], ctypes.c_int),
             "mpv_command": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p)], ctypes.c_int),
+            "mpv_command_node_async": (
+                [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(Node)], ctypes.c_int,
+            ),
             "mpv_get_property": (
                 [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p],
                 ctypes.c_int,
@@ -182,6 +186,36 @@ class Player:
     def command(self, *args):
         encoded = (ctypes.c_char_p * (len(args) + 1))(*(str(arg).encode() for arg in args), None)
         self.check(self.lib.mpv_command(self.handle, encoded), args[0])
+
+    def command_async(self, ident, *args):
+        keep: list[object] = []
+        self.check(self.lib.mpv_command_node_async(
+            self.handle, ident, ctypes.byref(encode(list(args), keep))), args[0])
+
+    def reply(self, ident, timeout=10):
+        """The error (0: none) and the result of the command sent as ident."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            event = self.lib.mpv_wait_event(self.handle, 0.025).contents
+            if event.id == 5 and event.userdata == ident:
+                return event.error, decode(ctypes.cast(event.data, ctypes.POINTER(Node)).contents)
+        raise AssertionError(f"no reply to command {ident}")
+
+    def readings(self):
+        """The newest connection of curl-link-readings, or None before there is one."""
+        links = (self.get("curl-link-readings") or {}).get("connections")
+        return max(links, key=lambda link: link["socket-generation"]) if links else None
+
+    def wait_for_connection(self, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.lib.mpv_wait_event(self.handle, 0.01)
+            # Opening a file reads its header on a connection of its own.
+            link = self.readings() if self.get("time-pos") else None
+            if link and link["readings"][-1].get("segments", 0) > 0 and \
+                    link["readings"][-1]["idle-reason"] != "closed":
+                return link["socket-generation"]
+        raise AssertionError("no connection carried anything")
 
     def get(self, name):
         node = Node()
@@ -285,7 +319,7 @@ class Origin:
                  shared=0, serialized=False, reorder=False, fault=None,
                  cap=0, unknown_size=False, contention=False, etag=None,
                  changed=False, pause=None, fault_after=1, fault_start=None, tls=None,
-                 wav=(2, 48000, 16), handshake_delay=0, head_delay=0):
+                 wav=(2, 48000, 16), handshake_delay=0, head_delay=0, nagle=True):
         # A frame counter, never periodic: a duplicated, dropped or reordered
         # range of any alignment changes the PCM, not only its length.
         frames = array.array("I", range(size // 4))
@@ -349,6 +383,7 @@ class Origin:
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = not nagle
 
             def setup(self):
                 with origin.lock:
@@ -1341,6 +1376,159 @@ class CurlTransport(unittest.TestCase):
         finally:
             player.close()
 
+    LINK_NUMBERS = {"bytes", "unread", "segments", "mss", "window", "window-cap", "adv-mss",
+                    "rcvbuf", "delay-us", "base-delay-us", "out-of-order", "idle-ms"}
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads Linux's TCP state")
+    def test_link_readings_follow_a_connection(self):
+        # Ten readings a second for as long as data is on its way, kept long
+        # enough that a host asking once a second misses none.
+        with Origin(size=3 << 20, latency=.4, per_lane=512 << 10) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-parallel-requests": "1",
+                                                      "curl-max-request-size": "8MiB"})) as player:
+            seen = {}
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                player.lib.mpv_wait_event(player.handle, 1)
+                for link in (player.get("curl-link-readings") or {}).get("connections", []):
+                    seen.setdefault(link["socket-generation"], {}).update(
+                        {row["t-us"]: row for row in link["readings"]})
+            rows = [row for _, row in sorted(max(seen.values(), key=len).items())]
+        self.assertGreater(len(rows), 25)
+        steps = [b["t-us"] - a["t-us"] for a, b in zip(rows, rows[1:])]
+        self.assertAlmostEqual(statistics.median(steps), 100_000, delta=15_000)
+        self.assertLess(max(steps), 300_000)
+        moving = [(b["t-us"] - a["t-us"], b["bytes"] - a["bytes"]) for a, b in zip(rows, rows[1:])
+                  if a["idle-reason"] == b["idle-reason"] == "reading" and a.get("bytes")]
+        self.assertGreater(len(moving), 8)
+        for field in ("bytes", "segments", "out-of-order"):
+            values = [row[field] for row in rows if field in row]
+            self.assertEqual(values, sorted(values), field)
+        rate = sum(size for _, size in moving) / sum(step for step, _ in moving) * 1e6
+        self.assertAlmostEqual(rate / (512 << 10), 1, delta=.2)
+        self.assertIn("waiting-for-headers", [row["idle-reason"] for row in rows[:6]])
+        for row in rows:
+            self.assertLessEqual(row.keys() - {"t-us", "idle-reason"}, self.LINK_NUMBERS)
+        # Only what cannot be zero: these are absent until the kernel knows.
+        for field in ("mss", "window-cap", "adv-mss", "rcvbuf", "delay-us", "base-delay-us"):
+            self.assertTrue(all(row[field] > 0 for row in rows if field in row), field)
+        self.assertLess(rows[-1]["base-delay-us"], 20_000)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads Linux's TCP state")
+    def test_link_readings_name_a_full_cache(self):
+        with Origin(size=8 << 20, latency=0, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"ao-null-untimed": "no",
+                                                      "curl-buffer-size": "1MiB",
+                                                      "curl-parallel-requests": "1"})) as player:
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                player.lib.mpv_wait_event(player.handle, .1)
+            # One reading may fall into a refill.
+            reasons = [row["idle-reason"] for row in player.readings()["readings"][-5:]]
+            self.assertEqual(statistics.mode(reasons), "paused-cache-full")
+            player.command("stop")
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                player.lib.mpv_wait_event(player.handle, .1)
+            last = player.readings()["readings"][-1]["idle-reason"]
+            self.assertIn(last, ("closed", "between-requests"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads Linux's TCP state")
+    def test_link_trace_sees_each_arrival(self):
+        # 16 KiB every 8 ms.
+        with Origin(size=8 << 20, latency=0, per_lane=2 << 20, nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-parallel-requests": "1",
+                                                      "curl-max-request-size": "16MiB"})) as player:
+            player.command("loadfile", origin.url)
+            connection = player.wait_for_connection()
+            player.command_async(1, "curl-link-trace", connection)
+            error, trace = player.reply(1)
+            self.assertEqual(error, 0)
+            offsets, segments = trace["arrivals"][::2], trace["arrivals"][1::2]
+            self.assertEqual((offsets[0], segments[0]), (0, 0))
+            self.assertEqual(offsets, sorted(offsets))
+            self.assertEqual(segments, sorted(set(segments)))
+            self.assertAlmostEqual(trace["duration-us"], 50_000, delta=10_000)
+            self.assertGreater(trace["looks"], 100)
+            self.assertGreaterEqual(len(offsets), 4)
+            self.assertAlmostEqual(statistics.median(
+                b - a for a, b in zip(offsets, offsets[1:]) if b - a > 1000), 7800, delta=2500)
+            # Another within the second is refused, on this connection only.
+            player.command_async(2, "curl-link-trace", connection)
+            self.assertLess(player.reply(2)[0], 0)
+            player.command_async(3, "curl-link-trace", 1 << 40)
+            self.assertLess(player.reply(3)[0], 0)
+            time.sleep(1)
+            player.command_async(4, "curl-link-trace", connection)
+            self.assertEqual(player.reply(4)[0], 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux drops a SYN to a full listener")
+    def test_link_probe_times_a_connect_or_says_it_never_returned(self):
+        with Origin(size=8 << 20, latency=0, per_lane=1 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-parallel-requests": "1",
+                                                      "curl-max-request-size": "16MiB"})) as player:
+            player.command("loadfile", origin.url)
+            connection = player.wait_for_connection()
+            player.command_async(1, "curl-link-probe", connection)
+            error, probe = player.reply(1)
+            self.assertEqual(error, 0)
+            self.assertGreater(probe["delay-us"], 0)
+            self.assertLess(probe["delay-us"], 100_000)
+            # Nobody accepts, and the queue is full.
+            origin.server.shutdown()
+            origin.server.socket.listen(0)
+            address = origin.server.server_address
+            waiting = []
+            try:
+                for _ in range(4):
+                    client = socket.socket()
+                    client.setblocking(False)
+                    waiting.append(client)
+                    client.connect_ex(address)
+                time.sleep(.1)
+                started = time.monotonic()
+                player.command_async(2, "curl-link-probe", connection)
+                error, probe = player.reply(2)
+                self.assertEqual(error, 0)
+                self.assertNotIn("delay-us", probe)
+                self.assertAlmostEqual(time.monotonic() - started, 3, delta=.5)
+                # Leaving the file must not wait for the answer.
+                player.command_async(3, "curl-link-probe", connection)
+                time.sleep(.1)
+                started = time.monotonic()
+                player.command("stop")
+                self.assertLess(player.reply(3)[0], 0)
+                self.assertLess(time.monotonic() - started, .5)
+            finally:
+                for client in waiting:
+                    client.close()
+
+    @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
+    def test_link_trace_and_probe_do_not_outlive_the_stream(self):
+        # Under AddressSanitizer this also finds a trace that reads a socket
+        # or a context that is gone.
+        with Origin(size=8 << 20, latency=0, per_lane=1 << 20) as origin:
+            for delay in (0, .005, .02, .06):
+                for ending in ("stop", "quit"):
+                    with self.subTest(delay=delay, ending=ending):
+                        player = Player(LIBRARY, **{"curl-parallel-requests": "1",
+                                                    "curl-max-request-size": "16MiB"})
+                        try:
+                            player.command("loadfile", origin.url)
+                            connection = player.wait_for_connection()
+                            player.command_async(1, "curl-link-trace", connection)
+                            player.command_async(2, "curl-link-probe", connection)
+                            time.sleep(delay)
+                            started = time.monotonic()
+                            if ending == "stop":
+                                player.command("stop")
+                                player.reply(1, 2)
+                        finally:
+                            player.close()
+                        self.assertLess(time.monotonic() - started, 1)
+
     def test_matching_playback_sample_guides_startup(self):
         # A healthy single request already covers this stream. A saved
         # playback measurement has a concrete HTTP version and range size,
@@ -2091,6 +2279,7 @@ class CurlTransport(unittest.TestCase):
                 try:
                     result = player.play(origin.url,
                         loaded=lambda current: current.configure(2, delivery_bitrate=1536000.0))
+                    trial = player.get("curl-link-readings")["trial"]
                 finally:
                     player.close()
             metrics = result["metrics"]
@@ -2102,6 +2291,9 @@ class CurlTransport(unittest.TestCase):
             if metrics["selected-requests"] < 4:
                 break
         self.assertLess(metrics["selected-requests"], 4)
+        self.assertNotEqual(trial["connections"], trial["trial-connections"])
+        for when in ("before", "during", "after"):
+            self.assertGreater(trial[f"bytes-per-second-{when}"], 128 << 10)
 
 
 def benchmark(library):

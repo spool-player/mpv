@@ -26,16 +26,12 @@
 #if defined(__linux__) || defined(__APPLE__)
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <sys/socket.h>
-#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #define HAVE_SOCKET_PROBES 1
 #elif defined(_WIN32)
 #include <winsock2.h>
-// Winsock types must precede the extension headers.
-#include <mstcpip.h>
 #include <ws2tcpip.h>
 #define HAVE_SOCKET_PROBES 1
 #else
@@ -67,6 +63,7 @@
 #include "stream_curl.h"
 #include "curl_controller.h"
 #include "curl_budget.h"
+#include "curl_link.h"
 #include "curl_policy.h"
 #include "curl_home.h"
 
@@ -207,12 +204,19 @@ struct curl_socket_info {
     int64_t receive_requested;
     int receive_status;
     int64_t receive_buffer; // effective SO_RCVBUF read-back, -1 unknown
-    double rtt_ms;          // kernel smoothed RTT, -1 unavailable
+    struct mp_curl_tcp_state state; // as of the last sample
+    // The last few seconds of a connection, kept for a while after it closes:
+    // what it carried still counts for a host that asks once a second.
+    struct mp_curl_link_reading *readings;
+    int num_readings, next_reading;
+    int64_t body_bytes; // our own count, where the kernel keeps none
+    int64_t traced_ns; // when the last arrival trace began
+    int64_t closed_ns;
+    struct sockaddr_storage peer;
+    unsigned peer_length;
     int64_t generation;
     int64_t connection_id; // CURLINFO_CONN_ID + 1; 0 not yet associated
     int http_version;
-    int64_t receive_window, unread_bytes, tcp_bytes_received, tcp_out_of_order;
-    uint32_t read_space; // TCP autotuner's estimate of bytes drained per RTT
     // Cached with the 500ms socket probes. ACTIVESOCKET is completion-oriented;
     // in-flight transfers also match this kernel connection tuple.
     int family, local_port, peer_port;
@@ -289,7 +293,10 @@ struct curl_ctx {
     uint64_t sockets_opened;
     int64_t open_socket_count;
     bool socket_snapshot_truncated;
-    int64_t next_socket_sample_ns;
+    int64_t next_socket_sample_ns, next_link_sample_ns;
+    mp_mutex watch_lock; // a trace reads a socket this thread may close
+    struct socket_watch *watches;
+    struct mp_curl_trial last_trial;
     int64_t host_rmem_max;      // unprivileged SO_RCVBUF ceiling, -1 unknown
     int64_t host_autotune_max;  // receive autotuning ceiling, -1 unknown
     int hw_aes;                 // 1 yes, 0 no, -1 unknown
@@ -352,6 +359,7 @@ enum curl_handle_kind {
 struct curl_handle_ref {
     enum curl_handle_kind kind;
     struct priv *p;
+    struct curl_socket_info *socket; // compare connection_id: slots are reused
     CURL *handle;
     CURLM *pool; // non-NULL exactly while attached
     int64_t pool_id;
@@ -917,7 +925,6 @@ static void rescue_stalled_range(struct priv *p, int64_t now);
 static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
                                 uint64_t *out_rcv_wnd, int *out_tcp_conns);
 #if HAVE_SOCKET_PROBES
-static void sample_tcp_socket(struct curl_socket_info *info);
 #endif
 // All shared queue observations require p->mtx. A gap may exist while the
 // consumer still has a readable prefix; only its demanded-empty subset is HOL.
@@ -977,6 +984,38 @@ static int protocol_index(int version)
 }
 
 static void inherit_preconnect(struct curl_handle_ref *ref);
+
+// A multiplexed connection is only as idle as its busiest stream.
+static enum mp_curl_idle idle_reason(struct curl_ctx *ctx, int64_t connection, int64_t now)
+{
+    enum mp_curl_idle reason = MP_CURL_CLOSED;
+    int requests = 0;
+    for (struct curl_handle_ref *ref = ctx->handles; ref; ref = ref->next) {
+        if (ref->connection_id != connection)
+            continue;
+        requests++;
+        reason = MPMIN(reason, ref->kind == CURL_HANDLE_WARM ? MP_CURL_BETWEEN_REQUESTS
+            : ref->kind == CURL_HANDLE_PRIMARY && ref->p->paused
+                ? (ref->http_version == 20 ? MP_CURL_PAUSED_HTTP2 : MP_CURL_PAUSED_FULL)
+            : !ref->first_byte_ns ? MP_CURL_AWAITING_HEADERS
+            : now - ref->last_progress_ns >= RATE_BUCKET_NS ? MP_CURL_GAP : MP_CURL_READING);
+    }
+    if (requests)
+        return reason;
+    // No request is out. Either the next one waits for the reader to make
+    // room, or there is nothing to ask for. A queue that is full because a
+    // range is missing at its head is not the reader's doing.
+    for (struct priv *p = ctx->streams; p; p = p->metric_next) {
+        if (!p->ring_waiting)
+            continue;
+        mp_mutex_lock(&p->mtx);
+        bool unread = stream_readable(p) >= p->segment_size;
+        mp_mutex_unlock(&p->mtx);
+        if (unread)
+            return MP_CURL_PAUSED_FULL;
+    }
+    return MP_CURL_BETWEEN_REQUESTS;
+}
 
 static void refresh_handle(struct curl_handle_ref *ref)
 {
@@ -1042,9 +1081,10 @@ static void refresh_handle(struct curl_handle_ref *ref)
         if (socket->fd != CURL_SOCKET_BAD && matches) {
             socket->connection_id = ref->connection_id;
             socket->http_version = ref->http_version;
+            ref->socket = socket;
 #if HAVE_SOCKET_PROBES
-            if (socket->tcp && socket->rtt_ms <= 0)
-                sample_tcp_socket(socket);
+            if (socket->tcp && socket->state.rtt_us <= 0)
+                mp_curl_read_tcp(socket->fd, &socket->state);
 #endif
             break;
         }
@@ -1231,6 +1271,8 @@ static int64_t record_received_bytes(struct curl_handle_ref *ref, size_t bytes)
         ref->p->retry.busy_lanes = 0;
     }
     ref->received += bytes;
+    if (ref->socket && ref->socket->connection_id == ref->connection_id)
+        ref->socket->body_bytes += bytes;
     if (ref->http_version) {
         if (ref->p->phase_http && ref->p->phase_http != ref->http_version)
             ref->p->phase_invalid = true;
@@ -1262,6 +1304,7 @@ static CURLMcode start_transfer(struct curl_handle_ref *ref)
     ref->pool = p->pool;
     ref->pool_id = p->pool_id;
     ref->connection_id = 0;
+    ref->socket = NULL;
     ref->http_version = 0;
     ref->next = ctx->handles;
     ctx->handles = ref;
@@ -1811,6 +1854,58 @@ static int check_peer(void *data, char *ip, char *local, int port, int local_por
 }
 
 #if HAVE_SOCKET_PROBES
+// Lets one trace read a socket until its owner closes it.
+struct socket_watch {
+    curl_socket_t fd; // CURL_SOCKET_BAD once closed; under watch_lock
+    struct socket_watch *next;
+};
+
+static void record_link(struct curl_ctx *ctx, struct curl_socket_info *info,
+                        int64_t now, enum mp_curl_idle reason)
+{
+    if (info->tcp) {
+        mp_curl_read_tcp(info->fd, &info->state);
+    } else {
+        info->state.link.rcvbuf = info->receive_buffer;
+    }
+    struct mp_curl_link_reading *reading = &info->readings[info->next_reading];
+    *reading = info->state.link;
+    reading->t_us = now / 1000;
+    // What arrived in order less what is still unread is what we have read.
+    reading->bytes = info->state.received >= 0 && reading->unread >= 0
+        ? info->state.received - reading->unread : info->body_bytes;
+    reading->idle_reason = reason;
+    info->next_reading = (info->next_reading + 1) % MP_CURL_LINK_READINGS;
+    info->num_readings = MPMIN(info->num_readings + 1, MP_CURL_LINK_READINGS);
+}
+
+// Ten readings a second while something is on its way, so that a queue or a
+// pause shows; twice a second while everything waits for the reader. A worker
+// with data to receive is awake far more often than either.
+static void sample_links(struct curl_ctx *ctx, int64_t now)
+{
+    bool receiving = false;
+    for (struct curl_handle_ref *ref = ctx->handles; ref; ref = ref->next) {
+        receiving |= ref->kind != CURL_HANDLE_WARM && !(ref->kind == CURL_HANDLE_PRIMARY && ref->p->paused);
+        // Before the first byte only libcurl knows which connection it took.
+        curl_off_t id = -1;
+        if (!ref->first_byte_ns && !curl_easy_getinfo(ref->handle, CURLINFO_CONN_ID, &id) && id >= 0)
+            ref->connection_id = (ref->pool_id << 32) | (id + 1);
+    }
+    ctx->next_link_sample_ns = now + MP_TIME_MS_TO_NS(receiving ? 100 : 500);
+    // At rest, wake up once for both kinds of sample.
+    if (!receiving && ctx->next_socket_sample_ns > now)
+        ctx->next_link_sample_ns = ctx->next_socket_sample_ns;
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        struct curl_socket_info *info = &ctx->sockets[n];
+        if (info->fd == CURL_SOCKET_BAD)
+            continue;
+        // One that has not been matched to a request yet is still connecting.
+        record_link(ctx, info, now, info->connection_id
+            ? idle_reason(ctx, info->connection_id, now) : MP_CURL_AWAITING_HEADERS);
+    }
+}
+
 static int close_socket_cb(void *clientp, curl_socket_t fd)
 {
     struct curl_ctx *ctx = clientp;
@@ -1819,10 +1914,18 @@ static int close_socket_cb(void *clientp, curl_socket_t fd)
         struct curl_socket_info *info = &ctx->sockets[n];
         if (info->fd == fd) {
             mp_curl_budget_release_socket(&ctx->budget, info->charge);
+            info->closed_ns = mp_time_ns();
+            record_link(ctx, info, info->closed_ns, MP_CURL_CLOSED);
             info->fd = CURL_SOCKET_BAD;
             break;
         }
     }
+    mp_mutex_lock(&ctx->watch_lock);
+    for (struct socket_watch *watch = ctx->watches; watch; watch = watch->next) {
+        if (watch->fd == fd)
+            watch->fd = CURL_SOCKET_BAD;
+    }
+    mp_mutex_unlock(&ctx->watch_lock);
 #if defined(_WIN32)
     return closesocket(fd);
 #else
@@ -1862,10 +1965,9 @@ static curl_socket_t open_socket(struct curl_ctx *ctx, struct priv *p,
     ctx->sockets_opened++;
     struct curl_socket_info *info = NULL;
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
-        if (ctx->sockets[n].fd == CURL_SOCKET_BAD) {
-            info = &ctx->sockets[n];
-            break;
-        }
+        struct curl_socket_info *slot = &ctx->sockets[n];
+        if (slot->fd == CURL_SOCKET_BAD && (!info || slot->closed_ns < info->closed_ns))
+            info = slot;
     }
     bool udp = kind == SOCK_DGRAM;
     int requested = 0;
@@ -1911,9 +2013,15 @@ static curl_socket_t open_socket(struct curl_ctx *ctx, struct priv *p,
         .fd = fd, .tcp = kind == SOCK_STREAM, .charge = charge,
         .generation = ctx->sockets_opened, .receive_buffer = effective,
         .receive_requested = requested, .receive_status = status,
-        .udp_drops = -1, .rtt_ms = -1, .receive_window = -1,
-        .unread_bytes = -1, .tcp_bytes_received = -1, .tcp_out_of_order = -1,
+        .udp_drops = -1, .readings = info->readings,
     };
+    if (!info->readings)
+        info->readings = talloc_array(NULL, struct mp_curl_link_reading, MP_CURL_LINK_READINGS);
+    if (address->addrlen <= sizeof(info->peer)) {
+        memcpy(&info->peer, &address->addr, address->addrlen);
+        info->peer_length = address->addrlen;
+    }
+    mp_curl_clear_tcp_state(&info->state);
 #if defined(__linux__) && !defined(__ANDROID__)
     struct stat stat;
     if (udp && fstat(fd, &stat) == 0)
@@ -1985,66 +2093,6 @@ static void sample_udp_drops(struct curl_ctx *ctx)
 #endif
 }
 
-static void sample_tcp_socket(struct curl_socket_info *info)
-{
-    info->rtt_ms = -1;
-    info->receive_window = -1;
-    info->read_space = 0;
-    info->tcp_bytes_received = info->tcp_out_of_order = -1;
-#if defined(_WIN32)
-    u_long pending = 0;
-    info->unread_bytes = ioctlsocket(info->fd, FIONREAD, &pending) ? -1 : (int64_t)pending;
-#elif defined(FIONREAD)
-    int pending = 0;
-    info->unread_bytes = ioctl(info->fd, FIONREAD, &pending) ? -1 : pending;
-#endif
-#if defined(__linux__) && defined(TCP_INFO)
-    // Linux TCP_INFO is append-only. libc and old cross SDKs may expose
-    // only its prefix. Use the UAPI offsets and check the actual reply size.
-    // tcpi_rcv_space is an autotuner estimate, not the advertised window.
-    union {
-        struct tcp_info base;
-        struct {
-            uint8_t prefix[128];
-            uint64_t bytes_received;
-            uint8_t skip[88];
-            uint32_t rcv_ooopack, snd_wnd, rcv_wnd;
-        } rx;
-    } tcp = {0};
-    socklen_t len = sizeof(tcp);
-    if (getsockopt(info->fd, IPPROTO_TCP, TCP_INFO, &tcp, &len) == 0) {
-        if (len >= offsetof(struct tcp_info, tcpi_rtt) + sizeof(tcp.base.tcpi_rtt))
-            info->rtt_ms = tcp.base.tcpi_rtt / 1000.0;
-        if (len >= offsetof(struct tcp_info, tcpi_rcv_space) + sizeof(tcp.base.tcpi_rcv_space))
-            info->read_space = tcp.base.tcpi_rcv_space;
-        if (len >= 136 && tcp.rx.bytes_received <= INT64_MAX)
-            info->tcp_bytes_received = tcp.rx.bytes_received;
-        if (len >= 228)
-            info->tcp_out_of_order = tcp.rx.rcv_ooopack;
-        if (len >= 236)
-            info->receive_window = tcp.rx.rcv_wnd;
-    }
-#elif defined(__APPLE__) && defined(TCP_CONNECTION_INFO)
-    struct tcp_connection_info tcp = {0};
-    socklen_t len = sizeof(tcp);
-    if (getsockopt(info->fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &tcp, &len) == 0)
-        info->rtt_ms = tcp.tcpi_srtt;
-#elif defined(_WIN32) && defined(SIO_TCP_INFO)
-    ULONG version = 0;
-    TCP_INFO_v0 tcp = { 0 };
-    DWORD returned = 0;
-    if (WSAIoctl(info->fd, SIO_TCP_INFO, &version, sizeof(version), &tcp, sizeof(tcp), &returned, NULL, NULL)
-        == 0) {
-        if (returned >= offsetof(TCP_INFO_v0, RttUs) + sizeof(tcp.RttUs))
-            info->rtt_ms = tcp.RttUs / 1000.0;
-        if (returned >= offsetof(TCP_INFO_v0, RcvWnd) + sizeof(tcp.RcvWnd))
-            info->receive_window = tcp.RcvWnd;
-        if (returned >= offsetof(TCP_INFO_v0, RcvBuf) + sizeof(tcp.RcvBuf))
-            info->receive_buffer = tcp.RcvBuf;
-    }
-#endif
-}
-
 static void sample_sockets(struct curl_ctx *ctx)
 {
     sample_udp_drops(ctx);
@@ -2053,8 +2101,6 @@ static void sample_sockets(struct curl_ctx *ctx)
         if (info->fd == CURL_SOCKET_BAD)
             continue;
         info->receive_buffer = receive_buffer(info->fd);
-        if (info->tcp)
-            sample_tcp_socket(info);
         if (info->endpoints_valid)
             continue;
         struct sockaddr_storage local = { 0 }, peer = { 0 };
@@ -2246,6 +2292,8 @@ static MP_THREAD_VOID curl_thread(void *arg)
             sample_sockets(ctx);
         }
 #endif
+        if (mp_time_ns() >= ctx->next_link_sample_ns)
+            sample_links(ctx, mp_time_ns());
 
         // Stop early to avoid delays, this happens only when player is closing.
         if (ctx->exit)
@@ -2397,6 +2445,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
             timeout = 250;
         int64_t poll_start = mp_time_ns();
         int64_t next = MPMIN(ctx->next_tick_ns, next_retry);
+        next = MPMIN(next, ctx->next_link_sample_ns);
 #if HAVE_SOCKET_PROBES
         next = MPMIN(next, ctx->next_socket_sample_ns);
 #endif
@@ -2461,6 +2510,9 @@ static void mp_curl_destroy(void *ptr)
         curl_global_cleanup();
     }
     mp_mutex_destroy(&ctx->state_lock);
+    mp_mutex_destroy(&ctx->watch_lock);
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++)
+        talloc_free(ctx->sockets[n].readings);
 }
 
 void mp_curl_global_init(struct mpv_global *global)
@@ -2468,6 +2520,7 @@ void mp_curl_global_init(struct mpv_global *global)
     struct curl_ctx *ctx = talloc_zero(global, struct curl_ctx);
     ctx->hw_aes = detect_hw_aes();
     mp_mutex_init(&ctx->state_lock);
+    mp_mutex_init(&ctx->watch_lock);
     talloc_set_destructor(ctx, mp_curl_destroy);
     ctx->dispatch = mp_dispatch_create(ctx);
     // The dispatch wakeup setter is unsynchronized. Install it before
@@ -2529,21 +2582,11 @@ static void read_connections(struct curl_ctx *ctx, struct mp_curl_metrics *metri
             .receive_buffer = -1,
             .receive_window = -1,
             .unread_bytes = -1, .tcp_bytes_received = -1, .tcp_out_of_order = -1,
-            .idle_reason = 4,
             .rtt_ms = -1,
         };
-        int64_t now = mp_time_ns();
-        for (struct curl_handle_ref *other = ref; other; other = other->next) {
-            if (other->connection_id != entry->id)
-                continue;
-            entry->active_requests++;
-            // A multiplexed connection is active if any stream is advancing.
-            int reason = other->kind == CURL_HANDLE_WARM ? 4
-                : other->kind == CURL_HANDLE_PRIMARY && other->p->paused ? 3
-                : !other->first_byte_ns ? 1
-                : now - other->last_progress_ns >= RATE_BUCKET_NS ? 2 : 0;
-            entry->idle_reason = MPMIN(entry->idle_reason, reason);
-        }
+        for (struct curl_handle_ref *other = ref; other; other = other->next)
+            entry->active_requests += other->connection_id == entry->id;
+        entry->idle_reason = idle_reason(ctx, entry->id, mp_time_ns());
         for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
             struct curl_socket_info *socket = &ctx->sockets[n];
             if (socket->fd != CURL_SOCKET_BAD && socket->connection_id == entry->id) {
@@ -2553,11 +2596,11 @@ static void read_connections(struct curl_ctx *ctx, struct mp_curl_metrics *metri
                 entry->receive_requested = socket->receive_requested;
                 entry->receive_status = socket->receive_status;
                 entry->receive_buffer = socket->receive_buffer;
-                entry->receive_window = socket->receive_window;
-                entry->tcp_bytes_received = socket->tcp_bytes_received;
-                entry->tcp_out_of_order = socket->tcp_out_of_order;
-                entry->unread_bytes = socket->unread_bytes;
-                entry->rtt_ms = socket->rtt_ms;
+                entry->receive_window = socket->state.link.window;
+                entry->tcp_bytes_received = socket->state.received;
+                entry->tcp_out_of_order = socket->state.link.out_of_order;
+                entry->unread_bytes = socket->state.link.unread;
+                entry->rtt_ms = socket->state.rtt_us < 0 ? -1 : socket->state.rtt_us / 1000.0;
                 break;
             }
         }
@@ -2578,10 +2621,11 @@ static void read_socket_metrics(struct curl_ctx *ctx,
         // Aggregate socket counts include descriptors outside the snapshot.
         metrics->max_socket_receive_buffer =
             MPMAX(metrics->max_socket_receive_buffer, info->receive_buffer);
-        if (info->rtt_ms >= 0) {
+        if (info->state.rtt_us >= 0) {
+            double rtt_ms = info->state.rtt_us / 1000.0;
             metrics->tcp_rtt_min_ms = metrics->tcp_rtt_min_ms < 0
-                ? info->rtt_ms : MPMIN(metrics->tcp_rtt_min_ms, info->rtt_ms);
-            metrics->tcp_rtt_max_ms = MPMAX(metrics->tcp_rtt_max_ms, info->rtt_ms);
+                ? rtt_ms : MPMIN(metrics->tcp_rtt_min_ms, rtt_ms);
+            metrics->tcp_rtt_max_ms = MPMAX(metrics->tcp_rtt_max_ms, rtt_ms);
         }
     }
     metrics->open_sockets = ctx->open_socket_count;
@@ -2779,6 +2823,130 @@ bool mp_curl_get_metrics(struct mpv_global *global,
     return true;
 }
 
+struct links_snapshot {
+    struct curl_ctx *ctx;
+    struct mp_curl_links *links;
+};
+
+static void read_links(void *arg)
+{
+    struct links_snapshot *snapshot = arg;
+    struct curl_ctx *ctx = snapshot->ctx;
+    struct mp_curl_links *links = snapshot->links;
+    int64_t now = mp_time_ns();
+    links->now_us = now / 1000;
+    links->trial = ctx->last_trial;
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        struct curl_socket_info *info = &ctx->sockets[n];
+        if (!info->num_readings ||
+            (info->fd == CURL_SOCKET_BAD && now - info->closed_ns > MP_TIME_S_TO_NS(5)))
+            continue;
+        struct mp_curl_link link = {
+            .socket_generation = info->generation, .num_readings = info->num_readings,
+            .readings = talloc_array(links, struct mp_curl_link_reading, info->num_readings),
+        };
+        int first = info->next_reading - info->num_readings + MP_CURL_LINK_READINGS;
+        for (int i = 0; i < info->num_readings; i++)
+            link.readings[i] = info->readings[(first + i) % MP_CURL_LINK_READINGS];
+        MP_TARRAY_APPEND(links, links->links, links->num_links, link);
+    }
+}
+
+struct mp_curl_links *mp_curl_get_links(void *talloc_ctx, struct mpv_global *global)
+{
+    if (!global || !global->curl)
+        return NULL;
+    struct mp_curl_links *links = talloc_zero(talloc_ctx, struct mp_curl_links);
+    struct links_snapshot snapshot = {global->curl, links};
+    mp_dispatch_run(global->curl->dispatch, read_links, &snapshot);
+    return links;
+}
+
+struct socket_call {
+    struct curl_ctx *ctx;
+    int64_t generation;
+    struct socket_watch watch;
+    struct sockaddr_storage peer;
+    unsigned peer_length;
+};
+
+static struct curl_socket_info *find_socket(struct socket_call *call)
+{
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        if (call->generation > 0 && call->ctx->sockets[n].generation == call->generation)
+            return &call->ctx->sockets[n];
+    }
+    return NULL;
+}
+
+static void begin_trace(void *arg)
+{
+    struct socket_call *call = arg;
+    struct curl_ctx *ctx = call->ctx;
+    struct curl_socket_info *info = find_socket(call);
+    int64_t now = mp_time_ns();
+    // Five hundred looks cost a few milliseconds of CPU. Once a second is
+    // enough for any decision, whoever asks.
+    if (!info || !info->tcp || info->fd == CURL_SOCKET_BAD ||
+        (info->traced_ns && now - info->traced_ns < MP_TIME_S_TO_NS(1)))
+        return;
+    info->traced_ns = now;
+    call->watch.fd = info->fd;
+    mp_mutex_lock(&ctx->watch_lock);
+    call->watch.next = ctx->watches;
+    ctx->watches = &call->watch;
+    mp_mutex_unlock(&ctx->watch_lock);
+}
+
+bool mp_curl_trace_arrivals(struct mpv_global *global, int64_t socket_generation,
+                            struct mp_cancel *cancel, struct mp_curl_arrivals *arrivals)
+{
+    if (!global || !global->curl)
+        return false;
+    struct curl_ctx *ctx = global->curl;
+    struct socket_call call = {
+        .ctx = ctx, .generation = socket_generation, .watch.fd = CURL_SOCKET_BAD,
+    };
+    mp_dispatch_run(ctx->dispatch, begin_trace, &call);
+    // Only this thread adds or removes its own watch, so ask the list, not
+    // the descriptor: the socket may be closed again already.
+    mp_mutex_lock(&ctx->watch_lock);
+    struct socket_watch *watch = ctx->watches;
+    while (watch && watch != &call.watch)
+        watch = watch->next;
+    mp_mutex_unlock(&ctx->watch_lock);
+    if (!watch)
+        return false;
+    bool ok = mp_curl_trace_socket(&ctx->watch_lock, &call.watch.fd, cancel, arrivals);
+    mp_mutex_lock(&ctx->watch_lock);
+    struct socket_watch **link = &ctx->watches;
+    while (*link != &call.watch)
+        link = &(*link)->next;
+    *link = call.watch.next;
+    mp_mutex_unlock(&ctx->watch_lock);
+    return ok;
+}
+
+static void copy_peer(void *arg)
+{
+    struct socket_call *call = arg;
+    struct curl_socket_info *info = find_socket(call);
+    if (info) {
+        call->peer = info->peer;
+        call->peer_length = info->peer_length;
+    }
+}
+
+bool mp_curl_probe_connect(struct mpv_global *global, int64_t socket_generation,
+                           struct mp_cancel *cancel, struct mp_curl_connect_probe *probe)
+{
+    if (!global || !global->curl)
+        return false;
+    struct socket_call call = {.ctx = global->curl, .generation = socket_generation};
+    mp_dispatch_run(global->curl->dispatch, copy_peer, &call);
+    return call.peer_length &&
+        mp_curl_probe_address((struct sockaddr *)&call.peer, call.peer_length, cancel, probe);
+}
 struct curl_control {
     struct curl_ctx *ctx;
     struct mp_curl_control control;
@@ -3993,11 +4161,11 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
         if (socket->fd == CURL_SOCKET_BAD || !socket->tcp)
             continue;
         conns++;
-        if (socket->rtt_ms >= 0)
-            rtt_ms = MPMAX(rtt_ms, socket->rtt_ms);
+        if (socket->state.rtt_us >= 0)
+            rtt_ms = MPMAX(rtt_ms, socket->state.rtt_us / 1000.0);
         // A large advertised window does not mean a cold connection has
         // already ramped up to drain that much data in a round trip.
-        int64_t window = p->startup && socket->read_space ? socket->read_space : socket->receive_window;
+        int64_t window = p->startup && socket->state.read_space ? socket->state.read_space : socket->state.link.window;
         if (window > 0)
             rcv_wnd = rcv_wnd ? MPMIN(rcv_wnd, (uint64_t)window) : (uint64_t)window;
     }
@@ -4231,6 +4399,8 @@ static void update_adaptation(struct priv *p)
             ctx->capacity_samples = ++p->capacity_samples;
         }
         selected = mp_curl_controller_decide(&p->controller, &o);
+        if (p->controller.last_trial.ended_ns > ctx->last_trial.ended_ns)
+            ctx->last_trial = p->controller.last_trial;
     }
     if (p->controller.action == MP_CURL_CANCEL_SUFFIX)
         rescue_stalled_range(p, now);
@@ -4370,8 +4540,8 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
 #if HAVE_SOCKET_PROBES
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *socket = &p->ctx->sockets[n];
-        if (socket->connection_id == request->ref.connection_id && socket->rtt_ms >= 0)
-            rtt = socket->rtt_ms / 1000;
+        if (socket->connection_id == request->ref.connection_id && socket->state.rtt_us >= 0)
+            rtt = socket->state.rtt_us / 1e6;
     }
 #endif
     double remaining = head->end - head->start - head->received;
@@ -4677,7 +4847,7 @@ static bool retain_warm_request(struct dynamic_request *request)
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *socket = &p->ctx->sockets[n];
         if (socket->connection_id == request->ref.connection_id)
-            rtt = socket->rtt_ms / 1000;
+            rtt = socket->state.rtt_us / 1e6;
     }
 #endif
     double capacity = p->ctx->lane_capacity[request->ref.lane];

@@ -69,8 +69,15 @@ struct mp_curl_count_evidence {
     int source;
     struct mp_curl_profile profile;
 };
+// What the last complete comparison of two request counts measured.
+struct mp_curl_trial {
+    int64_t ended_ns; // 0: none yet
+    int connections, trial_connections;
+    double before, during, after; // bytes/s
+};
 struct mp_curl_controller {
     struct mp_curl_count_evidence counts[16];
+    struct mp_curl_trial last_trial;
     int state, reason, baseline, candidate, action, target_requests;
     int64_t epoch, profile_generation, last_trial_ns, started_ns, last_now_ns;
     int64_t stable_since_ns, negative_since_ns, deficit_since_ns, last_decision_ns;

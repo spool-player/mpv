@@ -109,8 +109,12 @@ static void acceptance_and_noise(void)
     end = c.phase_end;
     assert(complete(&c, &o, 20000000) == 1);
     assert(c.state == MP_CURL_BASELINE_AFTER && c.phase_start == end);
+    assert(!c.last_trial.ended_ns);
     assert(complete(&c, &o, 8100000) == 2);
     assert(c.reason == MP_CURL_REASON_ACCEPTED && !c.experiment);
+    assert(c.last_trial.ended_ns == o.now_ns && c.last_trial.connections == 1);
+    assert(c.last_trial.trial_connections == 2 && c.last_trial.before == 8000000);
+    assert(c.last_trial.during == 20000000 && c.last_trial.after == 8100000);
     assert(c.counts[1].playback_samples == 1 && c.counts[1].profile.http_version == 11);
     assert(c.counts[1].profile.connections == 2);
     assert(c.counts[1].profile.range_bytes == o.profile.range_bytes && c.counts[1].updated_ms == o.wall_ms);

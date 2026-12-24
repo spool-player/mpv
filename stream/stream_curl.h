@@ -24,8 +24,14 @@
 
 #include <libavformat/avio.h>
 
+#include "curl_controller.h"
+
 struct mpv_global;
 struct demuxer;
+struct mp_cancel;
+struct mp_curl_arrivals;
+struct mp_curl_connect_probe;
+struct mp_curl_link_reading;
 
 // Initialize libcurl state, must be called before stream_curl is used.
 void mp_curl_global_init(struct mpv_global *global);
@@ -103,7 +109,7 @@ struct mp_curl_connection_metrics {
     int receive_status; // 0 untouched, 1 applied, 2 clamped, 3 denied
     int64_t receive_buffer, receive_window; // -1 unavailable
     int64_t unread_bytes, tcp_bytes_received, tcp_out_of_order; // -1 unavailable
-    int idle_reason; // 0 active, 1 awaiting body, 2 gap, 3 full ring, 4 warm
+    int idle_reason; // enum mp_curl_idle
     double rtt_ms; // -1 unavailable
 };
 
@@ -213,6 +219,30 @@ struct mp_curl_metrics {
 // Returns false until the curl backend has been initialized.
 bool mp_curl_get_metrics(struct mpv_global *global,
                          struct mp_curl_metrics *metrics);
+
+// The last few seconds of every connection, oldest reading first, for a host
+// that wants to know what holds a stream back. Closed connections stay for
+// five seconds.
+#define MP_CURL_LINK_READINGS 48
+struct mp_curl_link {
+    int64_t socket_generation;
+    struct mp_curl_link_reading *readings;
+    int num_readings;
+};
+struct mp_curl_links {
+    int64_t now_us;
+    struct mp_curl_link *links;
+    int num_links;
+    struct mp_curl_trial trial; // ended_ns 0: none yet
+};
+struct mp_curl_links *mp_curl_get_links(void *talloc_ctx, struct mpv_global *global);
+
+// Both block, on the calling thread, and neither touches the stream.
+bool mp_curl_trace_arrivals(struct mpv_global *global, int64_t socket_generation,
+                            struct mp_cancel *cancel, struct mp_curl_arrivals *arrivals);
+// Connects to where that socket is, or was, connected.
+bool mp_curl_probe_connect(struct mpv_global *global, int64_t socket_generation,
+                           struct mp_cancel *cancel, struct mp_curl_connect_probe *probe);
 
 // Host transport control (curl-transport-control, format 2). A configure
 // installs one playback's media facts under a strictly newer epoch; an update

@@ -525,6 +525,14 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
             phase(c, MP_CURL_BASELINE_AFTER, c->baseline);
             return c->baseline;
         }
+        c->last_trial = (struct mp_curl_trial) {
+            .ended_ns = o->now_ns,
+            .connections = o->profile.connections,
+            .trial_connections = c->candidate_profile.connections,
+            .before = c->baseline_capacity,
+            .during = c->candidate_capacity,
+            .after = capacity,
+        };
         // The first baseline drains whatever the stream had in flight. When
         // that was cut to another range size, only the second one compares.
         double reference = c->baseline_comparable ? (c->baseline_capacity + capacity) / 2 : capacity;

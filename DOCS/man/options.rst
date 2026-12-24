@@ -6147,7 +6147,8 @@ socket data in ``unread-bytes``, and cumulative ``tcp-bytes-received`` and
 ``tcp-out-of-order-packets`` where the kernel supplies them. Unavailable
 readings are -1. Reordering alone does not prove loss. The ``idle-reason``
 field is 0 for recent body data, 1 before the first byte, 2 after at least
-250 ms without progress, 3 for a full ring and 4 for a discarded warm tail.
+250 ms without progress, 3 for a full ring, 4 for a discarded warm tail and 5
+for a multiplexed stream paused by a full ring.
 On multiplexed connections the lowest code among active requests wins.
 
 ``curl-transport-metrics`` reports bounded numeric stream, connection, profile,

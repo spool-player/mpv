@@ -674,6 +674,33 @@ Playlist Manipulation
     fails; the load then connects as usual. Only the curl transport has this
     command.
 
+``curl-link-trace <socket-generation>``
+    Watch data arrive on one connection of ``curl-link-readings`` for 50 ms.
+    Runs on its own thread for up to a second, because it waits for data that
+    follows a pause: packets sent back to back show the pace of the narrowest
+    link, whatever the average rate is. Send it asynchronously. It ends early,
+    with an error, when the file ends or the connection closes. At most one
+    trace per connection and second is made; others fail at once. Costs a few
+    milliseconds of CPU time.
+
+    The result is a map: ``t-us`` (the start, on the clock of
+    ``curl-link-readings``), ``duration-us``, ``looks`` (how often the count was
+    read in that time), ``mss``, ``out-of-order`` (how many more segments
+    arrived past a hole by the end), and ``arrivals``, a
+    flat array of pairs: microseconds since the start and data segments since
+    the start, one pair each time the count was seen to have grown, beginning
+    with 0, 0. Needs a kernel that counts segments (Linux 4.2, macOS).
+
+``curl-link-probe <socket-generation>``
+    Time a bare TCP connect to where that connection of
+    ``curl-link-readings`` is, or was, connected. Nothing is sent over it, and
+    the stream is not touched. Send it asynchronously: it takes up to three
+    seconds. It ends early, with an error, when the file ends.
+
+    The result is a map with ``t-us``, when it began, and ``delay-us``.
+    ``delay-us`` is missing if nothing came back within three seconds. A
+    refused connection counts as an answer.
+
 ``playlist-remove <index>``
     Remove the playlist entry at the given index. Index values start counting
     with 0. The special value ``current`` removes the current entry. Note that
@@ -2831,6 +2858,58 @@ Property list
         ``samples``. Uses eligible aggregate active wall time, including TTFB
         and server stalls, but excluding intentional idle/backpressure. These
         are measurements, not a curve extrapolated from individual lane rates.
+
+``curl-link-readings``
+    The last few seconds of every connection of the curl transport as its
+    receiver sees it, for a host that wants to find out what holds a stream
+    back. Available when the curl backend is initialized. Ten readings a second
+    while data is on its way, two while everything waits for room; five seconds
+    are kept, also of connections that have closed. A reading the platform or
+    kernel does not supply is absent, never zero.
+
+    ``now-us``
+        The time of the query. All times share this clock.
+
+    ``connections``
+        Array of maps with ``socket-generation``, which identifies the
+        connection, and ``readings``, oldest first. Each reading has some of:
+
+        ``t-us``
+            When it was taken.
+        ``bytes``
+            Bytes read from the socket so far.
+        ``unread``
+            Bytes that arrived in order and wait to be read.
+        ``segments``
+            Data segments that arrived so far, in any order.
+        ``mss``
+            Size of the segments that arrive.
+        ``window``, ``window-cap``, ``rcvbuf``
+            The receive window last advertised, what the kernel currently lets
+            it grow to, and the socket's receive buffer.
+        ``adv-mss``
+            The largest segment this end accepts.
+        ``delay-us``
+            Round trip as arriving data shows it. Includes any time the sender
+            holds back data.
+        ``base-delay-us``
+            Round trip of the handshake.
+        ``out-of-order``
+            Segments (bytes on Windows and macOS) that arrived past a hole.
+        ``idle-ms``
+            Time since the last data segment.
+        ``idle-reason``
+            What the transport is waiting for: data (``reading``) or the start
+            of an answer (``waiting-for-headers``), which are the other end's
+            turn; the reader to make room (``paused-cache-full``, or
+            ``paused-http2-window`` on a connection that several streams
+            share); nothing, because it has nothing to ask for on this
+            connection (``between-requests``); or ``closed``.
+
+    ``trial``
+        The last complete comparison of two connection counts, if there was
+        one: ``ended-us``, ``connections``, ``trial-connections``, and
+        ``bytes-per-second-before``, ``-during`` and ``-after`` the trial.
 
 ``curl-transport-control`` (write-only)
     Host control map for the curl transport. Every map has ``format`` (the

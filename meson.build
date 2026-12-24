@@ -696,7 +696,7 @@ features += {'libcurl': libcurl.found()}
 if features['libcurl']
     dependencies += [libcurl]
     sources += files('demux/avio_crypto.c',
-                     'stream/stream_curl.c', 'stream/curl_controller.c', 'stream/curl_budget.c', 'stream/curl_policy.c')
+                     'stream/stream_curl.c', 'stream/curl_controller.c', 'stream/curl_budget.c', 'stream/curl_policy.c', 'stream/curl_link.c')
 endif
 
 cdda_opt = get_option('cdda').require(

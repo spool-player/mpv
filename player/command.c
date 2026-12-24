@@ -55,6 +55,7 @@
 #include "sub/osd_state.h"
 #include "stream/stream.h"
 #if HAVE_LIBCURL
+#include "stream/curl_link.h"
 #include "stream/stream_curl.h"
 #endif
 #include "demux/demux.h"
@@ -1999,6 +2000,77 @@ static int mp_property_curl_transport_metrics(void *ctx,
             node_map_add_int64(entry, "samples", point->samples);
         }
     }
+    return M_PROPERTY_OK;
+}
+
+// A number this platform or kernel does not have is left out, never zero.
+static void add_link_number(struct mpv_node *map, const char *key, int64_t value)
+{
+    if (value >= 0)
+        node_map_add_int64(map, key, value);
+}
+
+static int mp_property_curl_link_readings(void *ctx, struct m_property *prop,
+                                          int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    if (action == M_PROPERTY_GET_TYPE) {
+        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
+        return M_PROPERTY_OK;
+    }
+    if (action != M_PROPERTY_GET)
+        return M_PROPERTY_NOT_IMPLEMENTED;
+    struct mp_curl_links *links = mp_curl_get_links(NULL, mpctx->global);
+    if (!links)
+        return M_PROPERTY_UNAVAILABLE;
+
+    static const char *const idle_reasons[] = {
+        [MP_CURL_READING] = "reading",
+        [MP_CURL_GAP] = "reading",
+        [MP_CURL_AWAITING_HEADERS] = "waiting-for-headers",
+        [MP_CURL_PAUSED_FULL] = "paused-cache-full",
+        [MP_CURL_PAUSED_HTTP2] = "paused-http2-window",
+        [MP_CURL_BETWEEN_REQUESTS] = "between-requests",
+        [MP_CURL_CLOSED] = "closed",
+    };
+    struct mpv_node *result = arg;
+    node_init(result, MPV_FORMAT_NODE_MAP, NULL);
+    node_map_add_int64(result, "now-us", links->now_us);
+    if (links->trial.ended_ns) {
+        struct mpv_node *trial = node_map_add(result, "trial", MPV_FORMAT_NODE_MAP);
+        node_map_add_int64(trial, "ended-us", links->trial.ended_ns / 1000);
+        node_map_add_int64(trial, "connections", links->trial.connections);
+        node_map_add_int64(trial, "trial-connections", links->trial.trial_connections);
+        node_map_add_double(trial, "bytes-per-second-before", links->trial.before);
+        node_map_add_double(trial, "bytes-per-second-during", links->trial.during);
+        node_map_add_double(trial, "bytes-per-second-after", links->trial.after);
+    }
+    struct mpv_node *connections = node_map_add(result, "connections", MPV_FORMAT_NODE_ARRAY);
+    for (int n = 0; n < links->num_links; n++) {
+        const struct mp_curl_link *link = &links->links[n];
+        struct mpv_node *entry = node_array_add(connections, MPV_FORMAT_NODE_MAP);
+        node_map_add_int64(entry, "socket-generation", link->socket_generation);
+        struct mpv_node *readings = node_map_add(entry, "readings", MPV_FORMAT_NODE_ARRAY);
+        for (int i = 0; i < link->num_readings; i++) {
+            const struct mp_curl_link_reading *r = &link->readings[i];
+            struct mpv_node *map = node_array_add(readings, MPV_FORMAT_NODE_MAP);
+            node_map_add_int64(map, "t-us", r->t_us);
+            add_link_number(map, "bytes", r->bytes);
+            add_link_number(map, "unread", r->unread);
+            add_link_number(map, "segments", r->segments);
+            add_link_number(map, "mss", r->mss);
+            add_link_number(map, "window", r->window);
+            add_link_number(map, "window-cap", r->window_cap);
+            add_link_number(map, "adv-mss", r->adv_mss);
+            add_link_number(map, "rcvbuf", r->rcvbuf);
+            add_link_number(map, "delay-us", r->delay_us);
+            add_link_number(map, "base-delay-us", r->base_delay_us);
+            add_link_number(map, "out-of-order", r->out_of_order);
+            add_link_number(map, "idle-ms", r->idle_ms);
+            node_map_add_string(map, "idle-reason", idle_reasons[r->idle_reason]);
+        }
+    }
+    talloc_free(links);
     return M_PROPERTY_OK;
 }
 
@@ -5271,6 +5343,7 @@ static const struct m_property mp_properties_base[] = {
     {"demuxer-cache-state", mp_property_demuxer_cache_state},
 #if HAVE_LIBCURL
     {"curl-transport-metrics", mp_property_curl_transport_metrics},
+    {"curl-link-readings", mp_property_curl_link_readings},
     {"curl-transport-capabilities", mp_property_curl_transport_capabilities},
     {"curl-transport-control", mp_property_curl_transport_control},
 #endif
@@ -7177,6 +7250,52 @@ static void cmd_curl_preconnect(void *p)
     struct mp_cmd_ctx *cmd = p;
     cmd->success = mp_curl_preconnect(cmd->mpctx->global, cmd->args[0].v.s);
 }
+
+static void cmd_curl_link_trace(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+    struct mp_curl_arrivals *arrivals = talloc_zero(NULL, struct mp_curl_arrivals);
+
+    mp_core_unlock(mpctx);
+    cmd->success = mp_curl_trace_arrivals(mpctx->global, cmd->args[0].v.i64,
+                                          cmd->abort->cancel, arrivals);
+    mp_core_lock(mpctx);
+
+    if (cmd->success) {
+        struct mpv_node *result = &cmd->result;
+        node_init(result, MPV_FORMAT_NODE_MAP, NULL);
+        node_map_add_int64(result, "t-us", arrivals->t_us);
+        node_map_add_int64(result, "duration-us", arrivals->duration_us);
+        node_map_add_int64(result, "looks", arrivals->looks);
+        add_link_number(result, "mss", arrivals->mss);
+        add_link_number(result, "out-of-order", arrivals->out_of_order);
+        struct mpv_node *pairs = node_map_add(result, "arrivals", MPV_FORMAT_NODE_ARRAY);
+        for (int n = 0; n < arrivals->count; n++) {
+            node_array_add(pairs, MPV_FORMAT_INT64)->u.int64 = arrivals->us[n];
+            node_array_add(pairs, MPV_FORMAT_INT64)->u.int64 = arrivals->segments[n];
+        }
+    }
+    talloc_free(arrivals);
+}
+
+static void cmd_curl_link_probe(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+    struct mp_curl_connect_probe probe;
+
+    mp_core_unlock(mpctx);
+    cmd->success = mp_curl_probe_connect(mpctx->global, cmd->args[0].v.i64,
+                                         cmd->abort->cancel, &probe);
+    mp_core_lock(mpctx);
+
+    if (cmd->success) {
+        node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
+        node_map_add_int64(&cmd->result, "t-us", probe.t_us);
+        add_link_number(&cmd->result, "delay-us", probe.delay_us);
+    }
+}
 #endif
 
 static void cmd_playlist_clear(void *p)
@@ -8485,6 +8604,18 @@ const struct mp_cmd_def mp_cmds[] = {
     { "playlist-clear", cmd_playlist_clear },
 #if HAVE_LIBCURL
     { "curl-preconnect", cmd_curl_preconnect, { {"url", OPT_STRING(v.s)} } },
+    { "curl-link-trace", cmd_curl_link_trace,
+        { {"socket-generation", OPT_INT64(v.i64)} },
+        .spawn_thread = true,
+        .can_abort = true,
+        .abort_on_playback_end = true,
+    },
+    { "curl-link-probe", cmd_curl_link_probe,
+        { {"socket-generation", OPT_INT64(v.i64)} },
+        .spawn_thread = true,
+        .can_abort = true,
+        .abort_on_playback_end = true,
+    },
 #endif
     { "playlist-remove", cmd_playlist_remove, {
         {"index", OPT_CHOICE(v.i, {"current", -1}),

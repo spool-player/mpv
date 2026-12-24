@@ -809,6 +809,15 @@ class CurlTransport(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "reason=4, error=-"):
                     player.play(origin.url, timeout=10)
 
+    def test_retry_after_cannot_extend_the_outage_deadline(self):
+        with Origin(size=4096) as origin, contextlib.closing(Player(LIBRARY)) as player:
+            origin.reject = lambda path, start: (503, 60)
+            started = time.monotonic()
+            with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+                player.play(origin.url, timeout=20)
+            self.assertGreaterEqual(time.monotonic() - started, 14.9)
+            self.assertEqual(len(origin.tokens), 1)
+
     def test_seek_stop_and_quit_interrupt_retry_after(self):
         for command in ("seek", "stop", "quit"):
             with self.subTest(command=command), Origin(size=12 << 20, latency=.002,

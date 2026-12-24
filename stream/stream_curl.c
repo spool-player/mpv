@@ -1611,6 +1611,10 @@ static void seek_stream(void *arg)
     mp_cond_broadcast(&p->cond);
     mp_mutex_unlock(&p->mtx);
     p->request_start = seek->pos;
+    // A seek cancels the previous read. If it already received a new
+    // target, that single-use URL may have been spent by the cancelled GET.
+    if (p->redirects)
+        p->refreshing = false;
     p->retry_count = 0;
     p->retry = (struct server_retry) { 0 };
     reset_phase(p, mp_time_ns());

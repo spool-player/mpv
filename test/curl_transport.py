@@ -1547,9 +1547,9 @@ class CurlTransport(unittest.TestCase):
         for status in (401, 403, 410):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as directory, \
                     Origin(size=4096) as entry, \
-                    Origin(size=3 << 20, latency=.005, per_lane=8 << 20, etag='"v1"') as media:
-                # Raw PCM needs no probe seek. Each expiry is tied to an
-                # offset, independent of the relative speed of four lanes.
+                    Origin(size=16 * 192000, latency=.005, per_lane=8 << 20, etag='"v1"') as media:
+                # Whole seconds of raw PCM need neither a probe seek nor
+                # final packet padding. Tie each expiry to a byte offset.
                 media.payload = media.pcm
                 entry.redirects["/fixture.wav"] = media.url + "?0"
                 cookies = pathlib.Path(directory) / "cookies"

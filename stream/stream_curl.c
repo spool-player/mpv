@@ -1296,6 +1296,16 @@ static bool pool_has_handles(struct curl_ctx *ctx, CURLM *pool)
     return false;
 }
 
+static CURLM *new_pool(void)
+{
+    CURLM *pool = curl_multi_init();
+    // Allow outstanding resolver threads to finish on their own. Retiring
+    // a trial pool runs on the same worker that must serve the next seek.
+    if (pool)
+        curl_multi_setopt(pool, CURLMOPT_QUICK_EXIT, 1L);
+    return pool;
+}
+
 static void retire_trial_pool(struct curl_ctx *ctx)
 {
     if (!ctx->trial || ctx->trial_users || ctx->in_completions || pool_has_handles(ctx, ctx->trial))
@@ -1338,7 +1348,7 @@ static bool select_stream_pool(struct priv *p)
             }
         }
         if (!ctx->trial) {
-            ctx->trial = curl_multi_init();
+            ctx->trial = new_pool();
             if (!ctx->trial) {
                 p->last_reason = 9;
                 return false;
@@ -2389,7 +2399,7 @@ void mp_curl_global_init(struct mpv_global *global)
     // publishing the queue, including to a caller that immediately closes.
     CURLcode res = curl_global_init(CURL_GLOBAL_ALL);
     if (res == CURLE_OK) {
-        ctx->multi = curl_multi_init();
+        ctx->multi = new_pool();
         if (!ctx->multi) {
             res = CURLE_OUT_OF_MEMORY;
             curl_global_cleanup();

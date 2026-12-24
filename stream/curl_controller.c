@@ -26,7 +26,6 @@ static bool same_shape(const struct mp_curl_profile *a, const struct mp_curl_pro
     return a->http_version == b->http_version && a->http_mode == b->http_mode
         && (a->http_version == 11 || a->connections == b->connections
             || (a->http_version == 20 && a->connections == a->requests && b->connections == b->requests))
-        && a->receive_profile == b->receive_profile && a->receive_bytes == b->receive_bytes
         && a->range_bytes == b->range_bytes && a->udp_receive_bytes == b->udp_receive_bytes;
 }
 
@@ -34,9 +33,9 @@ static bool compatible_evidence(const struct mp_curl_count_evidence *e, const st
 {
     // Only explicit Qt probe priors have unknown protocol/range. They may
     // bootstrap an untouched TCP baseline, never stand in for a known native
-    // profile or a manual receive/QUIC measurement.
+    // profile or a QUIC measurement.
     if (e->source == 1 && !e->profile.http_version && !e->profile.range_bytes)
-        return !p->receive_profile && !p->udp_receive_bytes && p->http_version != 30;
+        return !p->udp_receive_bytes && p->http_version != 30;
     return same_shape(&e->profile, p);
 }
 

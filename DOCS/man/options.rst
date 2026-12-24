@@ -6026,10 +6026,6 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     cleanup bug that can cause crashes or memory leaks. The issue happens only
     on transfer failures or aborts.
 
-``--curl-http-version=<auto|1.0|1.1|2|2tls|2-prior-knowledge|3|3only>``
-    Select the maximum HTTP protocol version libcurl is allowed to negotiate.
-    (default: ``auto``, i.e. let libcurl pick)
-
 ``--curl-max-redirects=<0-100>``
     Maximum number of HTTP redirects to follow before reporting an error
     (default: 16).
@@ -6095,19 +6091,6 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     invalidate the comparison. The smallest count within 90% of a demonstrated
     matching profile wins near ties. Learning survives seek.
 
-``--curl-receive-mode=<os-auto|fixed>``
-    By default the operating system tunes TCP receive buffers.
-    Fixed requests the size below before connecting each new TCP socket. Socket
-    reservations share the host's extra-memory grant. Insufficient admission
-    preserves baseline playback and reports the effective fallback.
-
-``--curl-receive-bytes=<bytes>``
-    Fixed receive-window request, 1..16 MiB (default: 4 MiB). The kernel may clamp
-    it; requested and effective values and the outcome are reported separately.
-    The transport never changes kernel settings or requests extra privileges.
-    UDP receive buffers are sized independently; TCP overrides never apply to
-    a QUIC socket.
-
 ``--curl-http-mode=<auto|tcp|http1|prefer-h3>``
     Automatic starts with negotiated HTTPS HTTP/2 or HTTP/1.1. HTTP/3 requires
     measured path benefit, CPU/crypto, verified batching and admitted UDP buffer
@@ -6116,7 +6099,6 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     can return this stream to TCP without penalizing future loads. TCP
     can spread large transfers over separate HTTP/2 connections on long
     paths. Plain HTTP always uses HTTP/1.1.
-    An explicit ``--curl-http-version`` retains precedence.
 
     Protocol failures downgrade an unfinished validated suffix over a fresh
     connection, including one retry beyond the ordinary retry budget. HTTP/3

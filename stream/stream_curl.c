@@ -105,7 +105,6 @@ struct curl_open_args {
 
 struct curl_opts {
     bool enabled;
-    int http_version;
     int max_redirects;
     int max_retries;
     double connect_timeout;
@@ -113,8 +112,7 @@ struct curl_opts {
     int64_t read_size;
     int64_t max_request_size;
     int parallel_requests;
-    int fixed_requests, receive_mode, http_mode;
-    int64_t receive_bytes;
+    int fixed_requests, http_mode;
     bool explore;
 
 };
@@ -133,16 +131,6 @@ struct curl_opts {
 const struct m_sub_options curl_conf = {
     .opts = (const struct m_option[]) {
         {"enabled", OPT_BOOL(enabled)},
-        {"http-version", OPT_CHOICE(http_version,
-            {"auto", CURL_HTTP_VERSION_NONE},
-            {"1.0", CURL_HTTP_VERSION_1_0},
-            {"1.1", CURL_HTTP_VERSION_1_1},
-            {"2", CURL_HTTP_VERSION_2},
-            {"2tls", CURL_HTTP_VERSION_2TLS},
-            {"2-prior-knowledge", CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE},
-            {"3", CURL_HTTP_VERSION_3},
-            {"3only", CURL_HTTP_VERSION_3ONLY}
-            )},
         {"max-redirects", OPT_INT(max_redirects), M_RANGE(0, 100)},
         {"max-retries", OPT_INT(max_retries), M_RANGE(0, 100)},
         {"connect-timeout", OPT_DOUBLE(connect_timeout), M_RANGE(0, 600)},
@@ -155,8 +143,6 @@ const struct m_sub_options curl_conf = {
         {"parallel-requests", OPT_INT(parallel_requests), M_RANGE(1, 16)},
         {"fixed-requests", OPT_INT(fixed_requests), M_RANGE(0, 16)},
         {"explore", OPT_BOOL(explore)},
-        {"receive-mode", OPT_CHOICE(receive_mode, {"os-auto", 0}, {"fixed", 2})},
-        {"receive-bytes", OPT_BYTE_SIZE(receive_bytes), M_RANGE(1 << 20, 16 << 20)},
         {"http-mode", OPT_CHOICE(http_mode, {"auto", 0}, {"tcp", 1}, {"http1", 2}, {"prefer-h3", 3})},
         {0}
     },
@@ -164,7 +150,6 @@ const struct m_sub_options curl_conf = {
 #ifdef CURL_BY_DEFAULT
         .enabled = true,
 #endif
-        .http_version = CURL_HTTP_VERSION_NONE,
         .max_redirects = 16,
         .max_retries = 5,
         .connect_timeout = 30,
@@ -173,7 +158,6 @@ const struct m_sub_options curl_conf = {
         .max_request_size = 16 << 20,
         .parallel_requests = 4,
         .explore = true,
-        .receive_bytes = 4 << 20,
     },
     .size = sizeof(struct curl_opts),
 };
@@ -247,8 +231,7 @@ struct curl_ctx {
     CURLM *multi;
     CURLM *trial;
     int64_t trial_id, next_pool_id;
-    int trial_users, trial_receive_mode, trial_http_mode;
-    int64_t trial_receive_bytes;
+    int trial_users, trial_http_mode;
     bool in_completions;
     CURLSH *share; // process-wide; NULL if it could not be created
     bool exit;
@@ -462,11 +445,9 @@ struct priv {
     bool control_phase, phase_invalid;
     int phase_http;
     int64_t next_controller_ns;
-    bool receive_admitted;
     CURLM *pool;
     int64_t pool_id, grant_seen;
-    int receive_mode, http_mode;
-    int64_t receive_bytes;
+    int http_mode;
     bool pool_transition;
     int http_limit; // monotonic downgrade: 0, 20 (TCP), 11 (HTTP/1.1)
     int http_fallbacks, last_reason;
@@ -855,34 +836,28 @@ static long base_http_version(const char *url, int limit)
 
 static bool apply_http_policy(struct priv *p, CURL *curl)
 {
-    // Explicit raw curl version retains its documented precedence.
-    long version = p->opts->http_version;
-    if (version == CURL_HTTP_VERSION_NONE) {
-        bool tls = !strncmp(p->url, "https://", 8);
-        struct mp_curl_capabilities cap;
-        mp_curl_get_capabilities(&cap);
-        int limit = origin_limit(p->origin, 0);
-        if (p->http_limit && (!limit || p->http_limit < limit))
-            limit = p->http_limit;
-        bool want_h1 = base_http_version(p->url, limit) == CURL_HTTP_VERSION_1_1 || p->http_mode == 2
-            || (p->http_mode == 0 && p->auto_prefer_h1);
-        version = want_h1 ? CURL_HTTP_VERSION_1_1 : CURL_HTTP_VERSION_2TLS;
-        bool want_h3 = tls && !limit && cap.http3 && !p->udp_limited
-            && (p->http_mode == 3 || (p->http_mode == 0 && p->auto_h3_active));
-        if (want_h3)
-            version = CURL_HTTP_VERSION_3;
-    }
+    bool tls = !strncmp(p->url, "https://", 8);
+    struct mp_curl_capabilities cap;
+    mp_curl_get_capabilities(&cap);
+    int limit = origin_limit(p->origin, 0);
+    if (p->http_limit && (!limit || p->http_limit < limit))
+        limit = p->http_limit;
+    bool want_h1 = base_http_version(p->url, limit) == CURL_HTTP_VERSION_1_1 || p->http_mode == 2
+        || (p->http_mode == 0 && p->auto_prefer_h1);
+    long version = want_h1 ? CURL_HTTP_VERSION_1_1 : CURL_HTTP_VERSION_2TLS;
+    bool want_h3 = tls && !limit && cap.http3 && !p->udp_limited
+        && (p->http_mode == 3 || (p->http_mode == 0 && p->auto_h3_active));
+    if (want_h3)
+        version = CURL_HTTP_VERSION_3;
     curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, version);
     // Only wait for ALPN multiplexing when actually using HTTP/2.
     // Parallel HTTP/1.1 sockets must connect concurrently without waiting.
     curl_easy_setopt(curl, CURLOPT_PIPEWAIT, version == CURL_HTTP_VERSION_2TLS && !p->split_h2 ? 1L : 0L);
-    return p->opts->http_version == CURL_HTTP_VERSION_NONE && version == CURL_HTTP_VERSION_3;
+    return version == CURL_HTTP_VERSION_3;
 }
 
 static bool downgrade_http(struct priv *p, struct curl_handle_ref *ref, CURLcode code)
 {
-    if (p->opts->http_version != CURL_HTTP_VERSION_NONE)
-        return false;
     bool transport_error = code == CURLE_RECV_ERROR || code == CURLE_SEND_ERROR ||
         code == CURLE_PARTIAL_FILE || code == CURLE_GOT_NOTHING ||
         code == CURLE_OPERATION_TIMEDOUT;
@@ -1361,29 +1336,16 @@ static void retire_trial_pool(struct curl_ctx *ctx)
 static bool select_stream_pool(struct priv *p)
 {
     struct curl_ctx *ctx = p->ctx;
-    bool manual = p->opts->receive_mode == 2;
-    int64_t desired_receive = manual ? p->opts->receive_bytes : 0;
-    bool enough = desired_receive > 0
-        && MP_CURL_RMEM_FACTOR * (uint64_t)desired_receive
-            <= (ctx->budget.desired_extra > ctx->budget.sockets ? ctx->budget.desired_extra - ctx->budget.sockets : 0);
-    // Existing committed fixed sockets remain valid under an unchanged
-    // grant; pressure prevents creating another socket/profile, not delivery.
-    if (p->pool == ctx->trial && p->receive_mode == 2 && p->receive_bytes == desired_receive &&
-        ctx->budget.desired_extra >= ctx->budget.sockets && p->receive_admitted)
-        enough = true;
-    int receive_mode = enough ? 2 : 0;
     int http_mode = p->opts->http_mode;
     int effective_http_mode = (http_mode == 0 && p->auto_h3_active) ? 3
         : (http_mode == 0 && p->auto_prefer_h1) ? 2 : http_mode;
     if (effective_http_mode == 3 && p->http_limit)
         effective_http_mode = 1;
-    bool isolated = receive_mode == 2 || effective_http_mode >= 2 || p->split_h2;
+    bool isolated = effective_http_mode >= 2 || p->split_h2;
     CURLM *selected = ctx->multi;
     int64_t id = 1;
     if (isolated) {
-        bool compatible = ctx->trial && ctx->trial_receive_mode == receive_mode &&
-            ctx->trial_receive_bytes == (receive_mode == 2 ? desired_receive : 0) &&
-            ctx->trial_http_mode == effective_http_mode;
+        bool compatible = ctx->trial && ctx->trial_http_mode == effective_http_mode;
         if (!compatible && ctx->trial) {
             retire_trial_pool(ctx);
             if (ctx->trial) {
@@ -1398,8 +1360,6 @@ static bool select_stream_pool(struct priv *p)
                 return false;
             }
             ctx->trial_id = ++ctx->next_pool_id;
-            ctx->trial_receive_mode = receive_mode;
-            ctx->trial_receive_bytes = receive_mode == 2 ? desired_receive : 0;
             ctx->trial_http_mode = effective_http_mode;
             curl_multi_setopt(ctx->trial, CURLMOPT_PIPELINING,
                               effective_http_mode == 2 || p->split_h2 ? CURLPIPE_NOTHING : CURLPIPE_MULTIPLEX);
@@ -1417,12 +1377,7 @@ static bool select_stream_pool(struct priv *p)
         p->pool = selected;
         p->pool_id = id;
     }
-    p->receive_mode = receive_mode;
-    p->receive_bytes = receive_mode == 2 ? desired_receive : p->opts->receive_bytes;
     p->http_mode = http_mode;
-    p->receive_admitted = !manual || receive_mode == 2;
-    if (manual && receive_mode != 2)
-        p->last_reason = 25;
     return true;
 }
 
@@ -1492,7 +1447,6 @@ static void add_stream(void *arg)
         request_failed(p, MPV_ERROR_LOADING_FAILED);
         return;
     }
-    p->receive_admitted = true;
     if (!ctx->epoch && !ctx->streams) {
         ctx->declared_bitrate = ctx->observed_bitrate = ctx->media_bitrate = 0;
         ctx->demand_started_ns = ctx->demand_window_ns = 0;
@@ -1508,8 +1462,6 @@ static void add_stream(void *arg)
         p->opts->parallel_requests = policy->max_requests;
         p->opts->fixed_requests = policy->fixed_requests;
         p->opts->explore = policy->explore;
-        p->opts->receive_mode = policy->receive_mode;
-        p->opts->receive_bytes = policy->receive_bytes;
         p->opts->http_mode = policy->http_mode;
         p->epoch = ctx->epoch;
     }
@@ -1528,9 +1480,7 @@ static void add_stream(void *arg)
     // size_ranges() grows them once a long, fast path is measured.
     p->segment_size = MPMIN(p->opts->max_request_size,
         MPMIN(512 << 10, MPMAX(64 << 10, p->buffer_size / p->opts->parallel_requests)));
-    p->receive_mode = 0;
     p->http_mode = p->opts->http_mode;
-    p->receive_bytes = p->opts->receive_bytes;
     p->pool = ctx->multi;
     p->pool_id = 1;
     select_stream_pool(p);
@@ -1853,11 +1803,9 @@ static int receive_buffer(curl_socket_t fd)
     return getsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&value, &len) ? -1 : value;
 }
 
-// This runs on a newly created socket, before connect negotiates window
-// scaling. SO_RCVBUF disables TCP autotuning, even when the kernel clamps it.
-// Never lock a socket without a ledger entry that can release its charge.
+// Leave TCP autotuning enabled. Only QUIC needs a socket reservation.
 static curl_socket_t open_socket(struct curl_ctx *ctx, struct priv *p,
-                                 curlsocktype purpose, struct curl_sockaddr *address)
+                                 struct curl_sockaddr *address)
 {
     int type = address->socktype;
     int kind = type;
@@ -1886,17 +1834,13 @@ static curl_socket_t open_socket(struct curl_ctx *ctx, struct priv *p,
     if (p && udp) {
         requested = mp_curl_udp_receive_bytes(ctx->media_bitrate, ctx->lateness_p99_ms);
         p->udp_requested = requested;
-    } else if (p && kind == SOCK_STREAM && purpose == CURLSOCKTYPE_IPCXN) {
-        requested = p->receive_mode == 2 ? p->receive_bytes
-                  : p->opts->receive_mode == 2 ? p->opts->receive_bytes : 0;
     }
 
     int status = 0;
     uint64_t charge = 0;
     if (requested) {
         status = 3;
-        if (info && (udp || p->receive_mode == 2)
-            && mp_curl_budget_reserve_socket(&ctx->budget, MP_CURL_RMEM_FACTOR * requested)) {
+        if (info && mp_curl_budget_reserve_socket(&ctx->budget, MP_CURL_RMEM_FACTOR * requested)) {
             charge = MP_CURL_RMEM_FACTOR * requested;
             if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&requested, sizeof(requested)) == 0)
                 status = 1;
@@ -1919,13 +1863,6 @@ static curl_socket_t open_socket(struct curl_ctx *ctx, struct priv *p,
             p->udp_limited = true;
             close_socket_cb(ctx, fd);
             return CURL_SOCKET_BAD;
-        }
-    } else if (status >= 2) {
-        p->last_reason = charge ? MP_CURL_REASON_RECEIVE_CLAMP : MP_CURL_REASON_SOCKET_BUDGET;
-        p->receive_admitted = false;
-        if (status == 3) {
-            mp_curl_budget_release_socket(&ctx->budget, charge);
-            charge = 0;
         }
     }
     if (!info) {
@@ -1951,13 +1888,13 @@ static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
                                     struct curl_sockaddr *address)
 {
     struct priv *p = clientp;
-    return open_socket(p->ctx, p, purpose, address);
+    return open_socket(p->ctx, p, address);
 }
 
 static curl_socket_t open_preconnect_socket_cb(void *clientp, curlsocktype purpose,
                                                struct curl_sockaddr *address)
 {
-    return open_socket(clientp, NULL, purpose, address);
+    return open_socket(clientp, NULL, address);
 }
 
 static void sample_udp_drops(struct curl_ctx *ctx)
@@ -2746,12 +2683,10 @@ static void read_metrics(void *arg)
         metrics->primary_origin_match = matches_primary_origin(p);
         for (int n = 0; n < p->opts->parallel_requests; n++) {
             const struct mp_curl_count_evidence *e = &p->controller.counts[n];
-            if (!e->playback_samples || !p->receive_admitted || metrics->num_samples >= MP_CURL_MAX_SAMPLES)
+            if (!e->playback_samples || metrics->num_samples >= MP_CURL_MAX_SAMPLES)
                 continue;
             metrics->samples[metrics->num_samples++] = (struct mp_curl_sample){
                 .requests = n + 1, .http_version = e->profile.http_version,
-                .receive_profile = e->profile.receive_profile,
-                .receive_bytes = e->profile.receive_bytes,
                 .range_bytes = e->profile.range_bytes, .ordered_bps = e->capacity,
                 .ttfb_ms = p->ttfb_ms, .updated_ms = e->updated_ms,
                 .source = 2, .samples = e->playback_samples,
@@ -2980,9 +2915,7 @@ static void start_preconnect(void *arg)
     curl_easy_setopt(c, CURLOPT_PRIVATE, &pre->ref);
     curl_easy_setopt(c, CURLOPT_PREREQFUNCTION, preconnect_ready_cb);
     curl_easy_setopt(c, CURLOPT_PREREQDATA, pre);
-    long version = opts->http_version;
-    if (version == CURL_HTTP_VERSION_NONE)
-        version = base_http_version(pre->origin, origin_limit(pre->origin, 0));
+    long version = base_http_version(pre->origin, origin_limit(pre->origin, 0));
     curl_easy_setopt(c, CURLOPT_HTTP_VERSION, version);
     curl_easy_setopt(c, CURLOPT_ALTSVC_CTRL, 0L);
     curl_easy_setopt(c, CURLOPT_HSTS_CTRL, (long)CURLHSTS_ENABLE);
@@ -3419,7 +3352,7 @@ static void restore_samples(struct priv *p)
 {
     const struct mp_curl_control *policy = &p->ctx->configured;
     int version = p->primary_ref.http_version;
-    if (!policy->num_samples || !matches_primary_origin(p) || p->receive_mode || version == 30)
+    if (!policy->num_samples || !matches_primary_origin(p) || version == 30)
         return;
     p->controller.active_profile = (struct mp_curl_profile){
         .http_version = version, .http_mode = p->http_mode,
@@ -3428,7 +3361,7 @@ static void restore_samples(struct priv *p)
     int64_t wall_ms = (int64_t)time(NULL) * 1000;
     for (int n = 0; n < policy->num_samples; n++) {
         const struct mp_curl_sample *sample = &policy->samples[n];
-        if (sample->receive_profile || sample->requests < 1 || sample->requests > policy->max_requests
+        if (sample->requests < 1 || sample->requests > policy->max_requests
             || sample->updated_ms > wall_ms + 60000 || wall_ms - sample->updated_ms > INT64_C(2592000000)
             || (sample->http_version && sample->http_version != version)
             || sample->range_bytes > p->opts->max_request_size)
@@ -3972,8 +3905,6 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
         .requests = p->selected_requests,
         .connections = protocol == 11 || p->split_h2 ? p->selected_requests : 1,
         .http_mode = p->http_mode, .http_version = protocol,
-        .receive_profile = p->receive_mode == 2,
-        .receive_bytes = p->receive_mode == 2 ? p->receive_bytes : 0,
         .range_bytes = p->segment_size, .udp_receive_bytes = protocol == 30 ? p->udp_requested : 0,
     };
     inspect_tcp_sockets(p, &o.rtt_ms, NULL, NULL);
@@ -4116,8 +4047,7 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
     }
 
     // 2. Smart HTTP version selection in auto mode (http_mode == 0) over HTTPS.
-    if (p->http_mode == 0 && tls && p->opts->http_version == CURL_HTTP_VERSION_NONE
-        && !p->control_phase) {
+    if (p->http_mode == 0 && tls && !p->control_phase) {
         int effective_proto = p->evidence_http ? p->evidence_http : p->primary_ref.http_version;
         bool deficit = ctx->media_bitrate > 0 && ctx->capacity > 0
             && (double)ctx->capacity < 1.75 * ctx->media_bitrate / 8.0;
@@ -4226,7 +4156,6 @@ static void update_adaptation(struct priv *p)
             // A slow path alone is not evidence of a broken origin.
             double demand = MPMAX(ctx->media_bitrate, ctx->declared_bitrate) / 8;
             if (ordinary && o.profile.http_version == 30 && !p->http_limit &&
-                p->opts->http_version == CURL_HTTP_VERSION_NONE &&
                 ctx->capacity > 0 && ctx->capacity < demand && o.capacity < demand &&
                 !o.paused && !o.seeking && !o.cache_target_reached && o.consumer_progress)
             {
@@ -4607,7 +4536,6 @@ static void fill_dynamic(struct priv *p)
     // long transfer with at least two batches left, parallel HTTP/2 sockets
     // can amortize setup and grow independent congestion and receive windows.
     if (p->http_mode == 1 && !p->split_h2 && !p->http_limit && !p->control_phase &&
-        p->opts->http_version == CURL_HTTP_VERSION_NONE && !p->receive_mode &&
         p->primary_ref.http_version == 20 && p->connect_rtt_ms >= 100 &&
         p->selected_requests > 1 && p->next_schedule == p->primary_end &&
         dynamic_limit(p) - p->next_schedule >= 2ULL * p->segment_size * p->selected_requests)
@@ -4829,7 +4757,7 @@ static void start_dynamic(struct priv *p)
         return;
     bool h2_prefix_shortfall = false;
     if (!p->opts->fixed_requests && p->http_mode == 0 &&
-        p->opts->http_version == CURL_HTTP_VERSION_NONE && p->primary_response_ns &&
+        p->primary_response_ns &&
         p->primary_ref.http_version > 0 && p->primary_ref.http_version < 30 &&
         p->ctx->media_bitrate > 0)
     {

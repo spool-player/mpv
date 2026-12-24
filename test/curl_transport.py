@@ -226,7 +226,7 @@ class Player:
             priors = []
             if self.initial_requests:
                 priors.append({"requests": self.initial_requests, "http-version": 0,
-                    "receive-profile": 0, "receive-bytes": 0, "range-bytes": 0,
+                    "range-bytes": 0,
                     "ordered-bytes-per-second": 1 << 20, "ttfb-ms": self.prior_ttfb_ms,
                     "updated-at-ms": int(time.time() * 1000), "source": 1, "samples": 1})
             self.configure(epoch, max_requests=self.maximum_requests,
@@ -1247,61 +1247,29 @@ class CurlTransport(unittest.TestCase):
             self.assertLess(demand, 1536000 * 1.25)
 
     @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
-    def test_fixed_receive_windows_are_applied_before_connect_and_clamps_are_reported(self):
-        # This owns the real socket contract, including Linux's doubled
-        # accounting. User-space curl buffer settings cannot make it pass.
-        for mode in ("os-auto", "fixed"):
-            with (
-                self.subTest(mode=mode),
-                Origin(size=4 << 20, latency=0.04) as origin,
-                tempfile.TemporaryDirectory() as directory,
-            ):
-                output = pathlib.Path(directory) / "receive-window.pcm"
-                player = Player(LIBRARY, **{"curl-fixed-requests": "4",
-                    "curl-receive-mode": mode, "curl-receive-bytes": "4MiB",
-                    "ao": "pcm", "ao-pcm-file": output,
-                    "ao-pcm-waveheader": "no", "audio-format": "s16"})
-                try:
-                    receive_mode = 2 if mode == "fixed" else 0
-                    player.configure(1, max_requests=4, fixed_requests=4,
-                        receive_mode=receive_mode, receive_bytes=4 << 20)
-                    player.check(player.transport_control({"format": 2, "op": 1,
-                        "playback-epoch": 1, "joint-extra-grant-bytes": 64 << 20,
-                        "background-network": False}), "grant")
-                    result = player.play(origin.url)
-                finally:
-                    player.close()
-                connections = [row for _, metrics in result["samples"]
-                    for row in metrics["connections"] if row["socket-generation"]]
-                self.assertTrue(connections)
-                for row in connections:
-                    requested = row["receive-requested-bytes"]
-                    self.assertEqual(requested, 4 << 20 if mode == "fixed" else 0)
-                    effective = row["receive-effective-bytes"]
-                    self.assertGreater(effective, 0)
-                    if mode == "fixed":
-                        accounted = (
-                            effective // 2 if sys.platform.startswith("linux") else effective
-                        )
-                        self.assertEqual(row["receive-status"], 1 if accounted >= requested else 2)
-                    else:
-                        self.assertEqual(row["receive-status"], 0)
-                self.assertEqual(output.read_bytes(), origin.pcm)
+    def test_tcp_leaves_receive_buffers_to_the_kernel(self):
+        with Origin(size=4 << 20) as origin, contextlib.closing(Player(LIBRARY)) as player:
+            result = player.play(origin.url)
+            connections = [row for _, metrics in result["samples"]
+                           for row in metrics["connections"] if row["socket-generation"]]
+            self.assertTrue(connections)
+            for row in connections:
+                self.assertEqual(row["receive-requested-bytes"], 0)
+                self.assertGreater(row["receive-effective-bytes"], 0)
+                self.assertEqual(row["receive-status"], 0)
 
     def test_transport_restrictions_are_validated_atomically(self):
         player = Player(LIBRARY)
         try:
             player.configure(1, max_requests=3, fixed_requests=2,
-                explore=False, http_mode=2, receive_mode=2, receive_bytes=4 << 20,
+                explore=False, http_mode=2,
                 primary_origin="https://example.invalid:443", transport_samples=[])
             invalid_controls: tuple[dict[str, object], ...] = (
                 {"max-requests": 0},
                 {"max-requests": 17},
                 {"max-requests": 2, "fixed-requests": 3},
-                {"receive-mode": 1},
-                {"receive-mode": 3},
-                {"receive-bytes": 1024},
-                {"receive-bytes": 17 << 20},
+                {"receive-mode": 2},
+                {"receive-bytes": 4 << 20},
                 {"http-mode": 4},
                 {"explore": 1},
                 {"primary-origin": "https://example.invalid/media"},
@@ -1315,8 +1283,7 @@ class CurlTransport(unittest.TestCase):
                     self.assertLess(player.transport_control(
                         {"format": 2, "op": 0, "playback-epoch": 2, **bad}), 0)
                     self.assertEqual(player.get("curl-transport-metrics")["playback-epoch"], 1)
-            sample = {"requests": 2, "http-version": 20, "receive-profile": 0,
-                      "receive-bytes": 0, "range-bytes": 524288,
+            sample = {"requests": 2, "http-version": 20, "range-bytes": 524288,
                       "ordered-bytes-per-second": 8000000, "ttfb-ms": 70.0,
                       "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3}
             player.configure(2, transport_samples=[sample])
@@ -1332,8 +1299,7 @@ class CurlTransport(unittest.TestCase):
         # unlike the protocol-agnostic speed probe.
         with Origin(size=1 << 20, latency=.025, per_lane=2 << 20) as origin:
             player = Player(LIBRARY)
-            sample = {"requests": 1, "http-version": 11, "receive-profile": 0,
-                      "receive-bytes": 0, "range-bytes": 64 << 10,
+            sample = {"requests": 1, "http-version": 11, "range-bytes": 64 << 10,
                       "ordered-bytes-per-second": 2000000, "ttfb-ms": 25.0,
                       "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3}
             try:
@@ -1348,8 +1314,7 @@ class CurlTransport(unittest.TestCase):
     def test_saved_larger_range_guides_growth(self):
         with Origin(size=1 << 20, latency=.11, per_lane=0) as origin, \
                 contextlib.closing(Player(LIBRARY)) as player:
-            sample = {"requests": 1, "http-version": 11, "receive-profile": 0,
-                      "receive-bytes": 0, "range-bytes": 256 << 10,
+            sample = {"requests": 1, "http-version": 11, "range-bytes": 256 << 10,
                       "ordered-bytes-per-second": 2000000, "ttfb-ms": 110.0,
                       "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3}
             player.configure(1, max_requests=4, fixed_requests=1,

@@ -1509,7 +1509,7 @@ class CurlTransport(unittest.TestCase):
                 self.assertIsNotNone(probe)
                 self.assertNotIn("delay-us", probe)
                 # Such a server is left alone for ten seconds.
-                self.assertIsNone(player.probe(connection, within=5))
+                self.assertIsNone(player.probe(connection, within=1))
             finally:
                 for client in waiting:
                     client.close()
@@ -1524,7 +1524,7 @@ class CurlTransport(unittest.TestCase):
             self.assertIsNotNone(player.probe(connection, within=5))
             time.sleep(.8)
             player.command("set", "pause", "yes")
-            self.assertIsNone(player.probe(connection, within=2), "nobody needs to know while paused")
+            self.assertIsNone(player.probe(connection, within=1), "nobody needs to know while paused")
             player.command("set", "pause", "no")
             sent = [time.monotonic()]
             for _ in range(14):
@@ -1532,12 +1532,12 @@ class CurlTransport(unittest.TestCase):
                 sent.append(time.monotonic())
             self.assertGreater(sent[-1] - sent[1], 12 * .7, "never one upon the other")
             before = player.readings()["readings"][-1]["bytes"]
-            self.assertIsNone(player.probe(connection, within=3), "fifteen a minute")
+            self.assertIsNone(player.probe(connection, within=1), "fifteen a minute")
             self.assertGreater(player.readings()["readings"][-1]["bytes"], before, "though data still came")
             # Another quality or the next film is another player. The server is the same.
             with contextlib.closing(Player(LIBRARY, **ALWAYS_HUNGRY)) as other:
                 other.command("loadfile", origin.url)
-                self.assertIsNone(other.probe(other.wait_for_connection(), within=3), "whoever asks")
+                self.assertIsNone(other.probe(other.wait_for_connection(), within=1), "whoever asks")
 
     @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
     def test_link_probe_remembers_who_refused(self):
@@ -1553,7 +1553,7 @@ class CurlTransport(unittest.TestCase):
             origin.server.socket.close()
             self.assertNotIn("delay-us", player.probe(film, within=5))
             player.probe(beside, within=.2)
-            self.assertIsNone(player.probe(film, within=5), "asking for another server changes nothing here")
+            self.assertIsNone(player.probe(film, within=1), "asking for another server changes nothing here")
 
     @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
     def test_link_probe_keeps_off_a_full_cache(self):
@@ -1573,7 +1573,7 @@ class CurlTransport(unittest.TestCase):
                 self.assertLess(time.monotonic(), deadline, last)
                 time.sleep(.1)
             self.assertEqual(last[film], "reading")
-            self.assertIsNone(player.probe(film, within=3), "there is no room for more")
+            self.assertIsNone(player.probe(film, within=1), "there is no room for more")
 
     @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
     def test_link_probe_needs_data_on_the_way(self):

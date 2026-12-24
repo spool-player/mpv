@@ -3340,8 +3340,10 @@ static void restore_samples(struct priv *p)
         if (sample->receive_profile || sample->requests < 1 || sample->requests > policy->max_requests ||
             sample->updated_ms > wall_ms + 60000 || wall_ms - sample->updated_ms > INT64_C(2592000000) ||
             (sample->http_version && sample->http_version != version) ||
-            (sample->range_bytes && sample->range_bytes != p->segment_size))
+            sample->range_bytes > p->opts->max_request_size)
             continue;
+        // size_ranges can grow to a saved profile. Keep the original size
+        // so the controller compares lane counts only once they match.
         struct mp_curl_count_evidence *e = &p->controller.counts[sample->requests - 1];
         if (e->source > sample->source || (e->source == sample->source && e->updated_ms >= sample->updated_ms))
             continue;

@@ -1149,6 +1149,19 @@ class CurlTransport(unittest.TestCase):
             finally:
                 player.close()
 
+    def test_saved_larger_range_guides_growth(self):
+        with Origin(size=1 << 20, latency=.11, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            sample = {"requests": 1, "http-version": 11, "receive-profile": 0,
+                      "receive-bytes": 0, "range-bytes": 256 << 10,
+                      "ordered-bytes-per-second": 2000000, "ttfb-ms": 110.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3}
+            player.configure(1, max_requests=4, fixed_requests=1,
+                             primary_origin=origin.url.rsplit("/", 1)[0], transport_samples=[sample])
+            player.play(origin.url)
+            start, end = origin.requests[1]
+            self.assertEqual(end - start, 256 << 10)
+
     def test_socket_and_host_probes_match_the_kernel(self):
         # RTT comes from the kernel's TCP state, not request timing, and host
         # receive ceilings and AES support are what the system reports.

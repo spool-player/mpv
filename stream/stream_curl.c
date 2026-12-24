@@ -223,6 +223,20 @@ struct curl_socket_info {
     int family, local_port, peer_port;
     uint8_t local_address[16], peer_address[16];
     bool endpoints_valid;
+    int64_t path; // the same for sockets between the same two ends, 0 unknown
+};
+
+// Each probe is one more connection to somebody's server. A firewall that
+// drops an address for connecting too often counts to 20 a minute at most
+// with iptables' defaults, and a film's own requests need four or five.
+#define MP_CURL_PROBES_PER_MINUTE 15
+#define MP_CURL_PROBE_FAILURES 3
+struct curl_probes {
+    bool running; // never two at once
+    int64_t started_ns[MP_CURL_PROBES_PER_MINUTE], next_ns;
+    int next;
+    int64_t path; // that the failures in a row belong to
+    int failures;
 };
 
 // Read by consumers only at their sampling boundary, never body callbacks.
@@ -298,6 +312,8 @@ struct curl_ctx {
     mp_rand_state link_sample_rand;
     mp_mutex watch_lock; // a trace reads a socket this thread may close
     struct socket_watch *watches;
+    struct curl_probes probes;
+    int64_t last_path;
     struct mp_curl_trial last_trial;
     int64_t host_rmem_max;      // unprivileged SO_RCVBUF ceiling, -1 unknown
     int64_t host_autotune_max;  // receive autotuning ceiling, -1 unknown
@@ -2098,6 +2114,23 @@ static void sample_udp_drops(struct curl_ctx *ctx)
 #endif
 }
 
+// What one connection learned about its path holds for another only between
+// the same two ends. The numbers mean nothing outside this core.
+static void number_path(struct curl_ctx *ctx, struct curl_socket_info *info)
+{
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        const struct curl_socket_info *other = &ctx->sockets[n];
+        if (other->path && other->family == info->family && other->peer_port == info->peer_port &&
+            !memcmp(other->local_address, info->local_address, 16) &&
+            !memcmp(other->peer_address, info->peer_address, 16))
+        {
+            info->path = other->path;
+            return;
+        }
+    }
+    info->path = ++ctx->last_path;
+}
+
 static void sample_sockets(struct curl_ctx *ctx)
 {
     sample_udp_drops(ctx);
@@ -2138,6 +2171,8 @@ static void sample_sockets(struct curl_ctx *ctx)
                 info->endpoints_valid = true;
             }
         }
+        if (info->endpoints_valid)
+            number_path(ctx, info);
     }
 }
 #endif
@@ -2848,7 +2883,8 @@ static void read_links(void *arg)
             (info->fd == CURL_SOCKET_BAD && now - info->closed_ns > MP_TIME_S_TO_NS(5)))
             continue;
         struct mp_curl_link link = {
-            .socket_generation = info->generation, .num_readings = info->num_readings,
+            .socket_generation = info->generation, .path = info->path,
+            .num_readings = info->num_readings,
             .readings = talloc_array(links, struct mp_curl_link_reading, info->num_readings),
         };
         int first = info->next_reading - info->num_readings + MP_CURL_LINK_READINGS;
@@ -2870,10 +2906,11 @@ struct mp_curl_links *mp_curl_get_links(void *talloc_ctx, struct mpv_global *glo
 
 struct socket_call {
     struct curl_ctx *ctx;
-    int64_t generation;
+    int64_t generation, path;
     struct socket_watch watch;
-    struct sockaddr_storage peer;
-    unsigned peer_length;
+    struct sockaddr_storage local, peer;
+    unsigned length; // of both; 0: no probe now
+    bool failed;
 };
 
 static struct curl_socket_info *find_socket(struct socket_call *call)
@@ -2897,6 +2934,7 @@ static void begin_trace(void *arg)
         (info->traced_ns && now - info->traced_ns < MP_TIME_S_TO_NS(1)))
         return;
     info->traced_ns = now;
+    call->path = info->path;
     call->watch.fd = info->fd;
     mp_mutex_lock(&ctx->watch_lock);
     call->watch.next = ctx->watches;
@@ -2924,6 +2962,7 @@ bool mp_curl_trace_arrivals(struct mpv_global *global, int64_t socket_generation
     if (!watch)
         return false;
     bool ok = mp_curl_trace_socket(&ctx->watch_lock, &call.watch.fd, cancel, arrivals);
+    arrivals->path = call.path;
     mp_mutex_lock(&ctx->watch_lock);
     struct socket_watch **link = &ctx->watches;
     while (*link != &call.watch)
@@ -2933,14 +2972,65 @@ bool mp_curl_trace_arrivals(struct mpv_global *global, int64_t socket_generation
     return ok;
 }
 
-static void copy_peer(void *arg)
+static bool path_receives(struct curl_ctx *ctx, int64_t path, int64_t now)
+{
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        const struct curl_socket_info *info = &ctx->sockets[n];
+        if (info->path == path && info->fd != CURL_SOCKET_BAD && info->connection_id &&
+            idle_reason(ctx, info->connection_id, now) <= MP_CURL_GAP)
+            return true;
+    }
+    return false;
+}
+
+static void begin_probe(void *arg)
 {
     struct socket_call *call = arg;
-    struct curl_socket_info *info = find_socket(call);
-    if (info) {
-        call->peer = info->peer;
-        call->peer_length = info->peer_length;
+    struct curl_ctx *ctx = call->ctx;
+    struct curl_probes *probes = &ctx->probes;
+    const struct curl_socket_info *info = find_socket(call);
+    int64_t now = mp_time_ns();
+    if (!info || !info->tcp || info->fd == CURL_SOCKET_BAD || !info->path)
+        return;
+    if (probes->path != info->path) {
+        probes->path = info->path;
+        probes->failures = 0;
+        probes->next_ns = 0;
     }
+    int64_t oldest = probes->started_ns[probes->next];
+    if (probes->running || probes->failures >= MP_CURL_PROBE_FAILURES || now < probes->next_ns ||
+        (oldest && now - oldest < MP_TIME_S_TO_NS(60)) ||
+        ctx->playback_paused || ctx->playback_state.idle || ctx->configured.suspend_retries ||
+        !path_receives(ctx, info->path, now))
+        return;
+#if defined(_WIN32)
+    int length = sizeof(call->local);
+#else
+    socklen_t length = sizeof(call->local);
+#endif
+    if (getsockname(info->fd, (struct sockaddr *)&call->local, &length) || length != info->peer_length)
+        return;
+    call->peer = info->peer;
+    call->path = info->path;
+    call->length = length;
+    probes->running = true;
+    probes->started_ns[probes->next] = now;
+    probes->next = (probes->next + 1) % MP_CURL_PROBES_PER_MINUTE;
+    // Two in each look of two seconds. The host's own pace makes it uneven.
+    probes->next_ns = now + MP_TIME_MS_TO_NS(700);
+}
+
+static void end_probe(void *arg)
+{
+    struct socket_call *call = arg;
+    struct curl_probes *probes = &call->ctx->probes;
+    probes->running = false;
+    if (probes->path != call->path)
+        return;
+    probes->failures = call->failed ? probes->failures + 1 : 0;
+    // The server may not want more connections: 10 s, then 20.
+    if (call->failed)
+        probes->next_ns = mp_time_ns() + MP_TIME_S_TO_NS(10) * probes->failures;
 }
 
 bool mp_curl_probe_connect(struct mpv_global *global, int64_t socket_generation,
@@ -2949,10 +3039,17 @@ bool mp_curl_probe_connect(struct mpv_global *global, int64_t socket_generation,
     if (!global || !global->curl)
         return false;
     struct socket_call call = {.ctx = global->curl, .generation = socket_generation};
-    mp_dispatch_run(global->curl->dispatch, copy_peer, &call);
-    return call.peer_length &&
-        mp_curl_probe_address((struct sockaddr *)&call.peer, call.peer_length, cancel, probe);
+    mp_dispatch_run(global->curl->dispatch, begin_probe, &call);
+    if (!call.length)
+        return false;
+    bool ok = mp_curl_probe_address((struct sockaddr *)&call.local, (struct sockaddr *)&call.peer,
+                                    call.length, cancel, probe);
+    probe->path = call.path;
+    call.failed = !mp_cancel_test(cancel) && (!ok || probe->delay_us < 0);
+    mp_dispatch_run(global->curl->dispatch, end_probe, &call);
+    return ok;
 }
+
 struct curl_control {
     struct curl_ctx *ctx;
     struct mp_curl_control control;

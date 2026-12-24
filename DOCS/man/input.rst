@@ -683,8 +683,8 @@ Playlist Manipulation
     trace per connection and second is made; others fail at once. Costs a few
     milliseconds of CPU time.
 
-    The result is a map: ``t-us`` (the start, on the clock of
-    ``curl-link-readings``), ``duration-us``, ``looks`` (how often the count was
+    The result is a map: ``path`` (see ``curl-link-readings``), ``t-us`` (the
+    start, on the same clock), ``duration-us``, ``looks`` (how often the count was
     read in that time), ``mss``, ``out-of-order`` (how many more segments
     arrived past a hole by the end), and ``arrivals``, a
     flat array of pairs: microseconds since the start and data segments since
@@ -692,14 +692,21 @@ Playlist Manipulation
     with 0, 0. Needs a kernel that counts segments (Linux 4.2, macOS).
 
 ``curl-link-probe <socket-generation>``
-    Time a bare TCP connect to where that connection of
-    ``curl-link-readings`` is, or was, connected. Nothing is sent over it, and
-    the stream is not touched. Send it asynchronously: it takes up to three
-    seconds. It ends early, with an error, when the file ends.
+    Time a bare TCP connect between the two ends of that connection of
+    ``curl-link-readings``. Nothing is sent over it, and the stream is not
+    touched. Send it asynchronously: it takes up to three seconds. It ends
+    early, with an error, when the file ends.
 
-    The result is a map with ``t-us``, when it began, and ``delay-us``.
-    ``delay-us`` is missing if nothing came back within three seconds. A
-    refused connection counts as an answer.
+    Each one is another connection to somebody's server, so a probe fails at
+    once unless the connection is open and TCP, data is on its way over the
+    same path, and the player is neither paused, idle nor in the background
+    without audio. One runs at a time, and at most fifteen begin in any minute.
+    After one that did not get through, the next waits for ten seconds, then
+    twenty, and after three in a row there are no more on that path.
+
+    The result is a map with ``path`` (see ``curl-link-readings``), ``t-us``,
+    when it began, and ``delay-us``. ``delay-us`` is missing if the connection
+    was refused or nothing came back within three seconds.
 
 ``playlist-remove <index>``
     Remove the playlist entry at the given index. Index values start counting
@@ -2873,7 +2880,9 @@ Property list
 
     ``connections``
         Array of maps with ``socket-generation``, which identifies the
-        connection, and ``readings``, oldest first. Each reading has some of:
+        connection, ``path``, a number that connections between the same two
+        ends share (absent until the connection is up), and ``readings``,
+        oldest first. Each reading has some of:
 
         ``t-us``
             When it was taken.

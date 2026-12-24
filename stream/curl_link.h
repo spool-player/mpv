@@ -53,6 +53,7 @@ void mp_curl_read_tcp(curl_socket_t fd, struct mp_curl_tcp_state *state);
 // When each segment arrived during a 50 ms look at one connection.
 #define MP_CURL_MAX_ARRIVALS 512
 struct mp_curl_arrivals {
+    int64_t path; // of mp_curl_link
     int64_t t_us, duration_us, mss;
     int64_t out_of_order; // how many more by the end, -1 unavailable
     int looks; // an arrival is noticed up to duration_us / looks late
@@ -66,9 +67,11 @@ bool mp_curl_trace_socket(mp_mutex *lock, const curl_socket_t *fd,
                           struct mp_cancel *cancel, struct mp_curl_arrivals *out);
 
 struct mp_curl_connect_probe {
+    int64_t path; // of mp_curl_link
     int64_t t_us;
     int64_t delay_us; // -1: nothing came back within three seconds
 };
-// Times a bare TCP connect. False when it was cancelled or never sent.
-bool mp_curl_probe_address(const struct sockaddr *address, unsigned length,
+// Times a bare TCP connect. False when it was cancelled or never sent, as from
+// a local address that this machine no longer has. Changes the port of `local`.
+bool mp_curl_probe_address(struct sockaddr *local, const struct sockaddr *peer, unsigned length,
                            struct mp_cancel *cancel, struct mp_curl_connect_probe *out);

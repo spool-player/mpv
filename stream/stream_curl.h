@@ -226,6 +226,7 @@ bool mp_curl_get_metrics(struct mpv_global *global,
 #define MP_CURL_LINK_READINGS 48
 struct mp_curl_link {
     int64_t socket_generation;
+    int64_t path; // the same for connections between the same two ends, 0 unknown
     struct mp_curl_link_reading *readings;
     int num_readings;
 };
@@ -240,7 +241,8 @@ struct mp_curl_links *mp_curl_get_links(void *talloc_ctx, struct mpv_global *glo
 // Both block, on the calling thread, and neither touches the stream.
 bool mp_curl_trace_arrivals(struct mpv_global *global, int64_t socket_generation,
                             struct mp_cancel *cancel, struct mp_curl_arrivals *arrivals);
-// Connects to where that socket is, or was, connected.
+// Connects once more between that socket's two ends. False also when it is not
+// the time: see curl-link-probe.
 bool mp_curl_probe_connect(struct mpv_global *global, int64_t socket_generation,
                            struct mp_cancel *cancel, struct mp_curl_connect_probe *probe);
 

@@ -2050,6 +2050,8 @@ static int mp_property_curl_link_readings(void *ctx, struct m_property *prop,
         const struct mp_curl_link *link = &links->links[n];
         struct mpv_node *entry = node_array_add(connections, MPV_FORMAT_NODE_MAP);
         node_map_add_int64(entry, "socket-generation", link->socket_generation);
+        if (link->path)
+            node_map_add_int64(entry, "path", link->path);
         struct mpv_node *readings = node_map_add(entry, "readings", MPV_FORMAT_NODE_ARRAY);
         for (int i = 0; i < link->num_readings; i++) {
             const struct mp_curl_link_reading *r = &link->readings[i];
@@ -7265,6 +7267,7 @@ static void cmd_curl_link_trace(void *p)
     if (cmd->success) {
         struct mpv_node *result = &cmd->result;
         node_init(result, MPV_FORMAT_NODE_MAP, NULL);
+        node_map_add_int64(result, "path", arrivals->path);
         node_map_add_int64(result, "t-us", arrivals->t_us);
         node_map_add_int64(result, "duration-us", arrivals->duration_us);
         node_map_add_int64(result, "looks", arrivals->looks);
@@ -7292,6 +7295,7 @@ static void cmd_curl_link_probe(void *p)
 
     if (cmd->success) {
         node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
+        node_map_add_int64(&cmd->result, "path", probe.path);
         node_map_add_int64(&cmd->result, "t-us", probe.t_us);
         add_link_number(&cmd->result, "delay-us", probe.delay_us);
     }

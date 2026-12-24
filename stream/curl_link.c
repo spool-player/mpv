@@ -260,14 +260,14 @@ bool mp_curl_trace_socket(mp_mutex *lock, const curl_socket_t *fd,
     return ok;
 }
 
-bool mp_curl_probe_address(const struct sockaddr *address, unsigned length,
+bool mp_curl_probe_address(struct sockaddr *local, const struct sockaddr *peer, unsigned length,
                            struct mp_cancel *cancel, struct mp_curl_connect_probe *out)
 {
     int type = SOCK_STREAM;
 #ifdef SOCK_CLOEXEC
     type |= SOCK_CLOEXEC;
 #endif
-    curl_socket_t fd = socket(address->sa_family, type, IPPROTO_TCP);
+    curl_socket_t fd = socket(peer->sa_family, type, IPPROTO_TCP);
     if (fd == CURL_SOCKET_BAD)
         return false;
 #if defined(_WIN32)
@@ -276,9 +276,16 @@ bool mp_curl_probe_address(const struct sockaddr *address, unsigned length,
 #else
     bool ok = fcntl(fd, F_SETFL, O_NONBLOCK) == 0;
 #endif
+    // From the same address, or it may leave through another network.
+    if (local->sa_family == AF_INET6) {
+        ((struct sockaddr_in6 *)local)->sin6_port = 0;
+    } else {
+        ((struct sockaddr_in *)local)->sin_port = 0;
+    }
+    ok = ok && !bind(fd, local, length);
     int64_t start = mp_time_ns(), limit = start + MP_TIME_S_TO_NS(3);
     *out = (struct mp_curl_connect_probe){.t_us = start / 1000, .delay_us = -1};
-    if (ok && connect(fd, address, length)) {
+    if (ok && connect(fd, peer, length)) {
 #if defined(_WIN32)
         bool pending = WSAGetLastError() == WSAEWOULDBLOCK;
 #else
@@ -307,15 +314,11 @@ bool mp_curl_probe_address(const struct sockaddr *address, unsigned length,
             int error = 0;
 #if defined(_WIN32)
             int size = sizeof(error);
-            bool refused = !getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&error, &size) &&
-                           error == WSAECONNREFUSED;
 #else
             socklen_t size = sizeof(error);
-            bool refused = !getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) &&
-                           error == ECONNREFUSED;
 #endif
-            // A refusal made the round trip too. An unreachable network did not.
-            if (!error || refused)
+            // A refusal may come from a firewall halfway.
+            if (!getsockopt(fd, SOL_SOCKET, SO_ERROR, (void *)&error, &size) && !error)
                 out->delay_us = (now - start) / 1000;
             break;
         }

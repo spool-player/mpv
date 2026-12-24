@@ -1522,8 +1522,8 @@ class CurlTransport(unittest.TestCase):
             player.command("loadfile", origin.url)
             connection = player.wait_for_connection()
             self.assertIsNotNone(player.probe(connection, within=5))
+            time.sleep(.8)
             player.command("set", "pause", "yes")
-            time.sleep(1)  # the transport hears of it four times a second
             self.assertIsNone(player.probe(connection, within=2), "nobody needs to know while paused")
             player.command("set", "pause", "no")
             sent = [time.monotonic()]
@@ -1534,6 +1534,46 @@ class CurlTransport(unittest.TestCase):
             before = player.readings()["readings"][-1]["bytes"]
             self.assertIsNone(player.probe(connection, within=3), "fifteen a minute")
             self.assertGreater(player.readings()["readings"][-1]["bytes"], before, "though data still came")
+            # Another quality or the next film is another player. The server is the same.
+            with contextlib.closing(Player(LIBRARY, **ALWAYS_HUNGRY)) as other:
+                other.command("loadfile", origin.url)
+                self.assertIsNone(other.probe(other.wait_for_connection(), within=3), "whoever asks")
+
+    @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
+    def test_link_probe_remembers_who_refused(self):
+        with Origin(size=96 << 20, latency=0, per_lane=2 << 20) as origin, \
+                Origin(size=96 << 20, latency=0, per_lane=2 << 20) as other, \
+                contextlib.closing(Player(LIBRARY, **ALWAYS_HUNGRY)) as player:
+            player.command("loadfile", origin.url)
+            film = player.wait_for_connection()
+            player.command("audio-add", other.url, "auto")
+            beside = player.wait_for_connection()
+            self.assertNotEqual(film, beside)
+            origin.server.shutdown()
+            origin.server.socket.close()
+            self.assertNotIn("delay-us", player.probe(film, within=5))
+            player.probe(beside, within=.2)
+            self.assertIsNone(player.probe(film, within=5), "asking for another server changes nothing here")
+
+    @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
+    def test_link_probe_keeps_off_a_full_cache(self):
+        with Origin(size=96 << 20, latency=0, per_lane=2 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **ALWAYS_HUNGRY)) as player:
+            player.command("loadfile", origin.url)
+            film = player.wait_for_connection()
+            self.assertIsNotNone(player.probe(film, within=5))
+            # Nobody plays this one, so its buffer fills while the film goes on.
+            player.command("audio-add", origin.url, "auto")
+            deadline = time.monotonic() + 30
+            while True:
+                last = {c["socket-generation"]: c["readings"][-1]["idle-reason"]
+                        for c in player.get("curl-link-readings")["connections"]}
+                if "paused-cache-full" in last.values():
+                    break
+                self.assertLess(time.monotonic(), deadline, last)
+                time.sleep(.1)
+            self.assertEqual(last[film], "reading")
+            self.assertIsNone(player.probe(film, within=3), "there is no room for more")
 
     @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
     def test_link_probe_needs_data_on_the_way(self):

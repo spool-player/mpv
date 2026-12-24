@@ -700,9 +700,11 @@ Playlist Manipulation
     Each one is another connection to somebody's server, so a probe fails at
     once unless the connection is open and TCP, data is on its way over the
     same path, and the player is neither paused, idle nor in the background
-    without audio. One runs at a time, and at most fifteen begin in any minute.
-    After one that did not get through, the next waits for ten seconds, then
-    twenty, and after three in a row there are no more on that path.
+    without audio, nor its cache full. One runs at a time, and at most fifteen
+    begin in any minute at one server. After one that did not get through, the
+    next waits for ten seconds, then twenty, and after three in a row, while
+    the stream's own data came, there are no more. All this counts for the
+    whole process, whichever player asks.
 
     The result is a map with ``path`` (see ``curl-link-readings``), ``t-us``,
     when it began, and ``delay-us``. ``delay-us`` is missing if the connection

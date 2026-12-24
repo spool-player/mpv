@@ -7288,6 +7288,15 @@ static void cmd_curl_link_probe(void *p)
     struct MPContext *mpctx = cmd->mpctx;
     struct mp_curl_connect_probe probe;
 
+    // The transport hears of these only four times a second.
+    struct demux_reader_state s = {.idle = true};
+    if (mpctx->demuxer)
+        demux_get_reader_state(mpctx->demuxer, &s);
+    if (mpctx->opts->pause || s.idle) {
+        cmd->success = false;
+        return;
+    }
+
     mp_core_unlock(mpctx);
     cmd->success = mp_curl_probe_connect(mpctx->global, cmd->args[0].v.i64,
                                          cmd->abort->cancel, &probe);

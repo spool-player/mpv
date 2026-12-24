@@ -231,13 +231,17 @@ struct curl_socket_info {
 // with iptables' defaults, and a film's own requests need four or five.
 #define MP_CURL_PROBES_PER_MINUTE 15
 #define MP_CURL_PROBE_FAILURES 3
+// The server counts them whoever asks, so this outlives a core.
 struct curl_probes {
-    bool running; // never two at once
+    int family, port;
+    uint8_t address[16];
     int64_t started_ns[MP_CURL_PROBES_PER_MINUTE], next_ns;
     int next;
-    int64_t path; // that the failures in a row belong to
-    int failures;
+    int failures; // in a row
 };
+static mp_static_mutex probed_lock = MP_STATIC_MUTEX_INITIALIZER; // never taken by a curl thread
+static struct curl_probes probed[32];
+static bool probe_running; // never two at once
 
 // Read by consumers only at their sampling boundary, never body callbacks.
 // Deduplicate by thread: nested streams can share one demux reader thread.
@@ -312,7 +316,6 @@ struct curl_ctx {
     mp_rand_state link_sample_rand;
     mp_mutex watch_lock; // a trace reads a socket this thread may close
     struct socket_watch *watches;
-    struct curl_probes probes;
     int64_t last_path;
     struct mp_curl_trial last_trial;
     int64_t host_rmem_max;      // unprivileged SO_RCVBUF ceiling, -1 unknown
@@ -2910,7 +2913,8 @@ struct socket_call {
     struct socket_watch watch;
     struct sockaddr_storage local, peer;
     unsigned length; // of both; 0: no probe now
-    bool failed;
+    struct curl_probes *probes;
+    bool answered, cancelled;
 };
 
 static struct curl_socket_info *find_socket(struct socket_call *call)
@@ -2972,36 +2976,56 @@ bool mp_curl_trace_arrivals(struct mpv_global *global, int64_t socket_generation
     return ok;
 }
 
-static bool path_receives(struct curl_ctx *ctx, int64_t path, int64_t now)
+// What the busiest lane does, unless another is held back for want of room.
+static enum mp_curl_idle path_state(struct curl_ctx *ctx, int64_t path, int64_t now)
 {
+    enum mp_curl_idle state = MP_CURL_CLOSED;
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *info = &ctx->sockets[n];
-        if (info->path == path && info->fd != CURL_SOCKET_BAD && info->connection_id &&
-            idle_reason(ctx, info->connection_id, now) <= MP_CURL_GAP)
-            return true;
+        if (info->path != path || info->fd == CURL_SOCKET_BAD || !info->connection_id)
+            continue;
+        enum mp_curl_idle lane = idle_reason(ctx, info->connection_id, now);
+        if (lane == MP_CURL_PAUSED_FULL || lane == MP_CURL_PAUSED_HTTP2)
+            return lane;
+        state = MPMIN(state, lane);
     }
-    return false;
+    return state;
+}
+
+// What is known of this server. NULL if there is no room to remember it: only
+// one that was left alone for a minute makes way, the longest forgotten first.
+static struct curl_probes *find_probes(const struct curl_socket_info *info, int64_t now)
+{
+    struct curl_probes *oldest = &probed[0];
+    for (int n = 0; n < MP_ARRAY_SIZE(probed); n++) {
+        struct curl_probes *probes = &probed[n];
+        if (probes->family == info->family && probes->port == info->peer_port &&
+            !memcmp(probes->address, info->peer_address, 16))
+            return probes;
+        if (probes->next_ns < oldest->next_ns)
+            oldest = probes;
+    }
+    if (oldest->next_ns && now - oldest->next_ns < MP_TIME_S_TO_NS(60))
+        return NULL;
+    *oldest = (struct curl_probes){.family = info->family, .port = info->peer_port};
+    memcpy(oldest->address, info->peer_address, 16);
+    return oldest;
 }
 
 static void begin_probe(void *arg)
 {
     struct socket_call *call = arg;
     struct curl_ctx *ctx = call->ctx;
-    struct curl_probes *probes = &ctx->probes;
     const struct curl_socket_info *info = find_socket(call);
     int64_t now = mp_time_ns();
     if (!info || !info->tcp || info->fd == CURL_SOCKET_BAD || !info->path)
         return;
-    if (probes->path != info->path) {
-        probes->path = info->path;
-        probes->failures = 0;
-        probes->next_ns = 0;
-    }
-    int64_t oldest = probes->started_ns[probes->next];
-    if (probes->running || probes->failures >= MP_CURL_PROBE_FAILURES || now < probes->next_ns ||
-        (oldest && now - oldest < MP_TIME_S_TO_NS(60)) ||
-        ctx->playback_paused || ctx->playback_state.idle || ctx->configured.suspend_retries ||
-        !path_receives(ctx, info->path, now))
+    if (probe_running || ctx->configured.suspend_retries || path_state(ctx, info->path, now) > MP_CURL_GAP)
+        return;
+    struct curl_probes *probes = find_probes(info, now);
+    int64_t oldest = probes ? probes->started_ns[probes->next] : 0;
+    if (!probes || probes->failures >= MP_CURL_PROBE_FAILURES || now < probes->next_ns ||
+        (oldest && now - oldest < MP_TIME_S_TO_NS(60)))
         return;
 #if defined(_WIN32)
     int length = sizeof(call->local);
@@ -3013,7 +3037,8 @@ static void begin_probe(void *arg)
     call->peer = info->peer;
     call->path = info->path;
     call->length = length;
-    probes->running = true;
+    call->probes = probes;
+    probe_running = true;
     probes->started_ns[probes->next] = now;
     probes->next = (probes->next + 1) % MP_CURL_PROBES_PER_MINUTE;
     // Two in each look of two seconds. The host's own pace makes it uneven.
@@ -3023,14 +3048,17 @@ static void begin_probe(void *arg)
 static void end_probe(void *arg)
 {
     struct socket_call *call = arg;
-    struct curl_probes *probes = &call->ctx->probes;
-    probes->running = false;
-    if (probes->path != call->path)
+    struct curl_probes *probes = call->probes;
+    probe_running = false;
+    if (call->answered)
+        probes->failures = 0;
+    if (call->answered || call->cancelled)
         return;
-    probes->failures = call->failed ? probes->failures + 1 : 0;
+    // Where the film's own data stopped as well, nobody refused anything.
+    bool refused = path_state(call->ctx, call->path, mp_time_ns()) == MP_CURL_READING;
+    probes->failures = MPMIN(probes->failures + 1, MP_CURL_PROBE_FAILURES - !refused);
     // The server may not want more connections: 10 s, then 20.
-    if (call->failed)
-        probes->next_ns = mp_time_ns() + MP_TIME_S_TO_NS(10) * probes->failures;
+    probes->next_ns = mp_time_ns() + MP_TIME_S_TO_NS(10) * probes->failures;
 }
 
 bool mp_curl_probe_connect(struct mpv_global *global, int64_t socket_generation,
@@ -3039,14 +3067,19 @@ bool mp_curl_probe_connect(struct mpv_global *global, int64_t socket_generation,
     if (!global || !global->curl)
         return false;
     struct socket_call call = {.ctx = global->curl, .generation = socket_generation};
+    mp_mutex_lock(&probed_lock);
     mp_dispatch_run(global->curl->dispatch, begin_probe, &call);
+    mp_mutex_unlock(&probed_lock);
     if (!call.length)
         return false;
     bool ok = mp_curl_probe_address((struct sockaddr *)&call.local, (struct sockaddr *)&call.peer,
                                     call.length, cancel, probe);
     probe->path = call.path;
-    call.failed = !mp_cancel_test(cancel) && (!ok || probe->delay_us < 0);
+    call.answered = ok && probe->delay_us >= 0;
+    call.cancelled = mp_cancel_test(cancel);
+    mp_mutex_lock(&probed_lock);
     mp_dispatch_run(global->curl->dispatch, end_probe, &call);
+    mp_mutex_unlock(&probed_lock);
     return ok;
 }
 

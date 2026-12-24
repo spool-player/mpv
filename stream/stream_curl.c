@@ -2283,7 +2283,9 @@ static MP_THREAD_VOID curl_thread(void *arg)
         int64_t next_retry = INT64_MAX;
         release_overdue_preconnects(ctx, service_now);
         for (struct priv *p = ctx->streams; p; p = p->metric_next) {
-            if (p->retry.pending && !p->stream_error && !atomic_load(&p->aborted)) {
+            if (p->retry.pending && !ctx->configured.suspend_retries &&
+                !p->stream_error && !atomic_load(&p->aborted))
+            {
                 // Opening is a blocking read too. A speculative range cannot
                 // spend the viewer's budget while earlier bytes still play.
                 int64_t clock = learning_time(ctx, service_now);
@@ -2793,6 +2795,7 @@ static void set_control(void *arg)
         ctx->stale_controls++;
         call->ok = false;
     } else {
+        ctx->configured.suspend_retries = c->suspend_retries;
         ctx->budget.desired_extra = c->joint_extra_grant;
         set_background_network(ctx, c->background_network);
     }

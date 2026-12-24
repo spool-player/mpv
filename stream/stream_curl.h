@@ -233,6 +233,7 @@ struct mp_curl_control {
     bool direct_file; // delivered bytes are the original file
     // op 1: the host is fetching other data from the network (e.g. previews).
     bool background_network;
+    bool suspend_retries; // app is in the background without audio playback
 };
 
 // False when a configure conflicts with the installed one for its epoch.

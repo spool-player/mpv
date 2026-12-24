@@ -824,15 +824,21 @@ class CurlTransport(unittest.TestCase):
         with Origin(size=12 << 20, latency=.04, per_lane=2 << 20) as origin, \
                 contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",
                     "curl-buffer-size": "1MiB"})) as player:
+            # Both refusals belong to the same burst. If the first
+            # reply races ahead of the next request the lane can recover
+            # before the server even sees the second one.
+            burst = threading.Condition(origin.lock)
             limited = []
 
             def reject(path, start):
-                if start > 3 << 20 and origin.active >= 2 and len(limited) < 2:
-                    limited.append(time.monotonic())
+                if start > 3 << 20 and len(limited) < 2:
+                    limited.append(start)
+                    burst.notify_all()
+                    burst.wait_for(lambda: len(limited) == 2, timeout=1)
                     return 503, None
 
             origin.reject = reject
-            result = player.play(origin.url, timeout=10)
+            result = player.play(origin.url, timeout=12)
             self.assertEqual(len(limited), 2)
             lanes = [m["selected-requests"] for _, m in result["samples"]]
             first = lanes.index(2)
@@ -854,11 +860,17 @@ class CurlTransport(unittest.TestCase):
             def pause(p):
                 self.assertTrue(refused.wait(3))
                 p.set("pause", "yes")
-                time.sleep(16)
+                epoch = p.get("curl-transport-metrics")["playback-epoch"]
+                update = {"format": 2, "op": 1, "playback-epoch": epoch}
+                self.assertGreaterEqual(p.transport_control(dict(update, **{"suspend-retries": True})), 0)
+                refused.clear()
+                self.assertFalse(refused.wait(16), "retried during background suspension")
                 online.set()
+                self.assertGreaterEqual(p.transport_control(dict(update, **{"suspend-retries": False})), 0)
                 p.set("pause", "no")
 
             origin.reject = reject
+            player.configure(1)
             player.play(origin.url, loaded=pause, timeout=26)
 
     def test_exhausted_server_errors_are_not_eof(self):

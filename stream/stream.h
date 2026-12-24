@@ -61,6 +61,7 @@
 
 // end flags for stream_open_ext (the naming convention sucks)
 
+#define STREAM_NETWORK_ERROR -4
 #define STREAM_UNSAFE -3
 #define STREAM_NO_MATCH -2
 #define STREAM_UNSUPPORTED -1

@@ -43,7 +43,7 @@ struct demux_ctrl_ts_info {
 };
 
 struct demux_reader_state {
-    bool eof, underrun, idle;
+    bool eof, read_error, underrun, idle;
     bool bof_cached, eof_cached;
     struct demux_ctrl_ts_info ts_info;
     struct demux_ctrl_ts_info ts_per_stream[STREAM_TYPE_COUNT];

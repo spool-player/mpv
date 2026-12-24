@@ -1425,7 +1425,7 @@ static void handle_eof(struct MPContext *mpctx)
                         !mpctx->vo_chain->track->dec) ||
                        (mpctx->ao_chain && mpctx->ao_chain->track &&
                         !mpctx->ao_chain->track->dec);
-        struct demux_reader_state s = {0};
+        struct demux_reader_state s = { 0 };
         if (mpctx->demuxer)
             demux_get_reader_state(mpctx->demuxer, &s);
         if (waiting && !s.eof)

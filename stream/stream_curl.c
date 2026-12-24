@@ -1331,8 +1331,9 @@ static bool select_stream_pool(struct priv *p)
     bool manual = p->opts->receive_mode == 2;
     bool measured = p->opts->receive_mode == 1 && p->measured_receive_bytes > 0;
     int64_t desired_receive = manual ? p->opts->receive_bytes : measured ? p->measured_receive_bytes : 0;
-    bool enough = desired_receive > 0 && MP_CURL_RMEM_FACTOR * (uint64_t)desired_receive <=
-        (ctx->budget.desired_extra > ctx->budget.sockets ? ctx->budget.desired_extra - ctx->budget.sockets : 0);
+    bool enough = desired_receive > 0
+        && MP_CURL_RMEM_FACTOR * (uint64_t)desired_receive
+            <= (ctx->budget.desired_extra > ctx->budget.sockets ? ctx->budget.desired_extra - ctx->budget.sockets : 0);
     // Existing committed manual/measured sockets remain valid under an unchanged
     // grant; pressure prevents creating another socket/profile, not delivery.
     if (p->pool == ctx->trial && p->receive_mode == 2 && p->receive_bytes == desired_receive &&
@@ -1588,7 +1589,7 @@ static void seek_stream(void *arg)
     mp_mutex_unlock(&p->mtx);
     p->request_start = seek->pos;
     p->retry_count = 0;
-    p->retry = (struct server_retry){0};
+    p->retry = (struct server_retry) { 0 };
     reset_phase(p, mp_time_ns());
     // Keep rejection and capacity evidence across seek.
     p->startup = !p->long_request && !p->opts->fixed_requests && p->opts->max_request_size > 0;
@@ -1853,9 +1854,8 @@ static curl_socket_t open_socket(struct curl_ctx *ctx, struct priv *p,
     uint64_t charge = 0;
     if (requested) {
         status = 3;
-        if (info && (udp || p->receive_mode == 2) &&
-            mp_curl_budget_reserve_socket(&ctx->budget, MP_CURL_RMEM_FACTOR * requested))
-        {
+        if (info && (udp || p->receive_mode == 2)
+            && mp_curl_budget_reserve_socket(&ctx->budget, MP_CURL_RMEM_FACTOR * requested)) {
             charge = MP_CURL_RMEM_FACTOR * requested;
             if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&requested, sizeof(requested)) == 0)
                 status = 1;
@@ -3212,7 +3212,6 @@ static bool identity_encoding(CURL *c)
     return !ce || !ce[0] || strcasecmp(ce, "identity") == 0;
 }
 
-
 // curl would forward custom headers to every redirect. Stop at an origin
 // change and return the new target, an empty string for a forbidden URL
 // (including userinfo), or NULL to let curl continue.
@@ -3381,10 +3380,10 @@ static void restore_samples(struct priv *p)
     int64_t wall_ms = (int64_t)time(NULL) * 1000;
     for (int n = 0; n < policy->num_samples; n++) {
         const struct mp_curl_sample *sample = &policy->samples[n];
-        if (sample->receive_profile || sample->requests < 1 || sample->requests > policy->max_requests ||
-            sample->updated_ms > wall_ms + 60000 || wall_ms - sample->updated_ms > INT64_C(2592000000) ||
-            (sample->http_version && sample->http_version != version) ||
-            sample->range_bytes > p->opts->max_request_size)
+        if (sample->receive_profile || sample->requests < 1 || sample->requests > policy->max_requests
+            || sample->updated_ms > wall_ms + 60000 || wall_ms - sample->updated_ms > INT64_C(2592000000)
+            || (sample->http_version && sample->http_version != version)
+            || sample->range_bytes > p->opts->max_request_size)
             continue;
         // size_ranges can grow to a saved profile. Keep the original size
         // so the controller compares lane counts only once they match.
@@ -4095,7 +4094,8 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
             int64_t cooldown_until = 0;
             origin_h3_state(p->origin, &cooldown_until);
             uint64_t udp_avail = ctx->budget.desired_extra > ctx->budget.sockets
-                ? (ctx->budget.desired_extra - ctx->budget.sockets) / MP_CURL_RMEM_FACTOR : 0;
+                ? (ctx->budget.desired_extra - ctx->budget.sockets) / MP_CURL_RMEM_FACTOR
+                : 0;
             if (ctx->host_rmem_max > 0)
                 udp_avail = MPMIN(udp_avail, (uint64_t)ctx->host_rmem_max);
             struct mp_curl_h3_input h3_in = {
@@ -4165,9 +4165,9 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
 
     // Do not lock a TCP socket just because its initial window is small.
     // Require a completed measurement below the playback headroom target.
-    if (p->opts->receive_mode == 1 && !p->startup && !p->control_phase && !p->pool_transition &&
-        tcp_rtt_ms >= 100 && tcp_conns >= 1 && ctx->stream_id == p->stream_id &&
-        ctx->capacity > 0 && ctx->capacity < 1.5 * ctx->media_bitrate / 8) {
+    if (p->opts->receive_mode == 1 && !p->startup && !p->control_phase && !p->pool_transition && tcp_rtt_ms >= 100
+        && tcp_conns >= 1 && ctx->stream_id == p->stream_id && ctx->capacity > 0
+        && ctx->capacity < 1.5 * ctx->media_bitrate / 8) {
         uint64_t avail_sock = ctx->budget.desired_extra > ctx->budget.sockets
             ? ctx->budget.desired_extra - ctx->budget.sockets : 0;
         struct mp_curl_window_input win = {
@@ -4354,8 +4354,8 @@ static bool start_range_transfer(struct dynamic_request *request,
 // prefix verification rules still govern the suffix; no duplicate is published.
 static void rescue_stalled_range(struct priv *p, int64_t now)
 {
-    if (p->ctx->playback_paused || !p->dynamic_started || p->selected_requests < 2 ||
-        p->retry.pending || p->stream_error)
+    if (p->ctx->playback_paused || !p->dynamic_started || p->selected_requests < 2 || p->retry.pending
+        || p->stream_error)
         return;
     mp_mutex_lock(&p->mtx);
     struct range_desc *head = p->range_count ? &p->ranges[p->range_head] : NULL;
@@ -4770,7 +4770,7 @@ static void stop_dynamic(struct priv *p)
     p->num_requests = 0;
     p->dynamic_started = false;
     if (!p->retry.primary)
-        p->retry = (struct server_retry){0};
+        p->retry = (struct server_retry) { 0 };
     else
         p->retry.pending = 1;
 }
@@ -4962,7 +4962,7 @@ static void refresh_link(struct priv *p)
     p->paused = false;
     mp_mutex_unlock(&p->mtx);
     p->refreshing = p->refreshed = true;
-    p->retry = (struct server_retry){0};
+    p->retry = (struct server_retry) { 0 };
     p->retry_count = 0;
     p->ctx->retry_attempts++;
     char *original = talloc_strdup(NULL, p->s->url);
@@ -5008,8 +5008,7 @@ static bool retry_server_error(struct priv *p, CURL *curl, struct range_desc *ra
     curl_off_t after = 0; // libcurl parses both HTTP dates and delta-seconds
     curl_easy_getinfo(curl, CURLINFO_RETRY_AFTER, &after);
     int64_t now = mp_time_ns();
-    int64_t delay = after > 0 ? MP_TIME_S_TO_NS(MPMIN(15, after))
-                              : MP_TIME_MS_TO_NS(250 << MPMIN(*attempts, 4));
+    int64_t delay = after > 0 ? MP_TIME_S_TO_NS(MPMIN(15, after)) : MP_TIME_MS_TO_NS(250 << MPMIN(*attempts, 4));
     bool *pending = range ? &range->retry_pending : &p->retry.primary;
     if (!p->retry.pending)
         p->retry.deadline_ns = now + MP_TIME_S_TO_NS(15);
@@ -5423,6 +5422,20 @@ static void sample_consumer_cpu(struct priv *p)
     mp_mutex_unlock(&ctx->state_lock);
 }
 
+// A queued demuxer seek discards a blocked read, but unlike stop it cannot
+// cancel the whole stream. Check it only while waiting for network I/O.
+static bool wait_for_io(struct priv *p)
+{
+    struct demuxer *d = p->s->reader;
+    if (!d) {
+        mp_cond_wait(&p->cond, &p->mtx);
+        return true;
+    }
+    if (!demux_read_interrupted(d))
+        mp_cond_timedwait(&p->cond, &p->mtx, MP_TIME_MS_TO_NS(50));
+    return !demux_read_interrupted(d);
+}
+
 static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
 {
     struct priv *p = s->priv;
@@ -5441,19 +5454,14 @@ static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
         p->consumer_wait_started_ns = started;
         p->consumer_waiting = true;
         update_gap(p, started);
-        // A queued demuxer seek discards this read, but unlike stop it
-        // cannot cancel the whole stream. Only a blocked reader checks it.
-        if (s->reader)
-            mp_cond_timedwait(&p->cond, &p->mtx, MP_TIME_MS_TO_NS(50));
-        else
-            mp_cond_wait(&p->cond, &p->mtx);
+        bool resume = wait_for_io(p);
         int64_t now = mp_time_ns();
         p->consumer_wait_ns += now - started;
         p->consumer_wait_started_ns = 0;
         p->consumer_waiting = false;
         update_gap(p, now);
         sample_consumer_cpu(p);
-        if (s->reader && demux_read_interrupted(s->reader))
+        if (!resume)
             break;
     }
 
@@ -5647,14 +5655,10 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
 
     mp_mutex_lock(&p->mtx);
     while (!p->probed && !atomic_load_explicit(&p->aborted, memory_order_relaxed)) {
-        if (s->reader && demux_read_interrupted(s->reader)) {
+        if (!wait_for_io(p)) {
             mp_mutex_unlock(&p->mtx);
             return STREAM_ERROR;
         }
-        if (s->reader)
-            mp_cond_timedwait(&p->cond, &p->mtx, MP_TIME_MS_TO_NS(50));
-        else
-            mp_cond_wait(&p->cond, &p->mtx);
     }
     mp_mutex_unlock(&p->mtx);
 
@@ -5823,7 +5827,7 @@ static int open_curl_transport(struct demuxer *demuxer, AVIOContext **pb_out,
     if (curl_failed(demuxer->global->curl, demuxer->log, MSGL_V))
         return AVERROR(ENOSYS);
 
-    struct curl_open_args oa = {.reader = demuxer};
+    struct curl_open_args oa = { .reader = demuxer };
     if (options && *options) {
         AVDictionaryEntry *e;
         // lavf's http demuxer exposes initial/final byte offsets as AVOptions

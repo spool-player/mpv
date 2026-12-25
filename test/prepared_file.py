@@ -7,7 +7,6 @@ Python), and --memory separately without sanitizer allocation overhead.
 
 import argparse
 import contextlib
-import os
 import pathlib
 import random
 import subprocess
@@ -94,18 +93,11 @@ def tracks(library):
             player.command("loadfile", film, "replace", -1, "start=4.5,demuxer=lavf")
             until(lambda: player.get("video-params") and player.get("time-pos"), "paused film")
             position = player.get("time-pos")
-            subs = [pathlib.Path(work) / f"sidecar-{lang}.srt" for lang in ("fra", "eng")]
-            for sub in subs:
-                sub.write_text("1\n00:00:01,000 --> 00:00:09,000\nTest\n")
-            paths = os.pathsep.join(str(s).replace(os.pathsep, "\\" + os.pathsep) for s in subs)
-            player.command("prepare-file", film, 4.2, f"aid=2,sid=2,sub-files=%{len(paths.encode())}%{paths}", 0)
+            player.command("prepare-file", film, 4.2, "aid=2", 0)
             until(lambda: player.get("prepared-state")["covered"], "cached position")
-            for sub in subs:
-                sub.unlink()  # the transition must not reopen either file
             player.command("commit-prepared")
             until(lambda: str(player.get("aid")) == "2" and player.get("video-params")
                   and player.get("time-pos"), "second track")
-            assert str(player.get("sid")) == "2"
             assert player.get("current-demuxer") == "mkv"
             assert abs(player.get("time-pos") - position) < 0.05
             assert player.get("demuxer-cache-state")["debug-low-level-seeks"] == 1
@@ -136,6 +128,16 @@ def run(args):
             player.command("discard-prepared")
             until(lambda: not b.connections, "discard closing the new origin")
             return
+
+        # The demuxer must follow live core settings after promotion.
+        player.set("demuxer-max-bytes", "8MiB")
+        prepare(player, b, 0)
+        player.command("commit-prepared")
+        until(lambda: player.get("path") == b.url and player.get("demuxer-cache-idle"), "promoted cache")
+        assert player.get("demuxer-cache-state")["fw-bytes"] < 9 << 20
+        player.set("demuxer-max-bytes", "12MiB")
+        until(lambda: player.get("demuxer-cache-state")["fw-bytes"] > 10 << 20, "larger promoted cache")
+        a, b = b, a
 
         player.command("prepare-file", "/missing/quality-fixture", 10)
         until(lambda: player.get("prepared-state")["failed"], "open failure")

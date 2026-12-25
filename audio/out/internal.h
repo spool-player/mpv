@@ -66,7 +66,6 @@ struct ao {
 
     // Float gain multiplicator
     _Atomic float gain;
-    atomic_int fade_remaining;
 
     int buffer;
     double def_buffer;

@@ -7190,7 +7190,8 @@ static void cmd_prepare_file(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
     struct playlist_entry *entry = file_entry(cmd, cmd->args[2].v.str_list);
-    cmd->success = mp_prepare_file(cmd->mpctx, entry, cmd->args[1].v.d, cmd->args[3].v.d);
+    cmd->success = mp_prepare_file(cmd->mpctx, entry, cmd->args[1].v.d,
+                                   cmd->args[3].v.d, cmd->args[4].v.d);
 }
 
 static void cmd_commit_prepared(void *p)
@@ -8626,6 +8627,7 @@ const struct mp_cmd_def mp_cmds[] = {
         {"url", OPT_STRING(v.s)}, {"start", OPT_DOUBLE(v.d)},
         {"options", OPT_KEYVALUELIST(v.str_list), .flags = MP_CMD_OPT_ARG},
         {"clock-offset", OPT_DOUBLE(v.d), OPTDEF_DOUBLE(0)},
+        {"reserve", OPT_DOUBLE(v.d), OPTDEF_DOUBLE(1)},
     }},
     { "commit-prepared", cmd_commit_prepared },
     { "discard-prepared", cmd_discard_prepared },

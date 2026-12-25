@@ -3796,8 +3796,8 @@ static void probe_http(struct priv *p, struct bstr line)
     if (resp < 200 || (resp >= 300 && resp < 400))
         return;
 
-    if (resp == 400)
-        atomic_store(&p->global->http_bad_request, true);
+    if (resp == 404 || resp == 410)
+        atomic_store(&p->global->http_missing, true);
 
     // The first range of an empty file is not satisfiable. Its body is
     // dropped and on_done() ends the stream.

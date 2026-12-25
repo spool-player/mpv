@@ -205,6 +205,7 @@ struct demux_internal {
 
     struct demux_cache *cache;
 
+    struct mpv_global *promote;
     enum demux_readahead readahead;
     struct demux_packet *held_packet;
     double first_packet_time, last_packet_time;
@@ -1302,6 +1303,16 @@ void demux_set_wakeup_cb(struct demuxer *demuxer, void (*cb)(void *ctx), void *c
     mp_mutex_lock(&in->lock);
     in->wakeup_cb = cb;
     in->wakeup_cb_ctx = ctx;
+    mp_mutex_unlock(&in->lock);
+}
+
+// Only the demux thread can replace opts while a read is in flight.
+void demux_promote(struct demuxer *demuxer, struct mpv_global *global)
+{
+    struct demux_internal *in = demuxer->in;
+    mp_mutex_lock(&in->lock);
+    in->promote = global;
+    mp_cond_signal(&in->wakeup);
     mp_mutex_unlock(&in->lock);
 }
 
@@ -2793,6 +2804,14 @@ static void update_opts(struct demuxer *demuxer)
 // Make demuxing progress. Return whether progress was made.
 static bool thread_work(struct demux_internal *in)
 {
+    if (in->promote) {
+        struct demuxer *d = in->d_user;
+        talloc_free(d->opts_cache);
+        d->opts_cache = in->d_thread->opts_cache = m_config_cache_alloc(d, in->promote, &demux_conf);
+        d->opts = in->d_thread->opts = d->opts_cache->opts;
+        in->promote = NULL;
+        update_opts(d);
+    }
     struct demux_opts *opts = in->d_user->opts;
     size_t old_max_bytes = opts->max_bytes;
     size_t old_max_bytes_bw = opts->max_bytes_bw;

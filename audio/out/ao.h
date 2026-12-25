@@ -95,7 +95,6 @@ const char *ao_get_description(struct ao *ao);
 bool ao_untimed(struct ao *ao);
 int ao_control(struct ao *ao, enum aocontrol cmd, void *arg);
 void ao_set_gain(struct ao *ao, float gain);
-void ao_fade_in(struct ao *ao, bool fade);
 double ao_get_delay(struct ao *ao);
 void ao_reset(struct ao *ao);
 void ao_start(struct ao *ao);

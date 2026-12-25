@@ -1684,7 +1684,9 @@ class CurlTransport(unittest.TestCase):
                              primary_origin=origin.url.rsplit("/", 1)[0])
             result = player.play(origin.url)
             self.assertGreater(result["metrics"]["ttfb-ms"], 200)
-            self.assertEqual(max(end - start for start, end in origin.requests if start), 64 << 10)
+            # Opening and seeking ask for 256 KiB, which here is at the start.
+            self.assertEqual({end - start for start, end in origin.requests if start > 256 << 10}
+                             - {len(origin.payload) % (64 << 10)}, {64 << 10})
 
     def test_socket_and_host_probes_match_the_kernel(self):
         # RTT comes from the kernel's TCP state, not request timing, and host

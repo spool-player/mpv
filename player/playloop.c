@@ -425,7 +425,8 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
 
     demux_flags |= SEEK_BLOCK;
 
-    if (!demux_seek(mpctx->demuxer, demux_pts, demux_flags)) {
+    if (!(seek.flags & MPSEEK_FLAG_PREPARED) &&
+        !demux_seek(mpctx->demuxer, demux_pts, demux_flags)) {
         if (!mpctx->demuxer->seekable) {
             MP_ERR(mpctx, "Cannot seek in this stream.\n");
             MP_ERR(mpctx, "You can force it with '--force-seekable=yes'.\n");

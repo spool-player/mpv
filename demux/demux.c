@@ -205,6 +205,8 @@ struct demux_internal {
 
     struct demux_cache *cache;
 
+    enum demux_readahead readahead;
+    struct demux_packet *held_packet;
     bool warned_queue_overflow;
     bool eof;                   // whether we're in EOF state
     int read_error;
@@ -1301,6 +1303,23 @@ void demux_set_wakeup_cb(struct demuxer *demuxer, void (*cb)(void *ctx), void *c
     mp_mutex_unlock(&in->lock);
 }
 
+void demux_set_readahead(struct demuxer *demuxer, enum demux_readahead mode)
+{
+    struct demux_internal *in = demuxer->in;
+    mp_mutex_lock(&in->lock);
+    in->readahead = mode;
+    in->hyst_active = false;
+    if (mode == DEMUX_NORMAL && in->held_packet) {
+        struct demux_packet *pkt = talloc_steal(NULL, in->held_packet);
+        in->held_packet = NULL;
+        add_packet_locked(in->streams[pkt->stream], pkt);
+    }
+    if (mode == DEMUX_NORMAL && !in->eof)
+        in->reading = true;
+    mp_cond_signal(&in->wakeup);
+    mp_mutex_unlock(&in->lock);
+}
+
 void demux_start_prefetch(struct demuxer *demuxer)
 {
     struct demux_internal *in = demuxer->in;
@@ -2363,12 +2382,17 @@ static bool read_packet(struct demux_internal *in)
     bool was_reading = in->reading;
     in->reading = false;
 
-    if (!was_reading || in->blocked || demux_cancel_test(in->d_thread))
+    if (!was_reading || in->blocked || in->held_packet || demux_cancel_test(in->d_thread))
         return false;
 
-    // Check if we need to read a new packet. We do this if all queues are below
-    // the minimum, or if a stream explicitly needs new packets. Also includes
-    // safe-guards against packet queue overflow.
+    // Give the opener the link while the playing file has a safe reserve.
+    // Never block reads requested by the decoders.
+    double ahead = in->min_secs;
+    if (in->readahead == DEMUX_PLAYING)
+        ahead = MPMIN(ahead, 2.0);
+    if (in->readahead == DEMUX_PREPARING)
+        ahead = INFINITY;
+    // Read until queues reach the target, or a stream needs another packet.
     bool read_more = false, prefetch_more = false, refresh_more = false;
     uint64_t total_fw_bytes = 0;
     for (int n = 0; n < in->num_streams; n++)
@@ -2390,14 +2414,14 @@ static bool read_packet(struct demux_internal *in)
         }
         refresh_more |= ds->selected && ds->refreshing;
         if (ds->eager && ds->queue->last_ts != MP_NOPTS_VALUE &&
-            in->min_secs > 0 && ds->base_ts != MP_NOPTS_VALUE &&
+            ahead > 0 && ds->base_ts != MP_NOPTS_VALUE &&
             ds->queue->last_ts >= ds->base_ts &&
             !in->back_demuxing)
         {
             if (ds->queue->last_ts - ds->base_ts <= in->hyst_secs)
                 in->hyst_active = false;
             if (!in->hyst_active)
-                prefetch_more |= ds->queue->last_ts - ds->base_ts < in->min_secs;
+                prefetch_more |= ds->queue->last_ts - ds->base_ts < ahead;
         }
     }
 
@@ -2482,6 +2506,14 @@ static bool read_packet(struct demux_internal *in)
 
     if (pkt) {
         mp_assert(pkt->stream >= 0 && pkt->stream < in->num_streams);
+        // A packet may straddle the limit. Hold it outside the queue until
+        // promotion so the decoder sees every packet exactly once.
+        if (in->readahead == DEMUX_PREPARING &&
+            in->total_bytes + demux_packet_estimate_total_size(pkt) > 8 * 1024 * 1024) {
+            in->held_packet = talloc_steal(in, pkt);
+            in->reading = false;
+            return false;
+        }
         add_packet_locked(in->streams[pkt->stream], pkt);
     }
 

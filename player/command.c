@@ -1590,6 +1590,24 @@ static int mp_property_cache_speed(void *ctx, struct m_property *prop,
     return m_property_int64_ro(action, arg, val);
 }
 
+static int mp_property_prepared_state(void *ctx, struct m_property *prop,
+                                      int action, void *arg)
+{
+    struct prepared_state s;
+    if (!mp_prepared_state(ctx, &s))
+        return M_PROPERTY_UNAVAILABLE;
+    struct m_sub_property props[] = {
+        {"seconds", SUB_PROP_DOUBLE(s.seconds)},
+        {"rate", SUB_PROP_DOUBLE(s.rate)},
+        {"bytes", SUB_PROP_INT64(s.bytes)},
+        {"full", SUB_PROP_BOOL(s.full)},
+        {"eof", SUB_PROP_BOOL(s.eof)},
+        {"failed", SUB_PROP_BOOL(s.failed)},
+        {0}
+    };
+    return m_property_read_sub(props, action, arg);
+}
+
 static int mp_property_demuxer_cache_duration(void *ctx, struct m_property *prop,
                                               int action, void *arg)
 {
@@ -5338,6 +5356,7 @@ static const struct m_property mp_properties_base[] = {
     {"seeking", mp_property_seeking},
     {"playback-abort", mp_property_playback_abort},
     {"cache-speed", mp_property_cache_speed},
+    {"prepared-state", mp_property_prepared_state},
     {"demuxer-cache-duration", mp_property_demuxer_cache_duration},
     {"demuxer-cache-time", mp_property_demuxer_cache_time},
     {"demuxer-cache-idle", mp_property_demuxer_cache_idle},
@@ -7153,6 +7172,26 @@ static struct playlist_entry *get_insert_entry(struct MPContext *mpctx, struct l
     }
 }
 
+static void cmd_prepare_file(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    char *url = mp_get_user_path(NULL, cmd->mpctx->global, cmd->args[0].v.s);
+    cmd->success = mp_prepare_file(cmd->mpctx, url, cmd->args[1].v.d);
+    talloc_free(url);
+}
+
+static void cmd_commit_prepared(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    cmd->success = mp_commit_prepared(cmd->mpctx);
+}
+
+static void cmd_discard_prepared(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    mp_discard_prepared(cmd->mpctx);
+}
+
 static void cmd_loadfile(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
@@ -8577,6 +8616,11 @@ const struct mp_cmd_def mp_cmds[] = {
                 OPTDEF_INT(0)},
         },
     },
+    { "prepare-file", cmd_prepare_file, {
+        {"url", OPT_STRING(v.s)}, {"start", OPT_DOUBLE(v.d)},
+    }},
+    { "commit-prepared", cmd_commit_prepared },
+    { "discard-prepared", cmd_discard_prepared },
     { "loadfile", cmd_loadfile,
         {
             {"url", OPT_STRING(v.s)},

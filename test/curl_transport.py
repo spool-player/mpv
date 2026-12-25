@@ -1742,6 +1742,23 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual({end - start for start, end in near.requests if start > 256 << 10}, {64 << 10})
             self.assertGreater(max(end - start for start, end in far.requests[1:]), 64 << 10)
 
+    def test_an_early_quick_answer_does_not_count_forever(self):
+        # A proxy nearby holds the start of the film and fetches the rest from far
+        # away. Ranges of 64 KiB would carry 10 Mbit/s of what it could send.
+        with Origin(size=20 << 20, latency=.01) as origin, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            def fetch(path, start):
+                if start >= 4 << 20:
+                    origin.latency = .2
+
+            origin.reject = fetch
+            player.configure(1, max_requests=4, fixed_requests=4,
+                             primary_origin=origin.url.rsplit("/", 1)[0])
+            player.play(origin.url)
+            sizes = [end - start for start, end in origin.requests if start > 256 << 10]
+            self.assertEqual(set(sizes[:48]), {64 << 10})
+            self.assertGreaterEqual(max(sizes[-16:]), 256 << 10)
+
     def test_socket_and_host_probes_match_the_kernel(self):
         # RTT comes from the kernel's TCP state, not request timing, and host
         # receive ceilings and AES support are what the system reports.

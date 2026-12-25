@@ -185,6 +185,20 @@ static void kill_demuxers_reentrant(struct MPContext *mpctx, struct demuxer **de
     MP_DBG(mpctx, "Done terminating demuxers.\n");
 }
 
+struct prepared_sub {
+    char *filename;
+    struct demuxer *demux;
+};
+
+static void clear_subs(struct prepared_sub **subs)
+{
+    for (struct prepared_sub *s = *subs; s && s->filename; s++) {
+        if (s->demux)
+            demux_cancel_and_free(s->demux);
+    }
+    TA_FREEP(subs);
+}
+
 static void uninit_demuxer(struct MPContext *mpctx)
 {
     for (int t = 0; t < STREAM_TYPE_COUNT; t++) {
@@ -229,6 +243,7 @@ static void uninit_demuxer(struct MPContext *mpctx)
 
     kill_demuxers_reentrant(mpctx, demuxers, num_demuxers);
     talloc_free(demuxers);
+    clear_subs(&mpctx->prepared_subs);
     TA_FREEP(&mpctx->demux_global);
 
     disc_nav_reset(mpctx);
@@ -991,11 +1006,23 @@ int mp_add_external_file(
         break;
     }
 
+    struct demuxer *demuxer = NULL;
+    if (filter == STREAM_SUB) {
+        for (struct prepared_sub *s = mpctx->prepared_subs; s && s->filename; s++) {
+            if (s->demux && !strcmp(s->filename, filename)) {
+                demuxer = s->demux;
+                s->demux = NULL;
+                break;
+            }
+        }
+    }
     mp_core_unlock(mpctx);
 
-    char *path = mp_get_user_path(NULL, mpctx->global, filename);
-    struct demuxer *demuxer = demux_open_url(path, &params, cancel, mpctx->global);
-    talloc_free(path);
+    if (!demuxer) {
+        char *path = mp_get_user_path(NULL, mpctx->global, filename);
+        demuxer = demux_open_url(path, &params, cancel, mpctx->global);
+        talloc_free(path);
+    }
 
     if (demuxer)
         enable_demux_thread(mpctx, demuxer);
@@ -1333,6 +1360,28 @@ static MP_THREAD_VOID open_demux_thread(void *ctx)
             demux_set_wakeup_cb(demux, wakeup_demux, mpctx);
             demux_start_thread(demux);
             demux_start_prefetch(demux);
+            // Do the blocking sidecar opens alongside main-file readahead.
+            // Track creation still belongs to the normal load sequence.
+            if (prepare && mpctx->open_opts->sub_name) {
+                struct MPOpts *opts = mpctx->open_opts;
+                int count = 0;
+                while (opts->sub_name[count])
+                    count++;
+                mpctx->open_subs = talloc_zero_array(NULL, struct prepared_sub, count + 1);
+                for (int i = 0; i < count; i++) {
+                    struct prepared_sub *s = &mpctx->open_subs[i];
+                    s->filename = opts->sub_name[i];
+                    struct demuxer_params sub = {
+                        .is_top_level = true, .stream_flags = STREAM_ORIGIN_DIRECT,
+                        .force_format = opts->sub_demuxer_name,
+                    };
+                    char *path = mp_get_user_path(NULL, mpctx->open_global, s->filename);
+                    s->demux = demux_open_url(path, &sub, mpctx->open_cancel, mpctx->open_global);
+                    talloc_free(path);
+                    if (!s->demux)
+                        goto incompatible;
+                }
+            }
         }
     } else {
         MP_VERBOSE(mpctx, "Opening failed or was aborted: %s\n", mpctx->open_url);
@@ -1372,6 +1421,8 @@ static void cancel_open(struct MPContext *mpctx)
     mpctx->open_res_demuxer = NULL;
 
     TA_FREEP(&mpctx->prepared_entry);
+    clear_subs(&mpctx->open_subs);
+    mpctx->open_opts = NULL;
     TA_FREEP(&mpctx->open_global);
     TA_FREEP(&mpctx->open_cancel);
     TA_FREEP(&mpctx->open_url);
@@ -1391,15 +1442,20 @@ static void start_open(struct MPContext *mpctx, char *url, int url_flags, bool f
     if (entry) {
         // The playing file keeps its own overrides until unload. Give the
         // opener the next file's options without publishing them to it.
-        struct mpv_global *g = mpctx->open_global = talloc(NULL, struct mpv_global);
-        *g = *mpctx->global;
-        atomic_store(&g->hold_readahead, false);
+        struct mpv_global *g = mpctx->open_global = talloc_zero(NULL, struct mpv_global);
+        struct mpv_global *parent = mpctx->global;
+        g->log = parent->log;
+        g->client_api = parent->client_api;
+        g->configdir = parent->configdir;
+        g->stats = parent->stats;
+        g->packet_pool = parent->packet_pool;
+        g->curl = parent->curl;
         struct m_config *cfg = m_config_new(g, mpctx->log, &mp_opt_root);
         cfg->global = g;
         g->config = cfg->shadow;
         m_config_copy_global(cfg, mpctx->mconfig);
         load_per_file_options(cfg, entry->params, entry->num_params);
-        opts = cfg->optstruct;
+        mpctx->open_opts = opts = cfg->optstruct;
     }
 
     mp_assert(!mpctx->open_active);
@@ -1454,7 +1510,8 @@ bool mp_prepared_state(struct MPContext *mpctx, struct prepared_state *state)
     if (!atomic_load(&mpctx->open_done))
         return true;
     if (!mpctx->open_res_demuxer) {
-        state->missed = mpctx->open_res_error == MPV_ERROR_UNSUPPORTED;
+        state->missed = mpctx->open_res_error == MPV_ERROR_UNSUPPORTED ||
+                        atomic_load(&mpctx->open_global->http_bad_request);
         state->failed = !state->missed;
         return true;
     }
@@ -1554,6 +1611,10 @@ static void open_demux_reentrant(struct MPContext *mpctx)
     }
 
     if (mpctx->open_res_demuxer) {
+        mpctx->prepared_subs = mpctx->open_subs;
+        mpctx->open_subs = NULL;
+        for (struct prepared_sub *s = mpctx->prepared_subs; s && s->filename; s++)
+            mp_cancel_set_parent(s->demux->cancel, mpctx->playback_abort);
         mpctx->demux_global = mpctx->open_global;
         mpctx->open_global = NULL;
         mpctx->demuxer = mpctx->open_res_demuxer;
@@ -2043,6 +2104,7 @@ static void play_current_file(struct MPContext *mpctx)
 
     bool prepared = mpctx->switching_file &&
         strcmp(mpctx->open_url, mpctx->stream_open_filename) == 0;
+    mpctx->fade_audio = prepared;
     open_demux_reentrant(mpctx);
     if (!mpctx->stop_play && !mpctx->demuxer) {
         process_hooks(mpctx, "on_load_fail");

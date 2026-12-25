@@ -629,6 +629,13 @@ void ao_set_gain(struct ao *ao, float gain)
     for (int n = 0; n < (num_samples); n++)                                     \
         (d)[n] = (d)[n] * (gain)
 
+// Ramp the first 50 ms of PCM after a prepared switch. Passthrough
+// packets must reach the receiver unchanged.
+void ao_fade_in(struct ao *ao, bool fade)
+{
+    atomic_store(&ao->fade_remaining, fade && af_fmt_is_pcm(ao->format) ? ao->samplerate / 20 : 0);
+}
+
 static void process_plane(struct ao *ao, void *data, int num_samples, float gain)
 {
     int gi = lrint(256.0 * gain);
@@ -664,9 +671,17 @@ void ao_post_process_data(struct ao *ao, void **data, int pos, int num_samples,
         gain *= frame_gain;
     bool planar = af_fmt_is_planar(ao->format);
     int planes = planar ? ao->channels.num : 1;
-    int plane_samples = num_samples * (planar ? 1: ao->channels.num);
-    for (int n = 0; n < planes; n++)
-        process_plane(ao, (char *)data[n] + pos * ao->sstride, plane_samples, gain);
+    int channels = planar ? 1 : ao->channels.num;
+    int left = atomic_load(&ao->fade_remaining);
+    int fade = MPMIN(left, num_samples);
+    for (int n = 0; n < planes; n++) {
+        uint8_t *p = (uint8_t *)data[n] + pos * ao->sstride;
+        for (int i = 0; i < fade; i++, p += ao->sstride)
+            process_plane(ao, p, channels, gain * (1 - (float)(left - i) / (ao->samplerate / 20)));
+        process_plane(ao, p, (num_samples - fade) * channels, gain);
+    }
+    if (fade)
+        atomic_store(&ao->fade_remaining, left - fade);
 }
 
 static int get_conv_type(struct ao_convert_fmt *fmt)

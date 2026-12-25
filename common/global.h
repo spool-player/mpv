@@ -16,6 +16,7 @@ struct mpv_global {
     struct curl_ctx *curl;
     // Distinct for the playing and prepared demuxers, which share curl.
     atomic_bool hold_readahead;
+    atomic_bool http_bad_request;
 };
 
 #endif

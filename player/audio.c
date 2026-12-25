@@ -423,6 +423,8 @@ static void ao_chain_set_ao(struct ao_chain *ao_c, struct ao *ao)
         // output will never feed the hardware video session.
         if (!is_starfish_audio_out(ao_c->mpctx))
             set_starfish_audio_expected(ao_c->mpctx, false);
+        ao_fade_in(ao, ao_c->mpctx->fade_audio);
+        ao_c->mpctx->fade_audio = false;
         ao_c->ao_queue = ao_get_queue(ao_c->ao);
         ao_c->queue_filter = mp_async_queue_create_filter(ao_c->ao_filter, MP_PIN_IN, ao_c->ao_queue);
         mp_async_queue_set_notifier(ao_c->queue_filter, ao_c->ao_filter);

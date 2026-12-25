@@ -499,6 +499,8 @@ typedef struct MPContext {
     // --- Owned by MPContext
     mp_thread open_thread;
     bool switching_file;
+    bool fade_audio;
+    struct prepared_sub *prepared_subs;
     struct playlist_entry *prepared_entry;
     struct mpv_global *open_global, *demux_global;
     double open_offset;
@@ -509,6 +511,7 @@ typedef struct MPContext {
     struct mp_cancel *open_cancel;
     char *open_url;
     char *open_format;
+    struct MPOpts *open_opts; // owned by open_global
     int open_url_flags;
     bool open_for_prefetch;
     bool open_allow_playlist;
@@ -518,6 +521,7 @@ typedef struct MPContext {
     // --- All fields below are owned by open_thread, unless open_done was set
     //     to true.
     struct demuxer *open_res_demuxer;
+    struct prepared_sub *open_subs;
     int open_res_error;
 
     struct mp_als *als_state; // lazily initialized on first use

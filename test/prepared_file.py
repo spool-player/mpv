@@ -93,11 +93,15 @@ def tracks(library):
             player.command("loadfile", film, "replace", -1, "start=4.5,demuxer=lavf")
             until(lambda: player.get("video-params") and player.get("time-pos"), "paused film")
             position = player.get("time-pos")
-            player.command("prepare-file", film, 4.2, "aid=2", 0)
+            sub = pathlib.Path(work) / "sidecar.srt"
+            sub.write_text("1\n00:00:01,000 --> 00:00:09,000\nTest\n")
+            player.command("prepare-file", film, 4.2, f"aid=2,sid=1,sub-files-append=%{len(str(sub))}%{sub}", 0)
             until(lambda: player.get("prepared-state")["covered"], "cached position")
+            sub.unlink()  # the transition must not reopen the file
             player.command("commit-prepared")
             until(lambda: str(player.get("aid")) == "2" and player.get("video-params")
                   and player.get("time-pos"), "second track")
+            assert str(player.get("sid")) == "1"
             assert player.get("current-demuxer") == "mkv"
             assert abs(player.get("time-pos") - position) < 0.05
             assert player.get("demuxer-cache-state")["debug-low-level-seeks"] == 1

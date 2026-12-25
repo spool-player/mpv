@@ -3796,6 +3796,9 @@ static void probe_http(struct priv *p, struct bstr line)
     if (resp < 200 || (resp >= 300 && resp < 400))
         return;
 
+    if (resp == 400)
+        atomic_store(&p->global->http_bad_request, true);
+
     // The first range of an empty file is not satisfiable. Its body is
     // dropped and on_done() ends the stream.
     if (resp == 416 && p->request_start == 0 &&
@@ -3912,8 +3915,6 @@ static void validate_http_response(struct priv *p, struct bstr line)
     curl_easy_getinfo(p->curl, CURLINFO_RESPONSE_CODE, &resp);
     if (resp < 200 || (resp >= 300 && resp < 400))
         return;
-    if (resp == 400)
-        atomic_store(&p->global->http_bad_request, true);
 
     uint64_t start = 0;
     uint64_t end = 0;

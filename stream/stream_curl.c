@@ -559,10 +559,10 @@ struct priv {
     int64_t stream_id;
     size_t segment_size;
     double ttfb_ms;
-    double least_ttfb_ms; // on `path`, as the next one
-    double connect_rtt_ms;
+    double least_ttfb_ms; // on `path`
     int64_t path, connection; // of the newest connection
     int64_t answered_ns;
+    double connect_rtt_ms;
     bool preconnect_inherited;
     int64_t primary_response_ns;
     int phase_completed;
@@ -1008,21 +1008,17 @@ static int protocol_index(int version)
 }
 
 static void inherit_preconnect(struct curl_handle_ref *ref);
-#if HAVE_SOCKET_PROBES
-static void sample_sockets(struct curl_ctx *ctx);
-#endif
 
-// The shortest times end with the path they were taken on, or when a new
-// connection follows a rest: by then the device may be somewhere else.
+// What was shortest on another path says nothing about this one. After a rest
+// a new connection may come from another place, even between the same addresses.
 static void follow_path(struct priv *p, const struct curl_socket_info *socket)
 {
-    if (socket->generation <= p->connection)
+    if (!socket->path || socket->generation <= p->connection)
         return;
-    p->connection = socket->generation;
-    bool rested = p->answered_ns && mp_time_ns() - p->answered_ns > MP_TIME_S_TO_NS(60);
-    if (rested || (p->path && socket->path != p->path))
-        p->least_ttfb_ms = p->connect_rtt_ms = 0;
+    if (p->path && (socket->path != p->path || mp_time_ns() - p->answered_ns > MP_TIME_S_TO_NS(60)))
+        p->least_ttfb_ms = 0;
     p->path = socket->path;
+    p->connection = socket->generation;
 }
 
 // A multiplexed connection is only as idle as its busiest stream.
@@ -1087,6 +1083,21 @@ static void refresh_handle(struct curl_handle_ref *ref)
         : version == CURL_HTTP_VERSION_2_0               ? 20
         : version == CURL_HTTP_VERSION_3                 ? 30
                                                          : 0;
+    if (ref->kind == CURL_HANDLE_PRIMARY && ref->http_version > 0 && ref->http_version < 30) {
+        long connects = 0, redirects = 0;
+        curl_off_t connected = 0, resolved = 0;
+        curl_easy_getinfo(ref->handle, CURLINFO_NUM_CONNECTS, &connects);
+        curl_easy_getinfo(ref->handle, CURLINFO_REDIRECT_COUNT, &redirects);
+        if (connects > 0 && !redirects &&
+            curl_easy_getinfo(ref->handle, CURLINFO_CONNECT_TIME_T, &connected) == CURLE_OK &&
+            curl_easy_getinfo(ref->handle, CURLINFO_NAMELOOKUP_TIME_T, &resolved) == CURLE_OK &&
+            connected > resolved)
+        {
+            ref->p->connect_rtt_ms = (connected - resolved) / 1000.0;
+        }
+        if (!connects)
+            inherit_preconnect(ref);
+    }
     if (ref->http_version) {
         char *effective = NULL;
         char origin[512];
@@ -1110,27 +1121,10 @@ static void refresh_handle(struct curl_handle_ref *ref)
 #if HAVE_SOCKET_PROBES
             if (socket->tcp && socket->state.rtt_us <= 0)
                 mp_curl_read_tcp(socket->fd, &socket->state);
-            if (!socket->path)
-                sample_sockets(ref->p->ctx);
 #endif
             follow_path(ref->p, socket);
             break;
         }
-    }
-    if (ref->kind == CURL_HANDLE_PRIMARY && ref->http_version > 0 && ref->http_version < 30) {
-        long connects = 0, redirects = 0;
-        curl_off_t connected = 0, resolved = 0;
-        curl_easy_getinfo(ref->handle, CURLINFO_NUM_CONNECTS, &connects);
-        curl_easy_getinfo(ref->handle, CURLINFO_REDIRECT_COUNT, &redirects);
-        if (connects > 0 && !redirects &&
-            curl_easy_getinfo(ref->handle, CURLINFO_CONNECT_TIME_T, &connected) == CURLE_OK &&
-            curl_easy_getinfo(ref->handle, CURLINFO_NAMELOOKUP_TIME_T, &resolved) == CURLE_OK &&
-            connected > resolved)
-        {
-            ref->p->connect_rtt_ms = (connected - resolved) / 1000.0;
-        }
-        if (!connects)
-            inherit_preconnect(ref);
     }
 }
 
@@ -4342,14 +4336,12 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
         *out_tcp_conns = conns;
 }
 
-// The shortest round trip seen, or answer, which holds one. Our own ranges
-// fill the queue of a slow link, and a lost handshake packet costs a second:
-// any other reading takes these for distance.
+// The shortest round trip seen on this path, or answer, which holds one. Our
+// own ranges fill the queue of a slow link, and a lost handshake packet costs a
+// second: any other reading takes these for distance.
 static double shortest_rtt_ms(const struct priv *p)
 {
-    double rtt_ms = p->connect_rtt_ms;
-    if (rtt_ms > 0 && p->least_ttfb_ms > 0)
-        rtt_ms = MPMIN(rtt_ms, p->least_ttfb_ms);
+    double rtt_ms = 0;
 #if HAVE_SOCKET_PROBES
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *socket = &p->ctx->sockets[n];
@@ -4358,7 +4350,8 @@ static double shortest_rtt_ms(const struct priv *p)
             rtt_ms = rtt_ms > 0 ? MPMIN(rtt_ms, delay_ms) : delay_ms;
     }
 #endif
-    return rtt_ms;
+    rtt_ms = rtt_ms > 0 ? rtt_ms : p->connect_rtt_ms;
+    return rtt_ms > 0 && p->least_ttfb_ms > 0 ? MPMIN(rtt_ms, p->least_ttfb_ms) : rtt_ms;
 }
 
 // Size ordinary ranges to the path: each takes a request's round trip, so a

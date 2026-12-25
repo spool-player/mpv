@@ -1691,13 +1691,13 @@ class CurlTransport(unittest.TestCase):
     def test_a_new_address_brings_its_own_distance(self):
         # The address of the film expires, and the next one is much further away.
         with Origin(size=4096) as entry, \
-                Origin(size=12 << 20, latency=.01, per_lane=2 << 20, etag='"v1"') as near, \
-                Origin(size=12 << 20, latency=.15, per_lane=2 << 20, etag='"v1"') as far, \
+                Origin(size=16 << 20, latency=.01, per_lane=2 << 20, etag='"v1"') as near, \
+                Origin(size=16 << 20, latency=.15, per_lane=2 << 20, etag='"v1"') as far, \
                 contextlib.closing(Player(LIBRARY)) as player:
             entry.redirects["/fixture.wav"] = near.url
 
             def expire(path, start):
-                if start >= 2 << 20:
+                if start >= 8 << 20:
                     entry.redirects["/fixture.wav"] = far.url
                     return 403, None
 

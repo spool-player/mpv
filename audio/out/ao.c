@@ -629,9 +629,8 @@ void ao_set_gain(struct ao *ao, float gain)
     for (int n = 0; n < (num_samples); n++)                                     \
         (d)[n] = (d)[n] * (gain)
 
-static void process_plane(struct ao *ao, void *data, int num_samples)
+static void process_plane(struct ao *ao, void *data, int num_samples, float gain)
 {
-    float gain = atomic_load_explicit(&ao->gain, memory_order_relaxed);
     int gi = lrint(256.0 * gain);
     if (gi == 256)
         return;
@@ -656,13 +655,18 @@ static void process_plane(struct ao *ao, void *data, int num_samples)
     }
 }
 
-void ao_post_process_data(struct ao *ao, void **data, int num_samples)
+// Apply the user's volume and the gain of the frame the samples come from.
+void ao_post_process_data(struct ao *ao, void **data, int pos, int num_samples,
+                          float frame_gain)
 {
+    float gain = atomic_load_explicit(&ao->gain, memory_order_relaxed);
+    if (gain) // mute stays silent even if a broken tag makes frame_gain infinite
+        gain *= frame_gain;
     bool planar = af_fmt_is_planar(ao->format);
     int planes = planar ? ao->channels.num : 1;
     int plane_samples = num_samples * (planar ? 1: ao->channels.num);
     for (int n = 0; n < planes; n++)
-        process_plane(ao, data[n], plane_samples);
+        process_plane(ao, (char *)data[n] + pos * ao->sstride, plane_samples, gain);
 }
 
 static int get_conv_type(struct ao_convert_fmt *fmt)

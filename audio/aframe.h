@@ -38,6 +38,7 @@ int mp_aframe_get_rate(struct mp_aframe *frame);
 int mp_aframe_get_size(struct mp_aframe *frame);
 double mp_aframe_get_pts(struct mp_aframe *frame);
 double mp_aframe_get_speed(struct mp_aframe *frame);
+float mp_aframe_get_gain(struct mp_aframe *frame);
 double mp_aframe_get_effective_rate(struct mp_aframe *frame);
 
 bool mp_aframe_set_format(struct mp_aframe *frame, int format);
@@ -46,6 +47,7 @@ bool mp_aframe_set_rate(struct mp_aframe *frame, int rate);
 bool mp_aframe_set_size(struct mp_aframe *frame, int samples);
 void mp_aframe_set_pts(struct mp_aframe *frame, double pts);
 void mp_aframe_set_speed(struct mp_aframe *frame, double factor);
+void mp_aframe_set_gain(struct mp_aframe *frame, float gain);
 void mp_aframe_mul_speed(struct mp_aframe *frame, double factor);
 
 int mp_aframe_get_planes(struct mp_aframe *frame);

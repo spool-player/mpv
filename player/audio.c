@@ -195,13 +195,12 @@ static float compute_replaygain(struct MPContext *mpctx)
     return rgain;
 }
 
+// The user's part of the gain. The file's part travels with its frames.
 float audio_get_gain(struct MPContext *mpctx)
 {
     struct MPOpts *opts = mpctx->opts;
     float gain = MPMAX(opts->softvol_volume / 100.0, 0);
     gain = pow(gain, 3);
-    gain *= compute_replaygain(mpctx);
-    gain *= db_gain(opts->softvol_gain);
     if (opts->softvol_mute)
         gain = 0.0;
     return gain;
@@ -214,8 +213,8 @@ void audio_update_volume(struct MPContext *mpctx)
     if (!ao_c || !ao_c->ao)
         return;
 
-    float gain = audio_get_gain(mpctx);
-    ao_set_gain(ao_c->ao, gain);
+    ao_c->file_gain = compute_replaygain(mpctx) * db_gain(mpctx->opts->softvol_gain);
+    ao_set_gain(ao_c->ao, audio_get_gain(mpctx));
 }
 
 static bool playing_split_audio(struct MPContext *mpctx)
@@ -823,6 +822,7 @@ static void ao_process(struct mp_filter *f)
             return;
         }
 
+        mp_aframe_set_gain(af, ao_c->file_gain);
         mpctx->shown_aframes += samples;
         double real_samplerate = mp_aframe_get_rate(af) / mpctx->audio_speed;
         if (mpctx->video_status != STATUS_EOF)

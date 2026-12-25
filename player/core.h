@@ -199,6 +199,7 @@ struct ao_chain {
     struct mp_filter *queue_filter;
     struct mp_filter *ao_filter;
     double ao_resume_time;
+    float file_gain; // ReplayGain and volume-gain, for the frames of this file
 
     bool out_eof;
     double last_out_pts;

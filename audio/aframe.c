@@ -37,6 +37,7 @@ struct mp_aframe {
     int format;
     double pts;
     double speed;
+    float gain;
 };
 
 struct avframe_opaque {
@@ -70,6 +71,7 @@ struct mp_aframe *mp_aframe_new_ref(struct mp_aframe *frame)
     dst->format = frame->format;
     dst->pts = frame->pts;
     dst->speed = frame->speed;
+    dst->gain = frame->gain;
 
     if (mp_aframe_is_allocated(frame)) {
         if (av_frame_ref(dst->av_frame, frame->av_frame) < 0)
@@ -90,6 +92,7 @@ void mp_aframe_reset(struct mp_aframe *frame)
     frame->format = 0;
     frame->pts = MP_NOPTS_VALUE;
     frame->speed = 1.0;
+    frame->gain = 1.0;
 }
 
 // Remove all actual audio data and leave only the metadata.
@@ -219,6 +222,7 @@ void mp_aframe_copy_attributes(struct mp_aframe *dst, struct mp_aframe *src)
 {
     dst->pts = src->pts;
     dst->speed = src->speed;
+    dst->gain = src->gain;
 
     int rate = dst->av_frame->sample_rate;
 
@@ -291,6 +295,17 @@ int mp_aframe_get_rate(struct mp_aframe *frame)
 int mp_aframe_get_size(struct mp_aframe *frame)
 {
     return frame->av_frame->nb_samples;
+}
+
+// Gain of the file the samples come from. The AO applies it when it plays them.
+float mp_aframe_get_gain(struct mp_aframe *frame)
+{
+    return frame->gain;
+}
+
+void mp_aframe_set_gain(struct mp_aframe *frame, float gain)
+{
+    frame->gain = gain;
 }
 
 double mp_aframe_get_pts(struct mp_aframe *frame)

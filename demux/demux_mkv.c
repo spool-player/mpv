@@ -1519,6 +1519,25 @@ static int read_deferred_element(struct demuxer *demuxer,
     return read_header_element(demuxer, elem->id, elem->pos);
 }
 
+static struct demux_byte_point get_cue(void *ctx, int n)
+{
+    mkv_demuxer_t *mkv_d = ctx;
+    mkv_index_t *index = &mkv_d->indexes[n];
+    return (struct demux_byte_point){
+        .pts = index->timecode * mkv_d->tc_scale / 1e9,
+        .pos = index->filepos,
+    };
+}
+
+// Not the index made while reading, which ends where reading is.
+static void publish_cues(demuxer_t *demuxer)
+{
+    mkv_demuxer_t *mkv_d = demuxer->priv;
+
+    if (mkv_d->index_complete)
+        demux_set_byte_profile(demuxer, mkv_d->num_indexes, get_cue, mkv_d);
+}
+
 static void read_deferred_cues(demuxer_t *demuxer)
 {
     mkv_demuxer_t *mkv_d = demuxer->priv;
@@ -1532,6 +1551,7 @@ static void read_deferred_cues(demuxer_t *demuxer)
         if (elem->id == MATROSKA_ID_CUES)
             read_deferred_element(demuxer, elem);
     }
+    publish_cues(demuxer);
 }
 
 static void add_coverart(struct demuxer *demuxer)
@@ -2620,6 +2640,7 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
         probe_last_timestamp(demuxer, start_pos);
     probe_x264_garbage(demuxer);
     probe_if_image(demuxer);
+    publish_cues(demuxer);
 
     return 0;
 }

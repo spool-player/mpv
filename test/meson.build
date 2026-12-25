@@ -249,6 +249,9 @@ if get_option('libmpv')
             test('curl-transport', python,
                  args: [files('curl_transport.py'), '--libmpv', mpvlib.full_path()],
                  depends: mpvlib, env: transport_env, suite: 'libmpv', timeout: 600)
+            test('byte-profile', python,
+                 args: [files('byte_profile.py'), '--libmpv', mpvlib.full_path()],
+                 depends: mpvlib, env: transport_env, suite: 'libmpv', timeout: 120)
         endif
     endif
 endif

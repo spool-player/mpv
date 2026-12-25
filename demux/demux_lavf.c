@@ -1463,6 +1463,45 @@ static void detect_dovi_split_streams(demuxer_t *demuxer)
     }
 }
 
+static struct demux_byte_point get_index_entry(void *ctx, int n)
+{
+    AVStream *st = ctx;
+    const AVIndexEntry *e = avformat_index_get_entry(st, n);
+    if (!e || e->timestamp == AV_NOPTS_VALUE)
+        return (struct demux_byte_point){.pts = MP_NOPTS_VALUE};
+    return (struct demux_byte_point){
+        .pts = e->timestamp * av_q2d(st->time_base),
+        .pos = e->pos,
+    };
+}
+
+// MP4 and AVI, for example, have read the index of the whole file by now. What
+// ends early is only of the packets that were read for probing.
+static void publish_index(demuxer_t *demuxer)
+{
+    lavf_priv_t *priv = demuxer->priv;
+
+    AVStream *best = NULL;
+    for (int n = 0; n < priv->avfc->nb_streams; n++) {
+        AVStream *st = priv->avfc->streams[n];
+        if (st->disposition & AV_DISPOSITION_ATTACHED_PIC)
+            continue;
+        if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            best = st;
+            break;
+        }
+        if (!best && st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
+            best = st;
+    }
+    int num = best ? avformat_index_get_entries_count(best) : 0;
+    if (num < 1)
+        return;
+    double end = get_index_entry(best, num - 1).pts;
+    if (end != MP_NOPTS_VALUE &&
+        end - demuxer->start_time >= demuxer->duration * 0.9)
+        demux_set_byte_profile(demuxer, num, get_index_entry, best);
+}
+
 static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
 {
     AVFormatContext *avfc = NULL;
@@ -1727,6 +1766,8 @@ static int demux_open_lavf(demuxer_t *demuxer, enum demux_check check)
                 "expect seeking and buffering estimation to be generally\n"
                 "broken as well.\n");
     }
+
+    publish_index(demuxer);
 
     if (demuxer->fully_read) {
         demux_close_stream(demuxer);

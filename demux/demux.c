@@ -281,6 +281,8 @@ struct demux_internal {
 
     // Transient state.
     double duration;
+    struct demux_byte_point *byte_profile;
+    int num_byte_profile;
     // Cached state.
     int64_t stream_size;
     int64_t last_speed_query;
@@ -3406,6 +3408,59 @@ void demux_set_duration(demuxer_t *demuxer, double duration)
     in->highest_av_pts = MP_NOPTS_VALUE;
     in->events |= DEMUX_EVENT_DURATION;
     mp_mutex_unlock(&in->lock);
+}
+
+// Called by demuxer implementations once they have the index of the whole file.
+// get() returns the entries in the order of time, those without a use as
+// MP_NOPTS_VALUE. This keeps up to MAX_BYTE_PROFILE of them, evenly spread.
+void demux_set_byte_profile(demuxer_t *demuxer, int num,
+                            struct demux_byte_point (*get)(void *ctx, int n),
+                            void *ctx)
+{
+    struct demux_internal *in = demuxer->in;
+    mp_assert(demuxer == in->d_thread);
+
+    if (demuxer->duration <= 0)
+        return;
+
+    struct demux_byte_point *points =
+        talloc_array(NULL, struct demux_byte_point, MAX_BYTE_PROFILE);
+    int count = 0;
+    double step = demuxer->duration / (MAX_BYTE_PROFILE - 1);
+    for (int n = 0; n < num && count < MAX_BYTE_PROFILE; n++) {
+        struct demux_byte_point p = get(ctx, n);
+        if (p.pts == MP_NOPTS_VALUE)
+            continue;
+        // Entries of one Matroska cluster have the same position.
+        if (count && (p.pts < points[count - 1].pts + step ||
+                      p.pos <= points[count - 1].pos))
+            continue;
+        points[count++] = p;
+    }
+
+    mp_mutex_lock(&in->lock);
+    talloc_free(in->byte_profile);
+    in->byte_profile = talloc_steal(in, points);
+    in->num_byte_profile = count > 1 ? count : 0; // one says nothing
+    in->events |= DEMUX_EVENT_BYTE_PROFILE;
+    mp_mutex_unlock(&in->lock);
+}
+
+// Returns a copy with playback times, or NULL without an index.
+struct demux_byte_point *demux_get_byte_profile(demuxer_t *demuxer, int *num)
+{
+    struct demux_internal *in = demuxer->in;
+    mp_assert(demuxer == in->d_user);
+
+    mp_mutex_lock(&in->lock);
+    *num = in->num_byte_profile;
+    struct demux_byte_point *points = NULL;
+    if (*num)
+        points = talloc_memdup(NULL, in->byte_profile, *num * sizeof(points[0]));
+    for (int n = 0; n < *num; n++)
+        points[n].pts = MP_ADD_PTS(points[n].pts, in->ts_offset);
+    mp_mutex_unlock(&in->lock);
+    return points;
 }
 
 // Tell the cache whether interactive disc navigation is active.

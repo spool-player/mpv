@@ -2964,6 +2964,30 @@ Property list
     Whether the demuxer is idle, which means that the demuxer cache is filled
     to the requested amount, and is currently not reading more data.
 
+``demuxer-byte-profile``
+    Where in the file the film is at which time, from the index of the file. A
+    player can tell from it that a scene ahead needs more than the average
+    bitrate. It has at most 512 entries, spread evenly over the whole duration
+    and ordered by time.
+
+    It is unavailable while no index of the whole file has been read. For most
+    MP4 and AVI files that is done on opening. If a Matroska file has nothing
+    but its index at the end, the index is read by the first seek that is not
+    satisfied by the cache, or by starting later than at the beginning; the
+    property changes at that time. Transport streams and MP4 files with a
+    segment index, for example, have none.
+
+    When querying the property with the client API using ``MPV_FORMAT_NODE``,
+    or with Lua ``mp.get_property_native``, this will return a mpv_node with
+    the following contents:
+
+    ::
+
+        MPV_FORMAT_NODE_ARRAY
+            MPV_FORMAT_NODE_MAP (for each entry)
+                "time"  MPV_FORMAT_DOUBLE (playback time, as in ``time-pos``)
+                "pos"   MPV_FORMAT_INT64 (byte offset in the file)
+
 ``demuxer-cache-state``
     Each entry in ``seekable-ranges`` represents a region in the demuxer cache
     that can be seeked to, with a ``start`` and ``end`` fields containing the

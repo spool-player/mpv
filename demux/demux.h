@@ -65,6 +65,14 @@ struct demux_reader_state {
     struct demux_seek_range seek_ranges[MAX_SEEK_RANGES];
 };
 
+// Where in the file the film is at a time.
+struct demux_byte_point {
+    double pts;
+    int64_t pos;
+};
+
+#define MAX_BYTE_PROFILE 512
+
 extern const struct m_sub_options demux_conf;
 
 struct demux_opts {
@@ -128,6 +136,7 @@ enum demux_event {
     DEMUX_EVENT_DURATION = 1 << 3,  // duration updated
     DEMUX_EVENT_LISTS = 1 << 4,     // chapters / editions list changed
     DEMUX_EVENT_CODEC = 1 << 5,     // codec params of a stream replaced
+    DEMUX_EVENT_BYTE_PROFILE = 1 << 6, // demux_get_byte_profile() returns more
     DEMUX_EVENT_ALL = 0xFFFF,
 };
 
@@ -384,6 +393,10 @@ void demux_close_stream(struct demuxer *demuxer);
 void demux_metadata_changed(demuxer_t *demuxer);
 void demux_set_duration(demuxer_t *demuxer, double duration);
 void demux_set_nav_active(demuxer_t *demuxer, bool active);
+void demux_set_byte_profile(demuxer_t *demuxer, int num,
+                            struct demux_byte_point (*get)(void *ctx, int n),
+                            void *ctx);
+struct demux_byte_point *demux_get_byte_profile(demuxer_t *demuxer, int *num);
 void demux_lists_changed(demuxer_t *demuxer);
 void demux_update(demuxer_t *demuxer, double playback_pts);
 

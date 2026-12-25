@@ -1736,6 +1736,32 @@ static int mp_property_demuxer_cache_state(void *ctx, struct m_property *prop,
     return M_PROPERTY_OK;
 }
 
+static int get_byte_profile_entry(int item, int action, void *arg, void *ctx)
+{
+    struct demux_byte_point *point = &((struct demux_byte_point *)ctx)[item];
+    struct m_sub_property props[] = {
+        {"time",        SUB_PROP_DOUBLE(point->pts)},
+        {"pos",         SUB_PROP_INT64(point->pos)},
+        {0}
+    };
+    return m_property_read_sub(props, action, arg);
+}
+
+static int mp_property_demuxer_byte_profile(void *ctx, struct m_property *prop,
+                                            int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    if (!mpctx->demuxer)
+        return M_PROPERTY_UNAVAILABLE;
+
+    int num = 0;
+    struct demux_byte_point *points = demux_get_byte_profile(mpctx->demuxer, &num);
+    int r = num ? m_property_read_list(action, arg, num, get_byte_profile_entry, points)
+                : M_PROPERTY_UNAVAILABLE;
+    talloc_free(points);
+    return r;
+}
+
 #if HAVE_LIBCURL
 static int mp_property_curl_transport_capabilities(void *ctx, struct m_property *prop,
                                                   int action, void *arg)
@@ -5366,6 +5392,7 @@ static const struct m_property mp_properties_base[] = {
     {"demuxer-cache-idle", mp_property_demuxer_cache_idle},
     {"demuxer-start-time", mp_property_demuxer_start_time},
     {"demuxer-cache-state", mp_property_demuxer_cache_state},
+    {"demuxer-byte-profile", mp_property_demuxer_byte_profile},
 #if HAVE_LIBCURL
     {"curl-transport-metrics", mp_property_curl_transport_metrics},
     {"curl-link-readings", mp_property_curl_link_readings},

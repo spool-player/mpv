@@ -1688,6 +1688,26 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual({end - start for start, end in origin.requests if start > 256 << 10}
                              - {len(origin.payload) % (64 << 10)}, {64 << 10})
 
+    def test_a_new_address_brings_its_own_distance(self):
+        # The address of the film expires, and the next one is much further away.
+        with Origin(size=4096) as entry, \
+                Origin(size=12 << 20, latency=.01, per_lane=2 << 20, etag='"v1"') as near, \
+                Origin(size=12 << 20, latency=.15, per_lane=2 << 20, etag='"v1"') as far, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            entry.redirects["/fixture.wav"] = near.url
+
+            def expire(path, start):
+                if start >= 2 << 20:
+                    entry.redirects["/fixture.wav"] = far.url
+                    return 403, None
+
+            near.reject = expire
+            player.configure(1, max_requests=4, fixed_requests=4)
+            player.play(entry.url)
+            # Opening an address asks for 256 KiB.
+            self.assertEqual({end - start for start, end in near.requests if start > 256 << 10}, {64 << 10})
+            self.assertGreater(max(end - start for start, end in far.requests[1:]), 64 << 10)
+
     def test_socket_and_host_probes_match_the_kernel(self):
         # RTT comes from the kernel's TCP state, not request timing, and host
         # receive ceilings and AES support are what the system reports.

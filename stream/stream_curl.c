@@ -4336,9 +4336,9 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
         *out_tcp_conns = conns;
 }
 
-// The shortest round trip seen on this path, or answer, which holds one. Our
-// own ranges fill the queue of a slow link, and a lost handshake packet costs a
-// second: any other reading takes these for distance.
+// The shortest round trip seen on this path, once it is known, or answer, which
+// holds one. Our own ranges fill the queue of a slow link, and a lost handshake
+// packet costs a second: any other reading takes these for distance.
 static double shortest_rtt_ms(const struct priv *p)
 {
     double rtt_ms = 0;
@@ -4346,7 +4346,7 @@ static double shortest_rtt_ms(const struct priv *p)
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *socket = &p->ctx->sockets[n];
         double delay_ms = socket->state.link.base_delay_us / 1000.0;
-        if (socket->fd != CURL_SOCKET_BAD && socket->path == p->path && delay_ms > 0)
+        if (socket->fd != CURL_SOCKET_BAD && (!p->path || socket->path == p->path) && delay_ms > 0)
             rtt_ms = rtt_ms > 0 ? MPMIN(rtt_ms, delay_ms) : delay_ms;
     }
 #endif

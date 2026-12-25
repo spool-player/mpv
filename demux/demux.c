@@ -1310,6 +1310,7 @@ void demux_set_readahead(struct demuxer *demuxer, enum demux_readahead mode)
     struct demux_internal *in = demuxer->in;
     mp_mutex_lock(&in->lock);
     in->readahead = mode;
+    atomic_store(&in->global->hold_readahead, mode == DEMUX_PLAYING);
     in->hyst_active = false;
     if (mode == DEMUX_NORMAL && in->held_packet) {
         struct demux_packet *pkt = talloc_steal(NULL, in->held_packet);

@@ -4928,6 +4928,10 @@ static void fill_dynamic(struct priv *p)
     int room = p->num_ranges - p->range_count;
     uint64_t unread = p->ordered_pos - p->queue_pos;
     mp_mutex_unlock(&p->mtx);
+    // Avoid filling the old ring while its replacement needs the link.
+    // Finish outstanding ranges and still service actual reader demand.
+    if (unread && atomic_load(&p->global->hold_readahead))
+        return;
     int wanted = p->selected_requests - scheduled;
     if (!p->retry.pending && wanted > 0 && room < wanted && unread >= p->segment_size) {
         begin_ring_wait(p, mp_time_ns());

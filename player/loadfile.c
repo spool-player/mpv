@@ -1393,6 +1393,7 @@ static void start_open(struct MPContext *mpctx, char *url, int url_flags, bool f
         // opener the next file's options without publishing them to it.
         struct mpv_global *g = mpctx->open_global = talloc(NULL, struct mpv_global);
         *g = *mpctx->global;
+        atomic_store(&g->hold_readahead, false);
         struct m_config *cfg = m_config_new(g, mpctx->log, &mp_opt_root);
         cfg->global = g;
         g->config = cfg->shadow;
@@ -2265,6 +2266,7 @@ terminate_playback:
     mpctx->playback_initialized = false;
 
     uninit_demuxer(mpctx);
+    atomic_store(&mpctx->global->hold_readahead, false);
 
     // Possibly stop ongoing async commands.
     mp_abort_playback_async(mpctx);

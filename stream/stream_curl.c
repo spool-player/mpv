@@ -559,6 +559,7 @@ struct priv {
     int64_t stream_id;
     size_t segment_size;
     double ttfb_ms;
+    double least_ttfb_ms;
     double connect_rtt_ms;
     bool preconnect_inherited;
     int64_t primary_response_ns;
@@ -1239,6 +1240,7 @@ static void end_measurement(struct curl_handle_ref *ref, bool succeeded)
             double latency = MP_TIME_NS_TO_S(
                 ref->first_byte_ns - ref->started_ns) * 1000;
             p->ttfb_ms = p->ttfb_ms > 0 ? p->ttfb_ms * 0.75 + latency * 0.25 : latency;
+            p->least_ttfb_ms = p->least_ttfb_ms > 0 ? MPMIN(p->least_ttfb_ms, latency) : latency;
             if (ctx->stream_id == p->stream_id)
                 ctx->ttfb_ms = p->ttfb_ms;
         }
@@ -4317,6 +4319,22 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
         *out_tcp_conns = conns;
 }
 
+// The shortest round trip seen. Our own ranges fill the queue of a slow link,
+// and then every other reading takes that wait for distance.
+static double shortest_rtt_ms(const struct priv *p)
+{
+    double rtt_ms = p->connect_rtt_ms;
+#if HAVE_SOCKET_PROBES
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        const struct curl_socket_info *socket = &p->ctx->sockets[n];
+        double delay_ms = socket->state.link.base_delay_us / 1000.0;
+        if (socket->fd != CURL_SOCKET_BAD && socket->tcp && delay_ms > 0)
+            rtt_ms = rtt_ms > 0 ? MPMIN(rtt_ms, delay_ms) : delay_ms;
+    }
+#endif
+    return rtt_ms;
+}
+
 // Size ordinary ranges to the path: each takes a request's round trip, so a
 // range should carry about eight round trips of a lane's measured rate. On a long,
 // fast path a fixed 512 KiB range spends most of its time waiting for the
@@ -4328,9 +4346,8 @@ static void size_ranges(struct priv *p)
     if (p->control_phase || p->transitioning || p->opts->max_request_size <= 0 || p->paused)
         return;
     int lanes = MPCLAMP(p->selected_requests, 1, 16);
-    double tcp_rtt_ms = -1;
-    inspect_tcp_sockets(p, &tcp_rtt_ms, NULL, NULL);
-    double path_rtt_ms = mp_curl_path_rtt_ms(tcp_rtt_ms, p->connect_rtt_ms, 0);
+    double path_rtt_ms = shortest_rtt_ms(p);
+    double ttfb_ms = p->least_ttfb_ms > 0 ? p->least_ttfb_ms : p->ttfb_ms;
     // Grow early during startup or from provisional capacity only on a
     // measured long path, or on a near origin whose response delay every
     // range pays. Otherwise high TTFB on a short path can reflect server
@@ -4339,7 +4356,7 @@ static void size_ranges(struct priv *p)
     bool provisional = real_high_rtt || p->slow_origin;
     if (p->startup && !provisional)
         return;
-    double rtt = (real_high_rtt ? path_rtt_ms : MPMAX(p->ttfb_ms, 0.0)) / 1000.0;
+    double rtt = (real_high_rtt ? path_rtt_ms : MPMAX(ttfb_ms, 0.0)) / 1000.0;
     double capacity = p->controller.counts[lanes - 1].capacity;
     if (provisional) {
         if (!(capacity > 0) && p->ctx->capacity > 0)
@@ -4363,7 +4380,7 @@ static void size_ranges(struct priv *p)
         size *= 2;
     if (size >= p->segment_size * 2) {
         MP_VERBOSE(p, "range size %zu -> %" PRIu64 " (rtt %.0f ms, ttfb %.0f ms)\n",
-                   p->segment_size, size, path_rtt_ms, p->ttfb_ms);
+                   p->segment_size, size, path_rtt_ms, ttfb_ms);
         p->segment_size = size;
     }
 }

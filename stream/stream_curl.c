@@ -4393,11 +4393,13 @@ static void size_ranges(struct priv *p)
     bool provisional = real_high_rtt || p->slow_origin;
     if (p->startup && !provisional)
         return;
-    // A full link holds back every answer, which the kernel's round trip shows.
-    // What is left is the server's, or a proxy's that has to fetch the range.
+    // A full link holds back every answer, and by as much the kernel's round trip
+    // is above its shortest. The rest is the way, and a server or proxy that has
+    // to fetch the range.
     double queued_ms = 0;
     if (!provisional)
         inspect_tcp_sockets(p, &queued_ms, NULL, NULL);
+    queued_ms = MPMAX(queued_ms - path_rtt_ms, 0);
     // Another stream on the same link can hold back even the first answer.
     double rtt = (real_high_rtt ? path_rtt_ms : MPCLAMP(ttfb_ms - queued_ms, 0.0, 300.0)) / 1000.0;
     double capacity = p->controller.counts[lanes - 1].capacity;

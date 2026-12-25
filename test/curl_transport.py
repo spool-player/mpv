@@ -1759,6 +1759,27 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(set(sizes[:48]), {64 << 10})
             self.assertGreaterEqual(max(sizes[-16:]), 256 << 10)
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_slow_server_counts_behind_a_long_way(self):
+        # A proxy 90 ms away takes 95 ms more for what it has to fetch. None of
+        # that is our own queue, and four ranges of 64 KiB carry 11 Mbit/s at most.
+        if "CURL_TRANSPORT_FAR" not in os.environ:
+            shell = 'ip link set lo up && tc qdisc add dev lo root netem delay 45ms || exit 77; exec "$@"'
+            inside = subprocess.run(
+                ["unshare", "--user", "--map-root-user", "--net", "sh", "-c", shell, "sh", sys.executable,
+                 __file__, "--libmpv", LIBRARY, self.id().split(".", 1)[1]],
+                env=os.environ | {"CURL_TRANSPORT_FAR": "1"}, capture_output=True, text=True, timeout=120)
+            if inside.returncode == 77 or "unshare" in inside.stderr:
+                self.skipTest("no private network here")
+            self.assertEqual(inside.returncode, 0, inside.stderr)
+            return
+        with Origin(size=16 << 20, latency=.095, per_lane=8 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            player.configure(1, max_requests=4, fixed_requests=4,
+                             primary_origin=origin.url.rsplit("/", 1)[0])
+            player.play(origin.url)
+            self.assertGreater(max(end - start for start, end in origin.requests[-16:]), 64 << 10)
+
     def test_socket_and_host_probes_match_the_kernel(self):
         # RTT comes from the kernel's TCP state, not request timing, and host
         # receive ceilings and AES support are what the system reports.

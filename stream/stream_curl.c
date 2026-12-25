@@ -4319,11 +4319,14 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
         *out_tcp_conns = conns;
 }
 
-// The shortest round trip seen. Our own ranges fill the queue of a slow link,
-// and then every other reading takes that wait for distance.
+// The shortest round trip seen, or answer, which holds one. Our own ranges
+// fill the queue of a slow link, and a lost handshake packet costs a second:
+// any other reading takes these for distance.
 static double shortest_rtt_ms(const struct priv *p)
 {
     double rtt_ms = p->connect_rtt_ms;
+    if (rtt_ms > 0 && p->least_ttfb_ms > 0)
+        rtt_ms = MPMIN(rtt_ms, p->least_ttfb_ms);
 #if HAVE_SOCKET_PROBES
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *socket = &p->ctx->sockets[n];
@@ -4356,7 +4359,8 @@ static void size_ranges(struct priv *p)
     bool provisional = real_high_rtt || p->slow_origin;
     if (p->startup && !provisional)
         return;
-    double rtt = (real_high_rtt ? path_rtt_ms : MPMAX(ttfb_ms, 0.0)) / 1000.0;
+    // Another stream on the same link can hold back even the first answer.
+    double rtt = (real_high_rtt ? path_rtt_ms : MPCLAMP(ttfb_ms, 0.0, 300.0)) / 1000.0;
     double capacity = p->controller.counts[lanes - 1].capacity;
     if (provisional) {
         if (!(capacity > 0) && p->ctx->capacity > 0)

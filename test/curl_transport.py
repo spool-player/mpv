@@ -1674,6 +1674,18 @@ class CurlTransport(unittest.TestCase):
             start, end = origin.requests[1]
             self.assertEqual(end - start, 256 << 10)
 
+    def test_a_full_link_is_not_a_long_path(self):
+        # Eight requests share 600 KiB/s, so each answer waits for the others.
+        # Larger ranges would only make that wait longer, and the piece that
+        # playback needs next would come with an eighth of the link.
+        with Origin(size=6 << 20, latency=.01, per_lane=0, shared=600 << 10) as origin, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            player.configure(1, max_requests=8, fixed_requests=8,
+                             primary_origin=origin.url.rsplit("/", 1)[0])
+            result = player.play(origin.url)
+            self.assertGreater(result["metrics"]["ttfb-ms"], 200)
+            self.assertLessEqual(max(end - start for start, end in origin.requests[1:]), 128 << 10)
+
     def test_socket_and_host_probes_match_the_kernel(self):
         # RTT comes from the kernel's TCP state, not request timing, and host
         # receive ceilings and AES support are what the system reports.

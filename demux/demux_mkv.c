@@ -1524,7 +1524,7 @@ static struct demux_byte_point get_cue(void *ctx, int n)
     mkv_demuxer_t *mkv_d = ctx;
     mkv_index_t *index = &mkv_d->indexes[n];
     return (struct demux_byte_point){
-        .pts = index->timecode * mkv_d->tc_scale / 1e9,
+        .pts = (double)index->timecode * mkv_d->tc_scale / 1e9,
         .pos = index->filepos,
     };
 }

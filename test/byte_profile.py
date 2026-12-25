@@ -37,6 +37,51 @@ def generate(path, *options):
         check=True, timeout=120)
 
 
+def element(name, data):
+    return name + (0x01 << 56 | len(data)).to_bytes(8, "big") + data
+
+
+def spoil_cues(path):
+    """Mix up the cues, which end the file, and add some that cannot be true."""
+    whole = path.read_bytes()
+    start = whole.rindex(bytes.fromhex("1c53bb6b"))
+
+    def read(at):
+        """The id of the element at `at`, and where its data starts and ends."""
+        name = whole[at] if whole[at] != 0x1C else 0x1C53BB6B
+        at += 1 if name < 0x100 else 4
+        length = 9 - whole[at].bit_length()
+        size = int.from_bytes(whole[at:at + length], "big") & ((1 << 7 * length) - 1)
+        return name, at + length, at + length + size
+
+    def children(at, end):
+        while at < end:
+            name, data, after = read(at)
+            yield name, data, after
+            at = after
+
+    cues = []
+    for name, data, end in children(*read(start)[1:]):
+        if name != 0xBB:
+            continue
+        fields = dict((name, (a, b)) for name, a, b in children(data, end))
+        where = dict((name, (a, b)) for name, a, b in children(*fields[0xB7]))
+        cues.append([int.from_bytes(whole[slice(*at)], "big") for at in (fields[0xB3], where[0xF1])])
+    assert len(cues) >= 30
+    cues = cues[1::2] + cues[::2]
+    # Beyond the end of the film and of the file, and a position below zero.
+    cues[5:5] = [[300_000, 1 << 40], [20_500, 1 << 40], [30_500, 1 << 63 | 1]]
+
+    def number(value):
+        return value.to_bytes(8, "big")
+
+    spoiled = b"".join(
+        element(b"\xbb", element(b"\xb3", number(time)) + element(
+            b"\xb7", element(b"\xf7", b"\x01") + element(b"\xf1", number(pos))))
+        for time, pos in cues)
+    path.write_bytes(whole[:start] + element(bytes.fromhex("1c53bb6b"), spoiled))
+
+
 def packets(path):
     """Time and position of each video packet in the file; the first is at 0."""
     out = subprocess.run(
@@ -131,12 +176,13 @@ def main():
                 print(f"{name}: none")
 
             # Cues at the end of the file wait for the first seek.
-            name = "cues-last.mkv"
-            generate(root / name)
-            load(player, root / name)
-            assert profile(player) is None, f"{name}: nothing has read the cues yet"
-            player.command("seek", 45, "absolute")
-            check(player, root / name)
+            for name, spoil in {"cues-last.mkv": lambda path: None, "wrong-cues.mkv": spoil_cues}.items():
+                generate(root / name)
+                spoil(root / name)
+                load(player, root / name)
+                assert profile(player) is None, f"{name}: nothing has read the cues yet"
+                player.command("seek", 45, "absolute")
+                check(player, root / name)
 
             # Half a download ends before its cues. What was read is no index.
             whole = (root / name).read_bytes()

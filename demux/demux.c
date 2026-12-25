@@ -3411,8 +3411,9 @@ void demux_set_duration(demuxer_t *demuxer, double duration)
 }
 
 // Called by demuxer implementations once they have the index of the whole file.
-// get() returns the entries in the order of time, those without a use as
-// MP_NOPTS_VALUE. This keeps up to MAX_BYTE_PROFILE of them, evenly spread.
+// The file may say anything there, in any order. This keeps the earliest entry
+// in each of MAX_BYTE_PROFILE equal parts of the film, as long as both the time
+// and the position go up.
 void demux_set_byte_profile(demuxer_t *demuxer, int num,
                             struct demux_byte_point (*get)(void *ctx, int n),
                             void *ctx)
@@ -3420,22 +3421,34 @@ void demux_set_byte_profile(demuxer_t *demuxer, int num,
     struct demux_internal *in = demuxer->in;
     mp_assert(demuxer == in->d_thread);
 
-    if (demuxer->duration <= 0)
+    double step = demuxer->duration / MAX_BYTE_PROFILE;
+    if (!(step > 0) || !isfinite(step))
         return;
 
+    int64_t size = demuxer->stream ? stream_get_size(demuxer->stream) : -1;
     struct demux_byte_point *points =
         talloc_array(NULL, struct demux_byte_point, MAX_BYTE_PROFILE);
-    int count = 0;
-    double step = demuxer->duration / (MAX_BYTE_PROFILE - 1);
-    for (int n = 0; n < num && count < MAX_BYTE_PROFILE; n++) {
+    for (int n = 0; n < MAX_BYTE_PROFILE; n++)
+        points[n].pos = -1;
+    for (int n = 0; n < num; n++) {
         struct demux_byte_point p = get(ctx, n);
-        if (p.pts == MP_NOPTS_VALUE)
+        if (p.pts == MP_NOPTS_VALUE || !isfinite(p.pts) || p.pos < 0 ||
+            (size >= 0 && p.pos > size))
             continue;
+        double part = (p.pts - demuxer->start_time) / step;
+        if (part > MAX_BYTE_PROFILE)
+            continue;
+        struct demux_byte_point *slot =
+            &points[(int)MPCLAMP(part, 0, MAX_BYTE_PROFILE - 1)];
+        if (slot->pos < 0 || p.pts < slot->pts)
+            *slot = p;
+    }
+    int count = 0;
+    for (int n = 0; n < MAX_BYTE_PROFILE; n++) {
         // Entries of one Matroska cluster have the same position.
-        if (count && (p.pts < points[count - 1].pts + step ||
-                      p.pos <= points[count - 1].pos))
-            continue;
-        points[count++] = p;
+        if (points[n].pos >= 0 &&
+            (!count || points[n].pos > points[count - 1].pos))
+            points[count++] = points[n];
     }
 
     mp_mutex_lock(&in->lock);

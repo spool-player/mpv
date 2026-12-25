@@ -1009,6 +1009,12 @@ static int protocol_index(int version)
 
 static void inherit_preconnect(struct curl_handle_ref *ref);
 
+// A connection gets its path number within half a second. Until then it counts.
+static bool elsewhere(const struct priv *p, const struct curl_socket_info *socket)
+{
+    return p->path && socket->path && socket->path != p->path;
+}
+
 // What was shortest on another path says nothing about this one. After a rest
 // a new connection may come from another place, even between the same addresses.
 static void follow_path(struct priv *p, const struct curl_socket_info *socket)
@@ -1256,7 +1262,7 @@ static void end_measurement(struct curl_handle_ref *ref, bool succeeded)
             double latency = MP_TIME_NS_TO_S(
                 ref->first_byte_ns - ref->started_ns) * 1000;
             p->ttfb_ms = p->ttfb_ms > 0 ? p->ttfb_ms * 0.75 + latency * 0.25 : latency;
-            if (!ref->socket || ref->socket->path == p->path)
+            if (!ref->socket || !elsewhere(p, ref->socket))
                 p->least_ttfb_ms = p->least_ttfb_ms > 0 ? MPMIN(p->least_ttfb_ms, latency) : latency;
             if (ctx->stream_id == p->stream_id)
                 ctx->ttfb_ms = p->ttfb_ms;
@@ -4336,9 +4342,9 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
         *out_tcp_conns = conns;
 }
 
-// The shortest round trip seen on this path, once it is known, or answer, which
-// holds one. Our own ranges fill the queue of a slow link, and a lost handshake
-// packet costs a second: any other reading takes these for distance.
+// The shortest round trip seen on this path, or answer, which holds one. Our
+// own ranges fill the queue of a slow link, and a lost handshake packet costs a
+// second: any other reading takes these for distance.
 static double shortest_rtt_ms(const struct priv *p)
 {
     double rtt_ms = 0;
@@ -4346,7 +4352,7 @@ static double shortest_rtt_ms(const struct priv *p)
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *socket = &p->ctx->sockets[n];
         double delay_ms = socket->state.link.base_delay_us / 1000.0;
-        if (socket->fd != CURL_SOCKET_BAD && (!p->path || socket->path == p->path) && delay_ms > 0)
+        if (socket->fd != CURL_SOCKET_BAD && !elsewhere(p, socket) && delay_ms > 0)
             rtt_ms = rtt_ms > 0 ? MPMIN(rtt_ms, delay_ms) : delay_ms;
     }
 #endif

@@ -595,6 +595,20 @@ class Origin:
         self.server.server_close()
         self.thread.join()
 
+    @contextlib.contextmanager
+    def full_queue(self):
+        # Nobody is let in, and one already waits.
+        go_on, accept = threading.Event(), self.server.get_request
+        self.server.get_request = lambda: go_on.wait() and accept()
+        self.server.socket.listen(0)
+        try:
+            with socket.create_connection(self.server.server_address):
+                yield
+        finally:
+            self.server.socket.listen(5)
+            self.server.get_request = accept
+            go_on.set()
+
     @property
     def url(self):
         scheme = "https" if self.tls else "http"
@@ -1687,6 +1701,26 @@ class CurlTransport(unittest.TestCase):
             # Opening and seeking ask for 256 KiB, which here is at the start.
             self.assertEqual({end - start for start, end in origin.requests if start > 256 << 10}
                              - {len(origin.payload) % (64 << 10)}, {64 << 10})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux drops who finds the queue full")
+    def test_a_lost_handshake_is_not_a_long_path(self):
+        # The film starts in its middle, so the first answer is cut off. The next
+        # connection loses its first packet, which is sent again after a second.
+        with Origin(size=8 << 20, latency=1.5, per_lane=1 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, demuxer="rawaudio")) as player:
+            player.configure(1, max_requests=8, fixed_requests=8, delivery_bitrate=8000000,
+                             primary_origin=origin.url.rsplit("/", 1)[0])
+            player.command("loadfile", origin.url, "replace", "0", "start=30")
+            time.sleep(1.2)
+            origin.latency = .01
+            with origin.full_queue():
+                time.sleep(.8)
+                self.assertEqual(len(origin.requests), 1)
+            time.sleep(2)
+            # Opening and seeking ask for 256 KiB.
+            after = [end - start for start, end in origin.requests[2:]]
+            self.assertGreater(len(after), 8)
+            self.assertEqual(max(after), 64 << 10)
 
     def test_a_new_address_brings_its_own_distance(self):
         # The address of the film expires, and the next one is much further away.

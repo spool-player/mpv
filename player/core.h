@@ -84,7 +84,6 @@ enum seek_precision {
 enum seek_flags {
     MPSEEK_FLAG_DELAY = 1 << 0, // give player chance to coalesce multiple seeks
     MPSEEK_FLAG_NOFLUSH = 1 << 1, // keeping remaining data for seamless loops
-    MPSEEK_FLAG_PREPARED = 1 << 2, // demuxer already at the preceding keyframe
 };
 
 struct seek_params {
@@ -500,7 +499,9 @@ typedef struct MPContext {
     // --- Owned by MPContext
     mp_thread open_thread;
     bool switching_file;
-    double prepare_started;
+    struct playlist_entry *prepared_entry;
+    struct mpv_global *open_global, *demux_global;
+    double open_offset;
     bool open_active; // open_thread is a valid thread handle, all setup
     atomic_bool open_done;
     // --- All fields below are immutable while open_active is true.
@@ -602,13 +603,13 @@ void autoload_external_files(struct MPContext *mpctx, struct mp_cancel *cancel);
 struct track *select_default_track(struct MPContext *mpctx, int order, enum stream_type type);
 void prefetch_next(struct MPContext *mpctx);
 struct prepared_state {
-    bool failed, full, eof;
+    bool failed, full, eof, low, covered, missed;
     int64_t bytes;
-    double seconds, rate;
+    double seconds, rate, fill, position;
 };
-bool mp_prepare_file(struct MPContext *mpctx, char *url, double target);
+bool mp_prepare_file(struct MPContext *mpctx, struct playlist_entry *entry, double target, double offset);
 bool mp_prepared_state(struct MPContext *mpctx, struct prepared_state *state);
-bool mp_commit_prepared(struct MPContext *mpctx);
+bool mp_commit_prepared(struct MPContext *mpctx, double *position);
 void mp_discard_prepared(struct MPContext *mpctx);
 void update_lavfi_complex(struct MPContext *mpctx);
 void update_vo_chain_el_pair(struct MPContext *mpctx);

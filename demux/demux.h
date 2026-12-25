@@ -48,6 +48,8 @@ struct demux_reader_state {
     bool bof_cached, eof_cached;
     struct demux_ctrl_ts_info ts_info;
     struct demux_ctrl_ts_info ts_per_stream[STREAM_TYPE_COUNT];
+    double prepare_rate; // packet bytes/s from first to last packet
+    int64_t prepare_bytes;
     int64_t total_bytes;
     int64_t fw_bytes;
     int64_t max_fw_bytes; // effective forward byte limit; donation not included

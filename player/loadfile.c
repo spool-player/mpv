@@ -34,6 +34,7 @@
 
 #include "client.h"
 #include "common/common.h"
+#include "common/global.h"
 #include "common/encode.h"
 #include "common/msg.h"
 #include "common/msg_control.h"
@@ -228,6 +229,7 @@ static void uninit_demuxer(struct MPContext *mpctx)
 
     kill_demuxers_reentrant(mpctx, demuxers, num_demuxers);
     talloc_free(demuxers);
+    TA_FREEP(&mpctx->demux_global);
 
     disc_nav_reset(mpctx);
 }
@@ -1298,7 +1300,8 @@ static MP_THREAD_VOID open_demux_thread(void *ctx)
         .is_top_level = true,
         .allow_playlist_create = mpctx->open_allow_playlist,
     };
-    struct demuxer *demux = demux_open_url(mpctx->open_url, &p, mpctx->open_cancel, mpctx->global);
+    struct demuxer *demux = demux_open_url(mpctx->open_url, &p, mpctx->open_cancel,
+                                            mpctx->open_global ?: mpctx->global);
     mpctx->open_res_demuxer = demux;
 
     if (demux) {
@@ -1312,8 +1315,7 @@ static MP_THREAD_VOID open_demux_thread(void *ctx)
             int num_streams = demux_get_num_stream(demux);
             for (int n = 0; n < num_streams; n++) {
                 struct sh_stream *sh = demux_get_stream(demux, n);
-                if (prepare && (sh->type == STREAM_SUB || sh->attached_picture ||
-                                selected[sh->type]))
+                if (prepare && sh->attached_picture)
                     continue;
                 selected[sh->type] = true;
                 demuxer_select_track(demux, sh, MP_NOPTS_VALUE, true);
@@ -1348,7 +1350,7 @@ static MP_THREAD_VOID open_demux_thread(void *ctx)
 incompatible:
     demux_cancel_and_free(demux);
     mpctx->open_res_demuxer = NULL;
-    mpctx->open_res_error = MPV_ERROR_LOADING_FAILED;
+    mpctx->open_res_error = MPV_ERROR_UNSUPPORTED;
 done:
     atomic_store(&mpctx->open_done, true);
     mp_wakeup_core(mpctx);
@@ -1369,6 +1371,8 @@ static void cancel_open(struct MPContext *mpctx)
         demux_cancel_and_free(mpctx->open_res_demuxer);
     mpctx->open_res_demuxer = NULL;
 
+    TA_FREEP(&mpctx->prepared_entry);
+    TA_FREEP(&mpctx->open_global);
     TA_FREEP(&mpctx->open_cancel);
     TA_FREEP(&mpctx->open_url);
     TA_FREEP(&mpctx->open_format);
@@ -1378,9 +1382,24 @@ static void cancel_open(struct MPContext *mpctx)
 
 // Setup all the field to open this url, and make sure a thread is running.
 static void start_open(struct MPContext *mpctx, char *url, int url_flags, bool for_prefetch,
-                       double target)
+                       struct playlist_entry *entry, double target, double offset)
 {
     cancel_open(mpctx);
+    struct MPOpts *opts = mpctx->opts;
+    mpctx->prepared_entry = entry;
+    mpctx->open_offset = offset;
+    if (entry) {
+        // The playing file keeps its own overrides until unload. Give the
+        // opener the next file's options without publishing them to it.
+        struct mpv_global *g = mpctx->open_global = talloc(NULL, struct mpv_global);
+        *g = *mpctx->global;
+        struct m_config *cfg = m_config_new(g, mpctx->log, &mp_opt_root);
+        cfg->global = g;
+        g->config = cfg->shadow;
+        m_config_copy_global(cfg, mpctx->mconfig);
+        load_per_file_options(cfg, entry->params, entry->num_params);
+        opts = cfg->optstruct;
+    }
 
     mp_assert(!mpctx->open_active);
     mp_assert(!mpctx->open_cancel);
@@ -1389,10 +1408,10 @@ static void start_open(struct MPContext *mpctx, char *url, int url_flags, bool f
 
     mpctx->open_cancel = mp_cancel_new(NULL);
     mpctx->open_url = talloc_strdup(NULL, url);
-    mpctx->open_format = talloc_strdup(NULL, mpctx->opts->demuxer_name);
+    mpctx->open_format = talloc_strdup(NULL, opts->demuxer_name);
     mpctx->open_url_flags = url_flags;
     mpctx->open_target = target;
-    mpctx->open_rebase = mpctx->opts->rebase_start_time;
+    mpctx->open_rebase = opts->rebase_start_time;
     mpctx->open_allow_playlist = target == MP_NOPTS_VALUE &&
         mpctx->playlist->num_entries <= 1 && !mpctx->playlist->playlist_dir;
     mpctx->open_for_prefetch = for_prefetch && mpctx->opts->demuxer_thread;
@@ -1406,61 +1425,77 @@ static void start_open(struct MPContext *mpctx, char *url, int url_flags, bool f
     mpctx->open_active = true;
 }
 
-bool mp_prepare_file(struct MPContext *mpctx, char *url, double target)
+bool mp_prepare_file(struct MPContext *mpctx, struct playlist_entry *entry,
+                     double target, double offset)
 {
     if (!mpctx->in_playloop || mpctx->stop_play || mpctx->switching_file ||
-        !mpctx->opts->demuxer_thread || !isfinite(target) || target < 0)
+        !mpctx->opts->demuxer_thread || mpctx->play_dir < 0 ||
+        !isfinite(target) || target < 0 || !isfinite(offset)) {
+        talloc_free(entry);
         return false;
+    }
 
-    mpctx->prepare_started = mp_time_sec();
-    start_open(mpctx, url, mpctx->playing->stream_flags, true, target);
+    start_open(mpctx, entry->filename, mpctx->playing->stream_flags, true, entry, target, offset);
     demux_set_readahead(mpctx->demuxer, mpctx->open_active ? DEMUX_PLAYING : DEMUX_NORMAL);
     return mpctx->open_active;
 }
 
 bool mp_prepared_state(struct MPContext *mpctx, struct prepared_state *state)
 {
-    if (!mpctx->open_active || mpctx->open_target == MP_NOPTS_VALUE || mpctx->switching_file)
+    if (!mpctx->prepared_entry || !mpctx->in_playloop)
         return false;
-    *state = (struct prepared_state){0};
+    struct demux_reader_state s;
+    demux_get_reader_state(mpctx->demuxer, &s);
+    *state = (struct prepared_state){
+        .low = !s.eof && s.ts_info.duration < 3,
+        .position = get_current_time(mpctx) + mpctx->open_offset,
+    };
     if (!atomic_load(&mpctx->open_done))
         return true;
-    if (!mpctx->open_res_demuxer || mpctx->demuxer_changed) {
-        state->failed = true;
+    if (!mpctx->open_res_demuxer) {
+        state->missed = mpctx->open_res_error == MPV_ERROR_UNSUPPORTED;
+        state->failed = !state->missed;
         return true;
     }
-    struct demux_reader_state s;
     demux_get_reader_state(mpctx->open_res_demuxer, &s);
     state->full = s.idle && !s.eof;
     state->eof = s.eof;
     state->bytes = s.total_bytes;
-    // Do not count preroll from the keyframe before the requested time.
-    state->seconds = MPMAX(0, MPMIN(s.ts_info.duration, s.ts_info.end - mpctx->open_target));
-    state->rate = state->seconds / MPMAX(0.001, mp_time_sec() - mpctx->prepare_started);
-    state->failed = s.idle && !state->seconds;
+    state->rate = s.prepare_rate;
+    if (s.prepare_bytes)
+        state->fill = state->rate * s.ts_info.duration / s.prepare_bytes;
+    state->failed = s.eof && !s.prepare_bytes;
+    if (s.ts_info.duration > 0) {
+        state->seconds = s.ts_info.end - state->position;
+        state->covered = state->position >= 0 && state->seconds >= 0 &&
+            (s.ts_info.reader <= state->position || mpctx->open_target == 0);
+        state->missed = state->seconds < 0 && s.idle;
+    }
     return true;
 }
 
 void mp_discard_prepared(struct MPContext *mpctx)
 {
-    if (!mpctx->open_active || mpctx->open_target == MP_NOPTS_VALUE || mpctx->switching_file)
+    if (!mpctx->prepared_entry)
         return;
-    demux_set_readahead(mpctx->demuxer, DEMUX_NORMAL);
+    if (mpctx->demuxer)
+        demux_set_readahead(mpctx->demuxer, DEMUX_NORMAL);
     cancel_open(mpctx);
 }
 
-bool mp_commit_prepared(struct MPContext *mpctx)
+bool mp_commit_prepared(struct MPContext *mpctx, double *position)
 {
     struct prepared_state state;
-    if (!mpctx->in_playloop || mpctx->stop_play || !mp_prepared_state(mpctx, &state) ||
-        state.failed || !state.seconds)
+    if (mpctx->stop_play || !mp_prepared_state(mpctx, &state) || state.low ||
+        !state.covered || mpctx->seek.type != MPSEEK_NONE)
         return false;
 
-    struct playlist_entry *entry = playlist_entry_new(mpctx->open_url);
+    struct playlist_entry *entry = mpctx->prepared_entry;
+    mpctx->prepared_entry = NULL;
+    *position = state.position;
     char start[64];
-    snprintf(start, sizeof(start), "%.9f", mpctx->open_target);
+    snprintf(start, sizeof(start), "%.9f", *position);
     playlist_entry_add_param(entry, bstr0("start"), bstr0(start));
-    playlist_entry_add_param(entry, bstr0("gapless-audio"), bstr0("yes"));
     mpctx->switching_file = true;
     playlist_clear(mpctx->playlist);
     playlist_insert_at(mpctx->playlist, entry, NULL);
@@ -1477,7 +1512,8 @@ static void open_demux_reentrant(struct MPContext *mpctx)
         bool failed = done && !mpctx->open_res_demuxer;
         bool correct_url = strcmp(mpctx->open_url, url) == 0;
 
-        if (correct_url && !mpctx->demuxer_changed && !failed) {
+        if (correct_url && (!mpctx->demuxer_changed || mpctx->switching_file) && !failed &&
+            !mpctx->prepared_entry) {
             MP_VERBOSE(mpctx, "Using prefetched/prefetching URL.\n");
         } else {
             if (correct_url && failed) {
@@ -1500,7 +1536,7 @@ static void open_demux_reentrant(struct MPContext *mpctx)
     }
 
     if (!mpctx->open_active)
-        start_open(mpctx, url, mpctx->playing->stream_flags, false, MP_NOPTS_VALUE);
+        start_open(mpctx, url, mpctx->playing->stream_flags, false, NULL, MP_NOPTS_VALUE, 0);
 
     // If thread failed to start, cancel the playback
     if (!mpctx->open_active)
@@ -1517,6 +1553,8 @@ static void open_demux_reentrant(struct MPContext *mpctx)
     }
 
     if (mpctx->open_res_demuxer) {
+        mpctx->demux_global = mpctx->open_global;
+        mpctx->open_global = NULL;
         mpctx->demuxer = mpctx->open_res_demuxer;
         mpctx->open_res_demuxer = NULL;
         mp_cancel_set_parent(mpctx->demuxer->cancel, mpctx->playback_abort);
@@ -1536,7 +1574,7 @@ void prefetch_next(struct MPContext *mpctx)
     struct playlist_entry *new_entry = mp_next_file(mpctx, +1, false, false);
     if (new_entry && new_entry->filename && !home_policy(new_entry)) {
         MP_VERBOSE(mpctx, "Prefetching: %s\n", new_entry->filename);
-        start_open(mpctx, new_entry->filename, new_entry->stream_flags, true, MP_NOPTS_VALUE);
+        start_open(mpctx, new_entry->filename, new_entry->stream_flags, true, NULL, MP_NOPTS_VALUE, 0);
     }
 }
 
@@ -2002,11 +2040,9 @@ static void play_current_file(struct MPContext *mpctx)
         goto terminate_playback;
     }
 
-    bool prepared = mpctx->switching_file && !mpctx->demuxer_changed &&
+    bool prepared = mpctx->switching_file &&
         strcmp(mpctx->open_url, mpctx->stream_open_filename) == 0;
     open_demux_reentrant(mpctx);
-    if (prepared && mpctx->demuxer)
-        demux_set_readahead(mpctx->demuxer, DEMUX_NORMAL);
     if (!mpctx->stop_play && !mpctx->demuxer) {
         process_hooks(mpctx, "on_load_fail");
         if (strcmp(mpctx->stream_open_filename, mpctx->filename) != 0 && !mpctx->stop_play) {
@@ -2184,10 +2220,11 @@ static void play_current_file(struct MPContext *mpctx)
 
     if (play_start_pts != MP_NOPTS_VALUE) {
         queue_seek(mpctx, MPSEEK_ABSOLUTE, play_start_pts,
-                   prepared ? MPSEEK_EXACT : MPSEEK_DEFAULT,
-                   prepared ? MPSEEK_FLAG_PREPARED : 0);
+                   prepared ? MPSEEK_EXACT : MPSEEK_DEFAULT, 0);
         execute_queued_seek(mpctx);
     }
+    if (prepared)
+        demux_set_readahead(mpctx->demuxer, DEMUX_NORMAL);
 
     update_internal_pause_state(mpctx);
 

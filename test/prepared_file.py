@@ -9,6 +9,8 @@ import argparse
 import contextlib
 import pathlib
 import random
+import subprocess
+import tempfile
 import time
 
 from curl_transport import Origin, Player
@@ -58,18 +60,48 @@ def resident():
     return int(status.split("VmRSS:")[1].split()[0]) * 1024
 
 
-def prepare(player, film, position):
+def prepare(player, film, position, *, memory=False):
     player.command("prepare-file", film.url, position)
 
     def ready():
         state = player.get("prepared-state")
         assert state and not state["failed"], state
         assert state["bytes"] <= 8 * 1024**2, state
-        return state["seconds"] >= 4 and state["rate"] > 1
+        return (memory or state["covered"]) and state["seconds"] >= 4 and state["rate"] > 192000
 
     until(ready, "four seconds at the target")
-    offset = 44 + position * 192000  # RIFF header and 48 kHz stereo s16
+    offset = 44 + int(position * 192000)  # RIFF header and 48 kHz stereo s16
     assert any(start <= offset < end for start, end in film.requests), (offset, film.requests)
+
+
+def tracks(library):
+    # The second audio track must already be cached. Selecting it only at
+    # handoff used to trigger a refresh seek that discarded the whole range.
+    with tempfile.TemporaryDirectory() as work:
+        film = pathlib.Path(work) / "tracks.mkv"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+            "testsrc2=s=480x270:r=25", "-f", "lavfi", "-i", "sine=f=440",
+            "-f", "lavfi", "-i", "sine=f=800", "-map", "0", "-map", "1",
+            "-map", "2", "-c:v", "libx264", "-preset", "ultrafast", "-threads",
+            "2", "-g", "50", "-c:a", "aac", "-t", "18", str(film),
+        ], check=True)
+        with contextlib.closing(Player(library, **{
+            "vid": "auto", "vo": "null", "pause": "yes", "ao-null-untimed": "no",
+            "demuxer-max-bytes": "16MiB",
+        })) as player:
+            player.command("loadfile", film, "replace", -1, "start=4.5,demuxer=lavf")
+            until(lambda: player.get("video-params") and player.get("time-pos"), "paused film")
+            position = player.get("time-pos")
+            player.command("prepare-file", film, 4.2, "aid=2", 0)
+            until(lambda: player.get("prepared-state")["covered"], "cached position")
+            player.command("commit-prepared")
+            until(lambda: str(player.get("aid")) == "2" and player.get("video-params")
+                  and player.get("time-pos"), "second track")
+            assert player.get("current-demuxer") == "mkv"
+            assert abs(player.get("time-pos") - position) < 0.05
+            assert player.get("demuxer-cache-state")["debug-low-level-seeks"] == 1
+            print("second audio selected, cached seek at the playing clock")
 
 
 def run(args):
@@ -86,7 +118,7 @@ def run(args):
 
         if args.memory:
             baseline = resident()
-            prepare(player, b, 20)
+            prepare(player, b, 20, memory=True)
             until(lambda: player.get("prepared-state")["full"], "prepared cache full")
             state = player.get("prepared-state")
             assert 7 * 1024**2 < state["bytes"] <= 8 * 1024**2, state
@@ -113,14 +145,18 @@ def run(args):
                 player.command("discard-prepared")
                 until(lambda: not b.connections, "closing discarded origin")
                 assert player.get("prepared-state") is None
-            target = rng.randint(15, 65)
+            until(lambda: not player.get("seeking") and
+                  (player.get("demuxer-cache-duration") or 0) >= 3, "playing reserve")
+            target = player.get("time-pos")
             b.requests.clear()
-            prepare(player, b, target)
+            prepare(player, b, max(0, target - 0.1))
+            target = player.get("time-pos")
             assert player.get("path") == a.url
             player.command("commit-prepared")
             until(lambda: player.get("path") == b.url and
                   abs((player.get("time-pos") or 0) - target) < 0.5, "handoff at target")
             assert player.get("pause") == paused
+            assert player.get("demuxer-cache-state")["debug-low-level-seeks"] <= 1
             until(lambda: not a.connections, "previous origin closed")
             assert a.events[-1][0] == "close"
             a, b = b, a
@@ -135,4 +171,9 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--stress", action="store_true")
     mode.add_argument("--memory", action="store_true")
-    run(parser.parse_args())
+    mode.add_argument("--tracks", action="store_true", help="requires ffmpeg with libx264")
+    args = parser.parse_args()
+    if args.tracks:
+        tracks(args.libmpv)
+    else:
+        run(args)

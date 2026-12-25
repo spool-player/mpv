@@ -207,6 +207,8 @@ struct demux_internal {
 
     enum demux_readahead readahead;
     struct demux_packet *held_packet;
+    double first_packet_time, last_packet_time;
+    int64_t prepare_bytes;
     bool warned_queue_overflow;
     bool eof;                   // whether we're in EOF state
     int read_error;
@@ -2389,7 +2391,7 @@ static bool read_packet(struct demux_internal *in)
     // Never block reads requested by the decoders.
     double ahead = in->min_secs;
     if (in->readahead == DEMUX_PLAYING)
-        ahead = MPMIN(ahead, 2.0);
+        ahead = MPMIN(ahead, 3.0);
     if (in->readahead == DEMUX_PREPARING)
         ahead = INFINITY;
     // Read until queues reach the target, or a stream needs another packet.
@@ -2506,6 +2508,12 @@ static bool read_packet(struct demux_internal *in)
 
     if (pkt) {
         mp_assert(pkt->stream >= 0 && pkt->stream < in->num_streams);
+        if (in->readahead == DEMUX_PREPARING) {
+            in->last_packet_time = mp_time_sec();
+            if (!in->prepare_bytes)
+                in->first_packet_time = in->last_packet_time;
+            in->prepare_bytes += pkt->len;
+        }
         // A packet may straddle the limit. Hold it outside the queue until
         // promotion so the decoder sees every packet exactly once.
         if (in->readahead == DEMUX_PREPARING &&
@@ -4063,6 +4071,11 @@ static struct demux_cached_range *find_cache_seek_range(struct demux_internal *i
         }
     }
 
+    // A bounded prefetch can end inside the very first GOP. Normal cache
+    // ranges only advertise complete GOPs. The player checked coverage and
+    // no decoder has consumed any packets from this range yet.
+    if (!res && in->prepare_bytes && in->readahead == DEMUX_PREPARING && (flags & SEEK_HR))
+        return in->current_range;
     return res;
 }
 
@@ -5039,6 +5052,8 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
             .end = MP_NOPTS_VALUE,
             .duration = -1,
         },
+        .prepare_bytes = in->prepare_bytes,
+        .prepare_rate = in->prepare_bytes / MPMAX(0.001, in->last_packet_time - in->first_packet_time),
         .total_bytes = in->total_bytes,
         .max_fw_bytes = in->max_bytes,
         .seeking = in->seeking_in_progress,

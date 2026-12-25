@@ -1599,6 +1599,10 @@ static int mp_property_prepared_state(void *ctx, struct m_property *prop,
     struct m_sub_property props[] = {
         {"seconds", SUB_PROP_DOUBLE(s.seconds)},
         {"rate", SUB_PROP_DOUBLE(s.rate)},
+        {"fill", SUB_PROP_DOUBLE(s.fill)},
+        {"covered", SUB_PROP_BOOL(s.covered)},
+        {"low", SUB_PROP_BOOL(s.low)},
+        {"missed", SUB_PROP_BOOL(s.missed)},
         {"bytes", SUB_PROP_INT64(s.bytes)},
         {"full", SUB_PROP_BOOL(s.full)},
         {"eof", SUB_PROP_BOOL(s.eof)},
@@ -7172,18 +7176,28 @@ static struct playlist_entry *get_insert_entry(struct MPContext *mpctx, struct l
     }
 }
 
+static struct playlist_entry *file_entry(struct mp_cmd_ctx *cmd, char **pairs)
+{
+    char *path = mp_get_user_path(NULL, cmd->mpctx->global, cmd->args[0].v.s);
+    struct playlist_entry *entry = playlist_entry_new(path);
+    talloc_free(path);
+    for (int i = 0; pairs && pairs[i] && pairs[i + 1]; i += 2)
+        playlist_entry_add_param(entry, bstr0(pairs[i]), bstr0(pairs[i + 1]));
+    return entry;
+}
+
 static void cmd_prepare_file(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
-    char *url = mp_get_user_path(NULL, cmd->mpctx->global, cmd->args[0].v.s);
-    cmd->success = mp_prepare_file(cmd->mpctx, url, cmd->args[1].v.d);
-    talloc_free(url);
+    struct playlist_entry *entry = file_entry(cmd, cmd->args[2].v.str_list);
+    cmd->success = mp_prepare_file(cmd->mpctx, entry, cmd->args[1].v.d, cmd->args[3].v.d);
 }
 
 static void cmd_commit_prepared(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
-    cmd->success = mp_commit_prepared(cmd->mpctx);
+    cmd->result.format = MPV_FORMAT_DOUBLE;
+    cmd->success = mp_commit_prepared(cmd->mpctx, &cmd->result.u.double_);
 }
 
 static void cmd_discard_prepared(void *p)
@@ -7196,7 +7210,6 @@ static void cmd_loadfile(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
     struct MPContext *mpctx = cmd->mpctx;
-    char *filename = cmd->args[0].v.s;
     int action_flag = cmd->args[1].v.i;
     int insert_at_idx = cmd->args[2].v.i;
 
@@ -7205,14 +7218,7 @@ static void cmd_loadfile(void *p)
     if (action.type == LOAD_TYPE_REPLACE)
         playlist_clear(mpctx->playlist);
 
-    char *path = mp_get_user_path(NULL, mpctx->global, filename);
-    struct playlist_entry *entry = playlist_entry_new(path);
-    talloc_free(path);
-    if (cmd->args[3].v.str_list) {
-        char **pairs = cmd->args[3].v.str_list;
-        for (int i = 0; pairs[i] && pairs[i + 1]; i += 2)
-            playlist_entry_add_param(entry, bstr0(pairs[i]), bstr0(pairs[i + 1]));
-    }
+    struct playlist_entry *entry = file_entry(cmd, cmd->args[3].v.str_list);
 
     struct playlist_entry *at = get_insert_entry(mpctx, &action, insert_at_idx);
     playlist_insert_at(mpctx->playlist, entry, at);
@@ -7233,8 +7239,8 @@ static void cmd_loadfile(void *p)
 static void cmd_loadlist(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
-    struct MPContext *mpctx = cmd->mpctx;
     char *filename = cmd->args[0].v.s;
+    struct MPContext *mpctx = cmd->mpctx;
     int action_flag = cmd->args[1].v.i;
     int insert_at_idx = cmd->args[2].v.i;
 
@@ -8618,6 +8624,8 @@ const struct mp_cmd_def mp_cmds[] = {
     },
     { "prepare-file", cmd_prepare_file, {
         {"url", OPT_STRING(v.s)}, {"start", OPT_DOUBLE(v.d)},
+        {"options", OPT_KEYVALUELIST(v.str_list), .flags = MP_CMD_OPT_ARG},
+        {"clock-offset", OPT_DOUBLE(v.d), OPTDEF_DOUBLE(0)},
     }},
     { "commit-prepared", cmd_commit_prepared },
     { "discard-prepared", cmd_discard_prepared },

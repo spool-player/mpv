@@ -49,7 +49,7 @@ static inline bool query_external_video_clock(struct MPContext *mpctx,
     double age = MP_TIME_NS_TO_S(mp_time_ns() - clock.host_time_ns);
     if (age < 0 || age > 0.250)
         return false;
-    double rate = mpctx->starfish_rate.until_ns ? mpctx->starfish_rate.old_speed
+    double rate = mpctx->starfish_rates.count ? mpctx->starfish_rates.playing
                                                  : mpctx->opts->playback_speed;
     *pts_out = clock.pts + age * rate;
     return true;

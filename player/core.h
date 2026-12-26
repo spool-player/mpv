@@ -359,7 +359,7 @@ typedef struct MPContext {
     bool display_sync_active;
     double audio_drift_compensation;
     double avd_filtered;
-    struct starfish_rate_change starfish_rate;
+    struct starfish_rates starfish_rates;
     int64_t starfish_audio_sync_last_ns;
     int64_t starfish_audio_sync_last_log_ns;
     int64_t starfish_audio_sync_start_ns;
@@ -536,6 +536,7 @@ struct mp_abort_entry {
 
 // audio.c
 void reset_audio_state(struct MPContext *mpctx);
+void clear_starfish_rates(struct MPContext *mpctx);
 void mark_starfish_audio_sync_seek(struct MPContext *mpctx);
 void prepare_starfish_audio_resume(struct MPContext *mpctx);
 void reinit_audio_chain(struct MPContext *mpctx);

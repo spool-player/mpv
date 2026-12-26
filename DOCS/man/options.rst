@@ -2753,6 +2753,13 @@ Subtitles
     This also controls some bitmap subtitle overrides, as well as HTML tags in
     formats like SRT, despite the name of the option.
 
+``--sub-ass-override-colors=<yes|no>``
+    Apply the RGB components of ``--sub-color`` to rendered ASS text, including
+    inline colors (default: no). Preserve each part's transparency. Colors
+    used only for outlines or backgrounds in the script's styles are left
+    alone. If a style also uses the same RGB value for text, text takes
+    precedence. This color override applies even with ``--sub-ass-override=no``.
+
 ``--secondary-sub-ass-override=<no|yes|scale|force|strip>``
     Control whether user secondary substyle overrides should be applied. This
     works exactly like ``--sub-ass-override``.

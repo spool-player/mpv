@@ -292,6 +292,10 @@ static void ao_chain_reset_state(struct ao_chain *ao_c)
     ao_c->start_pts = MP_NOPTS_VALUE;
     ao_c->untimed_throttle = false;
     ao_c->underrun = false;
+    // A seek restarts the AO (audio_start_ao), so a pending "waiting to
+    // recover" underrun is stale: left set, it hides every later AO starvation
+    // from the cache-pause logic, which never pauses for cache again.
+    ao_c->ao_underrun = false;
     ao_c->delaying_audio_start = false;
 }
 

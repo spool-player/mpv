@@ -101,6 +101,14 @@ int main(int argc, char **argv) {
         mp_require(starfish_ctx_push_eos(ctx));
         mp_require(wait_for([&] { return starfish_ctx_has_ended(ctx); }));
         mp_require(SDK::plays == 1);
+    } else if (test == "second") {
+        mp_require(starfish_ctx_set_seek_target(ctx, 120));
+        feed(ctx, 120);
+        mp_require(wait_for([] { return SDK::plays == 1; }));
+        configure(ctx, 0);
+        int64_t target;
+        mp_require(!starfish_ctx_get_seek_target_ns(ctx, &target));
+        mp_require(starfish_ctx_get_video_fps(ctx) == 0);
     } else if (test == "pause-error") {
         SDK::fail_pause = true;
         feed(ctx, 0);

@@ -1872,6 +1872,13 @@ bool starfish_ctx_unload(struct starfish_ctx *ctx) {
       clear_queues_locked(ctx);
     }
     ctx->video_codec.clear();
+    ctx->width = ctx->height = 0;
+    ctx->fps = 0;
+    ctx->fps_num = 0;
+    ctx->fps_den = 1;
+    ctx->pending_seek_target = false;
+    ctx->seek_target_valid = false;
+    ctx->dropped_frames = 0;
     ctx->ended = false;
   }
   ctx->cv.notify_all();

@@ -860,7 +860,6 @@ static bool maybe_start_delayed_play_locked(starfish_ctx *ctx,
   const int64_t target_ns = ctx->play_after_preroll_target_ns;
   ctx->play_after_preroll_pending = false;
   ctx->play_after_preroll_target_ns = INT64_MIN;
-  pipeline_state prev = ctx->state;
   ctx->state = pipeline_state::PLAYING;
   const int play_rate_millis = ctx->play_rate_millis;
   ctx->play_rate_dirty = false;
@@ -872,10 +871,7 @@ static bool maybe_start_delayed_play_locked(starfish_ctx *ctx,
 
   if (!ok) {
       mp_warn(ctx->log, "Starfish delayed Play failed target=%.3f\n", (double)target_ns / 1e9);
-      if (!ctx->stop && !ctx->flush_requested)
-          ctx->state = prev;
-      ctx->play_after_preroll_pending = true;
-      ctx->play_after_preroll_target_ns = target_ns;
+      mark_pipeline_failed_locked(ctx, "play-failed");
   } else {
     mp_info(ctx->log, "Starfish Play after preroll target=%.3f fed=%.3f\n",
             (double)target_ns / 1e9, (double)ctx->fed_video_pts_ns / 1e9);
@@ -1494,7 +1490,7 @@ static void worker_loop(starfish_ctx *ctx) {
         lk.lock();
         if (!ok) {
           mp_warn(ctx->log, "Starfish Pause failed\n");
-          ctx->state = pipeline_state::PLAYING;
+          mark_pipeline_failed_locked(ctx, "pause-failed");
         } else {
           mp_info(ctx->log, "Starfish Pause (user)\n");
         }
@@ -1504,7 +1500,6 @@ static void worker_loop(starfish_ctx *ctx) {
           !ctx->need_segment && !ctx->play_after_preroll_pending &&
           (ctx->state == pipeline_state::PAUSED ||
            ctx->state == pipeline_state::LOADED)) {
-        pipeline_state prev = ctx->state;
         ctx->state = pipeline_state::PLAYING;
         const int play_rate_millis = ctx->play_rate_millis;
         ctx->play_rate_dirty = false;
@@ -1514,7 +1509,7 @@ static void worker_loop(starfish_ctx *ctx) {
         lk.lock();
         if (!ok) {
           mp_warn(ctx->log, "Starfish Play failed\n");
-          ctx->state = prev;
+          mark_pipeline_failed_locked(ctx, "play-failed");
         } else {
           mp_info(ctx->log, "Starfish Play (user)\n");
         }

@@ -941,11 +941,23 @@ static int init(struct ao *ao)
     return r;
 }
 
+static void device_lost(struct ao *ao)
+{
+    struct priv *p = ao->priv;
+    if (!p->device_lost) {
+        MP_WARN(ao, "Device lost, trying to recover...\n");
+        ao_request_reload(ao);
+        p->device_lost = true;
+    }
+}
+
 // Function for dealing with playback state. This attempts to recover the ALSA
 // state (bring it into SND_PCM_STATE_{PREPARED,RUNNING,PAUSED,UNDERRUN}). If
 // state!=NULL, fill it after recovery is attempted.
-// Returns true if PCM is in one the expected states.
-static bool recover_and_get_state(struct ao *ao, struct mp_pcm_state *state)
+// A nonzero deadline bounds retries during a write.
+// Returns true if PCM is in one of the expected states.
+static bool recover_and_get_state(struct ao *ao, struct mp_pcm_state *state,
+                                  int64_t deadline)
 {
     struct priv *p = ao->priv;
     int err;
@@ -960,8 +972,14 @@ static bool recover_and_get_state(struct ao *ao, struct mp_pcm_state *state)
     // that the API is asynchronous, and to account for some past cargo-cult
     // (where things were retried in a loop).
     for (int n = 0; n <= 10; n++) {
+        if (deadline && mp_time_ns() >= deadline)
+            goto alsa_error;
         err = snd_pcm_status(p->alsa, st);
-        if (err == -EPIPE) {
+        if (err == -ENODEV) {
+            pcmst = SND_PCM_STATE_DISCONNECTED;
+        } else if (err == -ESTRPIPE) {
+            pcmst = SND_PCM_STATE_SUSPENDED;
+        } else if (err == -EPIPE) {
             // ALSA APIs can return -EPIPE when an XRUN happens,
             // we skip right to handling it by setting pcmst
             // manually.
@@ -1002,6 +1020,8 @@ static bool recover_and_get_state(struct ao *ao, struct mp_pcm_state *state)
         case SND_PCM_STATE_XRUN:
         case SND_PCM_STATE_DRAINING:
             err = snd_pcm_prepare(p->alsa);
+            if (err == -ENODEV)
+                goto lost;
             if (err < 0)
                 MP_ERR(ao, "pcm prepare error: %s\n", snd_strerror(err));
             continue;
@@ -1012,7 +1032,11 @@ static bool recover_and_get_state(struct ao *ao, struct mp_pcm_state *state)
             if (err == -EAGAIN) {
                 // Cargo-cult from decades ago, with a cargo cult timeout.
                 MP_INFO(ao, "PCM resume EAGAIN - retrying.\n");
-                mp_sleep_ns(MP_TIME_S_TO_NS(1));
+                int64_t delay = MP_TIME_S_TO_NS(1);
+                if (deadline)
+                    delay = MPMIN(delay, deadline - mp_time_ns());
+                if (delay > 0)
+                    mp_sleep_ns(delay);
                 continue;
             }
             if (err == -ENOSYS) {
@@ -1020,6 +1044,8 @@ static bool recover_and_get_state(struct ao *ao, struct mp_pcm_state *state)
                 MP_VERBOSE(ao, "ENOSYS, retrying with snd_pcm_prepare().\n");
                 err = snd_pcm_prepare(p->alsa);
             }
+            if (err == -ENODEV)
+                goto lost;
             if (err < 0)
                 MP_ERR(ao, "resuming from SUSPENDED: %s\n", snd_strerror(err));
             continue;
@@ -1029,11 +1055,8 @@ static bool recover_and_get_state(struct ao *ao, struct mp_pcm_state *state)
         case SND_PCM_STATE_OPEN:
         case SND_PCM_STATE_SETUP:
         default:
-            if (!p->device_lost) {
-                MP_WARN(ao, "Device lost, trying to recover...\n");
-                ao_request_reload(ao);
-                p->device_lost = true;
-            }
+        lost:
+            device_lost(ao);
             goto alsa_error;
         }
     }
@@ -1098,7 +1121,7 @@ alsa_error:
 
 static void audio_get_state(struct ao *ao, struct mp_pcm_state *state)
 {
-    recover_and_get_state(ao, state);
+    recover_and_get_state(ao, state, 0);
 }
 
 static void audio_start(struct ao *ao)
@@ -1106,7 +1129,7 @@ static void audio_start(struct ao *ao)
     struct priv *p = ao->priv;
     int err;
 
-    recover_and_get_state(ao, NULL);
+    recover_and_get_state(ao, NULL, 0);
 
     snd_pcm_state_t pcmst = snd_pcm_state(p->alsa);
     if (pcmst == SND_PCM_STATE_RUNNING || pcmst == SND_PCM_STATE_PAUSED)
@@ -1115,7 +1138,7 @@ static void audio_start(struct ao *ao)
     err = snd_pcm_start(p->alsa);
     if (err == -EPIPE || err == -ESTRPIPE) {
         MP_VERBOSE(ao, "pcm start saw %s, recovering\n", snd_strerror(err));
-        if (recover_and_get_state(ao, NULL))
+        if (recover_and_get_state(ao, NULL, 0))
             err = snd_pcm_start(p->alsa);
     }
     CHECK_ALSA_ERROR("pcm start error");
@@ -1134,7 +1157,7 @@ static void audio_reset(struct ao *ao)
     err = snd_pcm_prepare(p->alsa);
     CHECK_ALSA_ERROR("pcm prepare error");
 
-    recover_and_get_state(ao, NULL);
+    recover_and_get_state(ao, NULL, 0);
     ao_wakeup(ao);
 
 alsa_error: ;
@@ -1145,7 +1168,7 @@ static bool audio_set_paused(struct ao *ao, bool paused)
     struct priv *p = ao->priv;
     int err;
 
-    recover_and_get_state(ao, NULL);
+    recover_and_get_state(ao, NULL, 0);
 
     if (!p->can_pause)
         return false;
@@ -1175,37 +1198,22 @@ static void offset_audio_planes(struct ao *ao, void **dst, void **src,
         dst[n] = (uint8_t *)src[n] + (size_t)offset * stride;
 }
 
-static bool wait_for_write_ready(struct ao *ao)
-{
-    struct priv *p = ao->priv;
-    int err = snd_pcm_wait(p->alsa, 100);
-    if (err > 0)
-        return true;
-    int64_t now = mp_time_ns();
-    if (!p->last_write_timeout_log_ns ||
-        now - p->last_write_timeout_log_ns >= MP_TIME_S_TO_NS(1))
-    {
-        if (err == 0) {
-            MP_WARN(ao, "ALSA write wait timed out\n");
-        } else {
-            MP_WARN(ao, "ALSA write wait error: %s\n", snd_strerror(err));
-        }
-        p->last_write_timeout_log_ns = now;
-    }
-    return false;
-}
-
 static bool audio_write(struct ao *ao, void **data, int samples)
 {
     struct priv *p = ao->priv;
 
     ao_convert_inplace(&p->convert, data, samples);
 
-    if (!recover_and_get_state(ao, NULL))
+    // Readiness and successful recovery do not imply that a frame moved.
+    const int64_t timeout = MP_TIME_MS_TO_NS(200);
+    int64_t deadline = mp_time_ns() + timeout;
+    if (!recover_and_get_state(ao, NULL, deadline))
         return false;
 
     int written = 0;
     while (written < samples) {
+        if (mp_time_ns() >= deadline)
+            goto timed_out;
         void *planes[MP_NUM_CHANNELS] = {0};
         void **write_data = data;
         if (written > 0) {
@@ -1219,39 +1227,45 @@ static bool audio_write(struct ao *ao, void **data, int samples)
 
         if (err > 0) {
             written += err;
+            if (written < samples)
+                deadline = mp_time_ns() + timeout;
             continue;
         }
 
-        if (err == -EAGAIN) {
-            if (!wait_for_write_ready(ao))
-                return false;
-            continue;
+        if (err == -EAGAIN || err == 0) {
+            int64_t left = deadline - mp_time_ns();
+            if (left <= 0)
+                goto timed_out;
+            int ms = MPMIN(100, MP_DIV_UP(left, MP_TIME_MS_TO_NS(1)));
+            err = snd_pcm_wait(p->alsa, ms);
+            if (err >= 0 || err == -EAGAIN)
+                continue;
         }
 
+        if (err == -EINTR)
+            continue;
+        if (err == -ENODEV) {
+            device_lost(ao);
+            return false;
+        }
         if (err == -EPIPE || err == -ESTRPIPE) {
-            MP_VERBOSE(ao, "ALSA write saw %s after %d/%d frames, recovering\n",
-                       snd_strerror(err), written, samples);
-            if (!recover_and_get_state(ao, NULL))
+            if (!recover_and_get_state(ao, NULL, deadline))
                 return false;
             continue;
         }
-
         CHECK_ALSA_ERROR("pcm write error");
-
-        if (err == 0) {
-            if (!p->bounded_io)
-                break;
-            if (!wait_for_write_ready(ao))
-                return false;
-        }
     }
-
-    if (written != samples)
-        MP_WARN(ao, "short ALSA write (%d of %d frames)\n", written, samples);
 
     ao_wakeup(ao);
     return true;
 
+timed_out:
+    if (!p->last_write_timeout_log_ns ||
+        mp_time_ns() - p->last_write_timeout_log_ns >= MP_TIME_S_TO_NS(1))
+    {
+        MP_WARN(ao, "ALSA write stalled after %d/%d frames\n", written, samples);
+        p->last_write_timeout_log_ns = mp_time_ns();
+    }
 alsa_error:
     return false;
 }

@@ -2559,12 +2559,6 @@ static MP_THREAD_VOID curl_thread(void *arg)
         finish_preconnect(ctx, ctx->preconnects, false);
     if (ctx->trial)
         curl_multi_cleanup(ctx->trial);
-    if (ctx->multi) {
-        curl_multi_cleanup(ctx->multi);
-        if (ctx->share)
-            release_share();
-        curl_global_cleanup();
-    }
     MP_THREAD_RETURN();
 }
 
@@ -2574,6 +2568,14 @@ static void mp_curl_destroy(void *ptr)
     struct cmd c = { .kind = CMD_EXIT, .ctx = ctx };
     mp_dispatch_run(ctx->dispatch, run_cmd, &c);
     mp_thread_join(ctx->thread);
+    // The command above wakes the thread through curl_multi_wakeup(), and the
+    // thread can see the command, and end, before that call has returned.
+    if (ctx->multi) {
+        curl_multi_cleanup(ctx->multi);
+        if (ctx->share)
+            release_share();
+        curl_global_cleanup();
+    }
     mp_mutex_destroy(&ctx->state_lock);
 }
 

@@ -6,6 +6,6 @@ session = executable('starfish-session', 'session.cpp',
                      include_directories: [incdir, incdir_public],
                      dependencies: [libavcodec, libavutil, libplacebo, pthreads],
                      link_with: test_utils)
-foreach scenario : ['smoke', 'late', 'feed-error', 'load-error', 'acb', 'play-error', 'pause-error']
+foreach scenario : ['smoke', 'late', 'feed-error', 'load-error', 'acb', 'play-error', 'pause-error', 'seek-gap']
     test('starfish-' + scenario, session, args: [scenario], timeout: 10)
 endforeach

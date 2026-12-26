@@ -948,7 +948,9 @@ static feed_result try_drain(starfish_ctx *ctx,
   if (stream == STARFISH_STREAM_AUDIO && ctx->started &&
       ctx->clock_sample_valid)
     max_ahead_ns = ctx->audio_feed_ahead_ns;
-  if (ctx->current_pts_ns != INT64_MIN &&
+  // The first video packet establishes the actual segment start. It may
+  // be several seconds beyond the requested seek time (e.g. a long GOP).
+  if (!ctx->need_segment && ctx->current_pts_ns != INT64_MIN &&
       packet.pts_ns - ctx->current_pts_ns > max_ahead_ns)
     return feed_result::BLOCKED;
 

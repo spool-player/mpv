@@ -84,6 +84,13 @@ int main(int argc, char **argv) {
         feed(ctx, 0);
         mp_require(wait_for([&] { return starfish_ctx_is_failed(ctx); }));
         mp_require(SDK::plays == 1);
+    } else if (test == "seek-gap") {
+        feed(ctx, 0);
+        mp_require(wait_for([] { return SDK::plays == 1; }));
+        mp_require(starfish_ctx_flush(ctx, 20));
+        mp_require(wait_for([] { return SDK::flushes == 1; }));
+        feed(ctx, 23);
+        mp_require(wait_for([] { return SDK::plays == 2; }));
     } else if (test == "pause-error") {
         SDK::fail_pause = true;
         feed(ctx, 0);

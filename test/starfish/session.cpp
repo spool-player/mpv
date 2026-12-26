@@ -71,6 +71,18 @@ int main(int argc, char **argv) {
         SDK::error_on_feed = true;
         feed(ctx, 0);
         mp_require(wait_for([&] { return starfish_ctx_is_failed(ctx); }));
+    } else if (test == "load-error") {
+        SDK::fail_load = true;
+        starfish_ctx_set_wakeup_cb(ctx, STARFISH_STREAM_VIDEO, [](void *p) {
+            starfish_ctx_is_failed(static_cast<starfish_ctx *>(p));
+        }, ctx);
+        feed(ctx, 0);
+        mp_require(wait_for([&] { return starfish_ctx_is_failed(ctx); }));
+        starfish_ctx_set_wakeup_cb(ctx, STARFISH_STREAM_VIDEO, nullptr, nullptr);
+    } else if (test == "acb") {
+        mp_require(starfish_ctx_set_window_id(ctx, nullptr));
+        feed(ctx, 0);
+        mp_require(wait_for([&] { return starfish_ctx_is_failed(ctx); }));
     } else {
         abort();
     }

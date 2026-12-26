@@ -736,8 +736,10 @@ static bool try_start_load(starfish_ctx *ctx,
                            std::unique_lock<std::mutex> &lk) {
   if (!can_load(ctx))
     return false;
-  if (ctx->window_id.empty() && !ensure_acb(ctx))
+  if (ctx->window_id.empty() && !ensure_acb(ctx)) {
+    mark_pipeline_failed_locked(ctx, "load-failed");
     return false;
+  }
 
   const int64_t first_video_pts_ns = ctx->video_queue.empty()
                                      ? 0
@@ -805,8 +807,8 @@ static bool try_start_load(starfish_ctx *ctx,
   lk.lock();
 
   if (!ok) {
+    // The failed-state branch wakes clients with the session lock released.
     mark_pipeline_failed_locked(ctx, "load-failed");
-    wake_all(ctx);
     return false;
   }
   return true;

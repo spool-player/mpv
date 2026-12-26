@@ -3096,30 +3096,24 @@ Subtitles
     anchored so that the bottom of its ink sits at ``--sub-pos``, matching how
     ``--sub-pos`` positions text subtitles.
 
-    :none:         Do not reposition; only clamp within the frame.
-    :bottom-block: Reposition only the block that starts out in the lower third
-                   of the visible video. Leaves translated signs and other
-                   top-of-frame text where the author put it.
-    :all:          Treat every measured image object as one subtitle layout.
-                   Objects separated by screen-sized horizontal gaps on the
-                   same authored line are kept in left-to-right order and
-                   pulled together with ordinary dialogue spacing; authored
-                   multiline rows remain separate. The complete layout is
-                   translated to ``--sub-pos`` across the complete output
-                   frame, including letterbox and pillarbox bars.
-                   ``--sub-scale`` applies one common transform around its
-                   horizontal center and ink bottom, so scaling cannot
-                   displace the position selected by ``--sub-pos``. Oversized
-                   layouts may use the bars up to the output edges.
+    :none:         Ignore ``--sub-pos``. Scale each part around its center.
+    :bottom-block: Center and reposition the lowest block if its midpoint
+                   lies in the lower third of the subtitle area. Leave other
+                   blocks at their authored positions.
+    :all:          Split widely separated columns of ink and bring distant
+                   objects on the same line together in left-to-right order.
+                   Keep separate rows and center the layout as a whole.
+                   Scale around its horizontal center and ink bottom.
 
-    A ``--sub-pos`` value of 100 keeps the authored vertical placement. In
-    ``all`` mode, distant same-line image objects are still joined into a
-    readable dialogue row.
+    The subtitle area is the visible video rectangle unless
+    ``--sub-use-margins=yes`` allows the entire output frame, including bars.
+    A ``--sub-pos`` value of 100 targets the bottom edge of this area.
+    With ``--video-crop``, authored positions are mapped from the cropped
+    picture before repositioning.
 
-    When ``--video-crop`` is set, authored positions are first mapped from the
-    cropped picture. In ``all`` mode, the explicit position override is then
-    applied across the complete output frame instead of being confined to the
-    visible video rectangle.
+    In all modes, the player estimates the line height and aims for 5.2% of
+    the subtitle area's height multiplied by ``--sub-scale``. The resulting
+    scale factor is limited to 0.5 through 2.5.
 
     .. note::
 

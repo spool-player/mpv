@@ -72,6 +72,8 @@ constexpr int64_t CLOCK_SEGMENT_TOLERANCE_NS = 5LL * 1000 * 1000 * 1000;
 constexpr int64_t WORKER_STATUS_PERIOD_NS = 1000LL * 1000 * 1000;
 constexpr int64_t FAILURE_WAKE_PERIOD_NS = 250LL * 1000 * 1000;
 constexpr int64_t BUFFERLOW_STARVED_LOG_NS = 5000LL * 1000 * 1000;
+constexpr auto LOAD_TIMEOUT = std::chrono::seconds(10);
+constexpr auto UNLOAD_TIMEOUT = std::chrono::seconds(2);
 constexpr auto WORKER_IDLE_WAIT = std::chrono::milliseconds(20);
 constexpr auto BUFFERFULL_BACKOFF = std::chrono::milliseconds(25);
 
@@ -204,6 +206,7 @@ struct starfish_ctx {
 
   /* pipeline state */
   pipeline_state state = pipeline_state::IDLE;
+  std::chrono::steady_clock::time_point transition_deadline;
   bool play_requested = true;
   int play_rate_millis = 1000;
   bool play_rate_dirty = true;
@@ -706,6 +709,7 @@ static void restart_loaded_pipeline_locked(starfish_ctx *ctx,
   mp_warn(ctx->log, "Starfish restarting pipeline after %s\n",
           reason ? reason : "backend failure");
   ctx->state = pipeline_state::UNLOADING;
+  ctx->transition_deadline = std::chrono::steady_clock::now() + UNLOAD_TIMEOUT;
   lk.unlock();
   const bool ok = sf_backend_unload(ctx->backend);
   lk.lock();
@@ -781,6 +785,7 @@ static bool try_start_load(starfish_ctx *ctx,
 
   std::string payload = starfish_json_build_load(&p);
   ctx->state = pipeline_state::LOADING;
+  ctx->transition_deadline = std::chrono::steady_clock::now() + LOAD_TIMEOUT;
   ctx->ended = false;
   ctx->failure_reason.clear();
   ctx->last_failure_wake_ns = 0;
@@ -1391,6 +1396,7 @@ static void apply_unload_locked(starfish_ctx *ctx,
   ctx->eos_pushed = false;
   ctx->ended = false;
   clear_queues_locked(ctx);
+  ctx->transition_deadline = std::chrono::steady_clock::now() + UNLOAD_TIMEOUT;
   ctx->state = call_unload ? pipeline_state::UNLOADING
                            : pipeline_state::IDLE;
 
@@ -1433,6 +1439,25 @@ static void worker_loop(starfish_ctx *ctx) {
 
     if (ctx->flush_requested) {
       apply_flush_locked(ctx, lk);
+      continue;
+    }
+
+    // An accepted SDK command may never receive its completion event.
+    // Recovery unloads have no caller waiting in starfish_ctx_unload().
+    if ((ctx->state == pipeline_state::LOADING ||
+         ctx->state == pipeline_state::UNLOADING) &&
+        std::chrono::steady_clock::now() >= ctx->transition_deadline) {
+      if (ctx->state == pipeline_state::LOADING) {
+        mp_warn(ctx->log, "Starfish LOADCOMPLETED timeout\n");
+        mark_pipeline_failed_locked(ctx, "load-timeout");
+      } else {
+        mp_warn(ctx->log, "Starfish UNLOADCOMPLETED timeout, forcing IDLE\n");
+        ctx->state = pipeline_state::IDLE;
+        ctx->cv.notify_all();
+        lk.unlock();
+        wake_all(ctx);
+        lk.lock();
+      }
       continue;
     }
 
@@ -1861,7 +1886,7 @@ bool starfish_ctx_unload(struct starfish_ctx *ctx) {
         ctx->unload_requested = true;
       ctx->cv.notify_all();
       const auto deadline =
-          std::chrono::steady_clock::now() + std::chrono::seconds(2);
+          std::chrono::steady_clock::now() + UNLOAD_TIMEOUT;
       while ((ctx->state != pipeline_state::IDLE || ctx->unload_requested) &&
              !ctx->stop) {
         if (ctx->cv.wait_until(lk, deadline) == std::cv_status::timeout)

@@ -39,7 +39,7 @@ struct StarfishMediaAPIs {
     }
     bool Unload() {
         ++unloads;
-        if (event && !delay_unload)
+        if (event && !(delay_unload && unloads == 1))
             event(PF_EVENT_TYPE_STR_STATE_UPDATE__UNLOADCOMPLETED);
         return true;
     }

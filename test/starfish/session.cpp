@@ -137,6 +137,17 @@ int main(int argc, char **argv) {
         mp_require(wait_for([] { return SDK::flushes == 1; }));
         SDK::event(PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM);
         mp_require(!starfish_ctx_has_ended(ctx));
+    } else if (test == "unload-delay") {
+        SDK::delay_unload = true;
+        feed(ctx, 0);
+        mp_require(wait_for([] { return SDK::plays == 1; }));
+        SDK::event(PF_EVENT_TYPE_INT_ERROR);
+        mp_require(starfish_ctx_flush(ctx, 20));
+        mp_require(wait_for([] { return SDK::unloads == 1; }));
+        mp_require(wait_for([&] {
+            return starfish_ctx_feed_video(ctx, "v", 1, 20, true) == STARFISH_FEED_OK;
+        }));
+        mp_require(wait_for([] { return SDK::loads == 2; }));
     } else if (test == "acb") {
         mp_require(starfish_ctx_set_window_id(ctx, nullptr));
         feed(ctx, 0);

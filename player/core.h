@@ -30,6 +30,7 @@
 #include "options/options.h"
 #include "osdep/als.h"
 #include "osdep/threads.h"
+#include "starfish_rate.h"
 #include "sub/osd.h"
 #include "video/mp_image.h"
 #include "video/out/vo.h"
@@ -358,6 +359,7 @@ typedef struct MPContext {
     bool display_sync_active;
     double audio_drift_compensation;
     double avd_filtered;
+    struct starfish_rate_change starfish_rate;
     int64_t starfish_audio_sync_last_ns;
     int64_t starfish_audio_sync_last_log_ns;
     int64_t starfish_audio_sync_start_ns;

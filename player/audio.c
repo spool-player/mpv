@@ -215,15 +215,45 @@ void audio_update_volume(struct MPContext *mpctx)
     ao_set_gain(ao_c->ao, gain);
 }
 
+static bool playing_split_audio(struct MPContext *mpctx)
+{
+    return starfish_split_clock(mpctx) && mpctx->ao &&
+           mpctx->audio_status == STATUS_PLAYING &&
+           mpctx->video_status == STATUS_PLAYING && !get_internal_paused(mpctx);
+}
+
+static void update_starfish_rate(struct MPContext *mpctx)
+{
+    struct starfish_rate_change *rate = &mpctx->starfish_rate;
+    if (rate->until_ns && playing_split_audio(mpctx)) {
+        double wait = MP_TIME_NS_TO_S(rate->until_ns - mp_time_ns());
+        if (wait > 0) {
+            mp_set_timeout(mpctx, wait);
+            return;
+        }
+    }
+    rate->until_ns = 0;
+    if (is_starfish_video_out(mpctx))
+        vo_control(mpctx->video_out, VOCTRL_SET_PLAYBACK_SPEED, &mpctx->opts->playback_speed);
+}
+
 // Call this if opts->playback_speed or mpctx->speed_factor_* change.
 void update_playback_speed(struct MPContext *mpctx)
 {
+    // A speed command changes future audio frames. Keep the independent
+    // picture clock at the old rate until the queued audio has played.
+    // Resampler corrections must not move this deadline.
+    if (mpctx->video_speed != mpctx->opts->playback_speed && playing_split_audio(mpctx)) {
+        double delay = ao_get_delay(mpctx->ao);
+        mpctx->starfish_rate = (struct starfish_rate_change){
+            .old_speed = mpctx->video_speed,
+            .until_ns = mp_time_ns_add(mp_time_ns(), delay),
+        };
+    }
     mpctx->audio_speed = mpctx->opts->playback_speed * mpctx->speed_factor_a;
     mpctx->video_speed = mpctx->opts->playback_speed * mpctx->speed_factor_v;
 
-    if (is_starfish_video_out(mpctx))
-        vo_control(mpctx->video_out, VOCTRL_SET_PLAYBACK_SPEED, &mpctx->opts->playback_speed);
-
+    update_starfish_rate(mpctx);
     update_speed_filters(mpctx);
 }
 
@@ -678,7 +708,11 @@ double playing_audio_pts(struct MPContext *mpctx)
     double pts = written_audio_pts(mpctx);
     if (pts == MP_NOPTS_VALUE || !mpctx->ao)
         return pts;
-    return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);
+    double delay = ao_get_delay(mpctx->ao);
+    if (mpctx->starfish_rate.until_ns)
+        return pts - starfish_queued_time(mpctx->starfish_rate, mp_time_ns(),
+                                          delay, mpctx->audio_speed);
+    return pts - mpctx->audio_speed * delay;
 }
 
 // This garbage is needed for untimed AOs. These consume audio infinitely fast,
@@ -1185,6 +1219,9 @@ void audio_start_ao(struct MPContext *mpctx)
 void fill_audio_out_buffers(struct MPContext *mpctx)
 {
     struct MPOpts *opts = mpctx->opts;
+
+    if (mpctx->starfish_rate.until_ns)
+        update_starfish_rate(mpctx);
 
     if (mpctx->ao && ao_query_and_reset_events(mpctx->ao, AO_EVENT_RELOAD))
         reload_audio_output(mpctx);

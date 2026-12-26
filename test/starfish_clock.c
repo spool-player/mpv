@@ -1,4 +1,5 @@
 #include "test_utils.h"
+#include "player/starfish_rate.h"
 #include "video/out/starfish/starfish_clock.h"
 
 int main(void)
@@ -24,4 +25,18 @@ int main(void)
     assert_true(starfish_clock_window_complete(250000000, 1000));
     assert_false(starfish_clock_rate_stable(1, 1500));
     assert_false(starfish_clock_rate_stable(1.5, 1000));
+
+    // 4800 old-rate samples queued at 48 kHz. The 1 -> 3 step must not
+    // invent a 200 ms phase error, even as new-rate audio fills the queue.
+    struct starfish_rate_change rate = {.old_speed = 1, .until_ns = 1100000000};
+    for (int n = 0; n <= 4800; n += 240) {
+        int64_t now = 1000000000 + n * 1000000000LL / 48000;
+        double end = 0.100 + n * 3.0 / 48000;
+        double playing = end - starfish_queued_time(rate, now, 0.100, 3);
+        assert_true(fabs(playing - n / 48000.0) < 1e-9);
+    }
+    rate.old_speed = 3;
+    assert_true(fabs(starfish_queued_time(rate, 1050000000, 0.1, 1) - 0.2) < 1e-9);
+    assert_true(fabs(starfish_queued_time(rate, 1100000000, 0.1, 1) - 0.1) < 1e-9);
+    assert_true(fabs(starfish_queued_time(rate, 1000000000, 0.03, 1) - 0.09) < 1e-9);
 }

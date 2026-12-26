@@ -3078,8 +3078,11 @@ Subtitles
     How ``--sub-image-color`` is applied (default: replace).
 
     :replace: The glyph fill becomes exactly the requested color.
-    :retint:  Each palette entry keeps its own lightness and takes the hue and
-              chroma of the requested color. Preserves gradient fills.
+    :retint:  Keep the fill's lightness and apply the requested hue and chroma.
+              An outline color override fades out toward the fill.
+
+    Both modes preserve the original palette alpha values. A nonzero target
+    alpha enables recoloring without changing the opacity of the subtitle.
 
 ``--sub-image-outline-color=<color>``
     Recolor the outline and shadow of image subtitles (default: fully

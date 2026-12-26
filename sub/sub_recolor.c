@@ -199,13 +199,13 @@ bool mp_sub_recolor_palette(uint32_t *pal, int n_colors, const int *counts,
 
         struct color3 out;
         if (opts->mode == MP_SUB_RECOLOR_RETINT) {
-            // Keep this entry's own lightness, take hue and chroma from the
-            // target, faded out toward the outline. Gradient fills survive.
+            // Keep the fill's lightness. Fade the outline correction out
+            // with coverage so that it does not flatten gradient fills.
             struct color3 lab = srgb_to_oklab(srgb);
             out = (struct color3){{
-                lab.v[0],
-                target_lab.v[1] * t,
-                target_lab.v[2] * t,
+                lab.v[0] + (target_outline_lab.v[0] - outline_lab.v[0]) * (1 - t),
+                target_lab.v[1] * t + target_outline_lab.v[1] * (1 - t),
+                target_lab.v[2] * t + target_outline_lab.v[2] * (1 - t),
             }};
         } else {
             for (int c = 0; c < 3; c++) {

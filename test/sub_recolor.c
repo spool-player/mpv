@@ -135,6 +135,21 @@ static void test_pgs_ramp_retint(void)
         assert_true(BLUE(pal[i]) > RED(pal[i]));
 }
 
+static void test_retint_outline(void)
+{
+    uint32_t pal[] = {0xC0202020, 0xFFD0D0D0};
+    int counts[] = {40, 200};
+    struct mp_sub_recolor opts = {
+        .color = TARGET,
+        .outline_color = 0xFFFF0000,
+        .mode = MP_SUB_RECOLOR_RETINT,
+        .ink_threshold = 16,
+    };
+    assert_true(mp_sub_recolor_palette(pal, 2, counts, &opts));
+    assert_int_equal(pal[0], 0xC0FF0000u);
+    assert_true(BLUE(pal[1]) > RED(pal[1]));
+}
+
 static void test_disabled_and_degenerate(void)
 {
     uint32_t pal[2] = {0x00000000, 0xFF000000};
@@ -159,6 +174,7 @@ int main(void)
     test_vobsub();
     test_pgs_ramp_replace();
     test_pgs_ramp_retint();
+    test_retint_outline();
     test_disabled_and_degenerate();
     return 0;
 }

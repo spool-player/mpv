@@ -1714,6 +1714,8 @@ static void backend_event_cb(void *opaque, enum sf_backend_event_type type,
     wake_audio = true;
     break;
   case SF_EVENT_END_OF_STREAM:
+    if (!ctx->eos_pushed || ctx->flush_requested)
+      break;
     mp_info(ctx->log, "Starfish StateUpdate: ENDOFSTREAM\n");
     ctx->ended = true;
     wake_video = true;

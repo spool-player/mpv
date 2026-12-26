@@ -130,6 +130,13 @@ int main(int argc, char **argv) {
         mp_require(wait_for([] { return SDK::plays == 1; }));
         mp_require(starfish_ctx_pause(ctx));
         mp_require(wait_for([&] { return starfish_ctx_is_failed(ctx); }));
+    } else if (test == "late-eos") {
+        feed(ctx, 0);
+        mp_require(wait_for([] { return SDK::plays == 1; }));
+        mp_require(starfish_ctx_flush(ctx, 20));
+        mp_require(wait_for([] { return SDK::flushes == 1; }));
+        SDK::event(PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM);
+        mp_require(!starfish_ctx_has_ended(ctx));
     } else if (test == "acb") {
         mp_require(starfish_ctx_set_window_id(ctx, nullptr));
         feed(ctx, 0);

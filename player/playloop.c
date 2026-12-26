@@ -834,8 +834,12 @@ static void handle_update_cache(struct MPContext *mpctx)
         // underrun detection.)
         bool output_underrun = false;
 
-        if (mpctx->ao_chain)
-            output_underrun |= mpctx->ao_chain->underrun;
+        // The sound can run dry before the reader does. Its one-time note is
+        // gone by then, but ao_underrun lasts until the sound plays again.
+        if (mpctx->ao_chain) {
+            output_underrun |= mpctx->ao_chain->underrun
+                || mpctx->ao_chain->ao_underrun;
+        }
         if (mpctx->vo_chain)
             output_underrun |= mpctx->vo_chain->underrun;
 

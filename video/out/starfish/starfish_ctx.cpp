@@ -898,8 +898,14 @@ static bool play_locked(starfish_ctx *ctx, std::unique_lock<std::mutex> &lk) {
   bool primed = ctx->state == pipeline_state::LOADED && ctx->rate_attempts &&
                 ctx->play_rate_millis == 1000;
   ctx->rate_attempts = primed ? 1 : 0;
-  if (ctx->play_rate_millis != 1000 || changed)
+  if (ctx->play_rate_millis != 1000 || changed) {
+    const pipeline_state before = ctx->state;
     send_rate_locked(ctx, lk);
+    // The lock was released: an error, a seek or closing goes first.
+    if (ctx->state != before || ctx->stop || ctx->flush_requested ||
+        ctx->unload_requested)
+      return true;
+  }
 
   ctx->state = pipeline_state::PLAYING;
   lk.unlock();

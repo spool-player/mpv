@@ -33,7 +33,7 @@ struct StarfishMediaAPIs {
     inline static bool delay_unload, fail_pause;
 
     inline static std::atomic<int> rates, pauses, before_play, speed{1000};
-    inline static std::atomic<int> refuse, ignore, fail_at;
+    inline static std::atomic<int> refuse, ignore, fail_at, error_at;
     inline static bool clock_enabled, restore_on_play;
     using Clock = std::chrono::steady_clock;
     Clock::time_point anchor;
@@ -86,6 +86,8 @@ struct StarfishMediaAPIs {
         if (clock_enabled && plays)
             getCurrentPlaytime();
         int attempt = ++rates;
+        if (attempt == error_at)
+            event(PF_EVENT_TYPE_INT_ERROR);
         if (attempt <= refuse || attempt == fail_at)
             return false;
         if (attempt > ignore)

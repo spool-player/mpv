@@ -8,6 +8,7 @@ session = executable('starfish-session', 'session.cpp',
                      link_with: test_utils)
 foreach scenario : [
     'rate', 'refused', 'ignored', 'ignored-always', 'superseded', 'rate-play', 'rate-seek',
+    'rate-error',
     'no-audio', 'audio-open-failed',
     'smoke', 'late', 'feed-error', 'load-error', 'acb', 'play-error', 'pause-error',
     'seek-gap', 'backward', 'second', 'eos-error', 'empty', 'short', 'late-eos', 'unload-delay',

@@ -89,6 +89,19 @@ int main(int argc, char **argv) {
         mp_require(wait_for([] { return SDK::plays == 2 && SDK::speed == 2000; }));
         mp_require(SDK::before_play == (test == "rate-play" ? 3 : 4));
         mp_require(SDK::rates == 5);
+    } else if (test == "rate-error") {
+        feed(ctx, 0);
+        mp_require(wait_for([] { return SDK::rates == 2; }));
+        mp_require(starfish_ctx_pause(ctx));
+        mp_require(wait_for([] { return SDK::pauses == 1; }));
+        // The error arrives during the call that precedes Play.
+        SDK::error_at = 3;
+        mp_require(starfish_ctx_set_playback_speed(ctx, 2));
+        mp_require(starfish_ctx_resume(ctx));
+        mp_require(wait_for([] { return SDK::rates >= 3; }));
+        std::this_thread::sleep_for(100ms);
+        mp_require(starfish_ctx_is_failed(ctx));
+        mp_require(SDK::plays == 1);
     } else if (test == "smoke") {
         feed(ctx, 0);
         mp_require(wait_for([] { return SDK::plays == 1; }));

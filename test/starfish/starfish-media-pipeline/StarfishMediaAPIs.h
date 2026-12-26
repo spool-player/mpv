@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <player-factory/customplayer.hpp>
@@ -30,6 +32,13 @@ struct StarfishMediaAPIs {
     inline static bool delay_load, fail_load, fail_play, fail_eos, error_on_feed;
     inline static bool delay_unload, fail_pause;
 
+    inline static std::atomic<int> rates, pauses, before_play, speed{1000};
+    inline static std::atomic<int> refuse, ignore, fail_at;
+    inline static bool clock_enabled, restore_on_play;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point anchor;
+    int64_t pts = 0;
+
     bool Load(const char *, Callback callback, void *data) {
         event = [=](int type) { callback(type, 0, "", data); };
         ++loads;
@@ -43,9 +52,16 @@ struct StarfishMediaAPIs {
             event(PF_EVENT_TYPE_STR_STATE_UPDATE__UNLOADCOMPLETED);
         return true;
     }
-    bool Play() { ++plays; return !fail_play; }
-    bool Pause() { return !fail_pause; }
-    bool flush() { ++flushes; return true; }
+    bool Play() {
+        before_play = rates.load();
+        if (restore_on_play)
+            speed = 1000;
+        anchor = Clock::now();
+        ++plays;
+        return !fail_play;
+    }
+    bool Pause() { ++pauses; return !fail_pause; }
+    bool flush() { speed = 1000; ++flushes; return true; }
     bool pushEOS() {
         ++ends;
         if (!fail_eos)
@@ -59,9 +75,28 @@ struct StarfishMediaAPIs {
         return "Ok";
     }
     bool setTimeToDecode(const char *) { return true; }
-    bool SetPlayRate(const char *) { return true; }
+    bool SetPlayRate(const char *payload) {
+        const char *value = std::strchr(std::strstr(payload, "playRate"), ':') + 1;
+        int rate = std::stod(value) * 1000;
+        if (clock_enabled && plays)
+            getCurrentPlaytime();
+        int attempt = ++rates;
+        if (attempt <= refuse || attempt == fail_at)
+            return false;
+        if (attempt > ignore)
+            speed = rate;
+        return true;
+    }
     bool notifyForeground() { return true; }
     bool setHdrInfo(const char *) { return true; }
     std::string getMediaID() { return "test"; }
-    int64_t getCurrentPlaytime() { return -1; }
+    int64_t getCurrentPlaytime() {
+        if (!clock_enabled)
+            return -1;
+        auto now = Clock::now();
+        pts += std::chrono::duration_cast<std::chrono::nanoseconds>(now - anchor).count()
+               * speed / 1000;
+        anchor = now;
+        return pts / 40000000 * 40000000;
+    }
 };

@@ -45,7 +45,51 @@ int main(int argc, char **argv) {
     auto *ctx = starfish_ctx_create(nullptr);
     mp_require(starfish_ctx_set_window_id(ctx, "window"));
     configure(ctx, 25);
-    if (test == "smoke") {
+    if (test == "rate" || test == "refused" || test == "ignored" ||
+        test == "ignored-always" || test == "superseded") {
+        SDK::clock_enabled = true;
+        feed(ctx, 0);
+        feed(ctx, 1);
+        mp_require(wait_for([&] {
+            double pts;
+            int64_t host;
+            bool provisional, buffering;
+            return starfish_ctx_get_video_clock(ctx, &pts, &host, &provisional, &buffering)
+                   && !provisional;
+        }));
+        mp_require(SDK::rates == 2);
+        SDK::refuse = test == "refused" ? 4 : test == "superseded" ? 3 : 0;
+        SDK::ignore = test == "ignored" ? 3 : test == "ignored-always" ? 99 : 0;
+        mp_require(starfish_ctx_set_playback_speed(ctx, 1.5));
+        mp_require(wait_for([] { return SDK::rates >= 3; }));
+        if (test == "superseded")
+            mp_require(starfish_ctx_set_playback_speed(ctx, 1.25));
+        std::this_thread::sleep_for(850ms);
+        int expected = test == "rate" ? 3 : test == "refused" || test == "ignored-always" ? 5 : 4;
+        mp_require(SDK::rates == expected);
+        mp_require(SDK::speed == (test == "ignored-always" ? 1000 :
+                                  test == "superseded" ? 1250 : 1500));
+    } else if (test == "rate-play" || test == "rate-seek") {
+        SDK::restore_on_play = true;
+        feed(ctx, 0);
+        mp_require(wait_for([] { return SDK::rates == 2; }));
+        if (test == "rate-play") {
+            mp_require(starfish_ctx_pause(ctx));
+            mp_require(wait_for([] { return SDK::pauses == 1; }));
+            SDK::fail_at = 4;
+            mp_require(starfish_ctx_set_playback_speed(ctx, 2));
+            mp_require(starfish_ctx_resume(ctx));
+        } else {
+            mp_require(starfish_ctx_set_playback_speed(ctx, 2));
+            mp_require(wait_for([] { return SDK::speed == 2000; }));
+            mp_require(starfish_ctx_flush(ctx, 20));
+            mp_require(wait_for([] { return SDK::flushes == 1; }));
+            feed(ctx, 20);
+        }
+        mp_require(wait_for([] { return SDK::plays == 2 && SDK::speed == 2000; }));
+        mp_require(SDK::before_play == (test == "rate-play" ? 3 : 4));
+        mp_require(SDK::rates == 5);
+    } else if (test == "smoke") {
         feed(ctx, 0);
         mp_require(wait_for([] { return SDK::plays == 1; }));
         mp_require(starfish_ctx_push_eos(ctx));

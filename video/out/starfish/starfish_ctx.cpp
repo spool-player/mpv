@@ -72,6 +72,8 @@ constexpr int64_t FAILURE_WAKE_PERIOD_NS = 250LL * 1000 * 1000;
 constexpr int64_t BUFFERLOW_STARVED_LOG_NS = 5000LL * 1000 * 1000;
 constexpr auto LOAD_TIMEOUT = std::chrono::seconds(10);
 constexpr auto UNLOAD_TIMEOUT = std::chrono::seconds(2);
+constexpr int MAX_RATE_ATTEMPTS = 3;
+constexpr int64_t RATE_RETRY_NS = 250LL * 1000 * 1000;
 constexpr auto WORKER_IDLE_WAIT = std::chrono::milliseconds(20);
 constexpr auto BUFFERFULL_BACKOFF = std::chrono::milliseconds(25);
 
@@ -208,6 +210,8 @@ struct starfish_ctx {
   bool play_requested = true;
   int play_rate_millis = 1000;
   bool play_rate_dirty = true;
+  int rate_attempts = 0;
+  int64_t rate_retry_ns = 0;
   int64_t rate_call_ns = 0;
   double prior_rate = 1.0;
   double rate_call_pts = 0.0;
@@ -861,6 +865,51 @@ static bool delayed_play_ready_locked(starfish_ctx *ctx) {
   return true;
 }
 
+static void send_rate_locked(starfish_ctx *ctx, std::unique_lock<std::mutex> &lk) {
+  const int rate = ctx->play_rate_millis;
+  const int attempt = ++ctx->rate_attempts;
+  const int64_t now = mp_time_ns();
+  lk.unlock();
+  bool ok = sf_backend_set_play_rate(ctx->backend, rate, true);
+  lk.lock();
+  mp_info(ctx->log, "Starfish SetPlayRate requested=%.3f attempt=%d returned=%d\n",
+          rate / 1000.0, attempt, ok);
+  // A new request resets the attempt count while the SDK is unlocked.
+  if (ctx->rate_attempts != attempt)
+    return;
+
+  ctx->play_rate_dirty = !ok;
+  ctx->rate_retry_ns = ok ? 0 : mp_time_ns() + RATE_RETRY_NS;
+  ctx->rate_call_ns = 0;
+  if (ok && ctx->play_requested && ctx->prior_rate != rate / 1000.0) {
+    ctx->rate_call_ns = now;
+    ctx->rate_call_pts = ctx->clock_sample_valid
+        ? ctx->clock_sample_pts + ctx->prior_rate * ((now - ctx->clock_sample_host_ns) / 1e9)
+        : MP_NOPTS_VALUE;
+  }
+}
+
+static bool play_locked(starfish_ctx *ctx, std::unique_lock<std::mutex> &lk) {
+  // Play can restore the previous speed, and a new segment can drop it.
+  // Prime immediately before Play and check the result again afterwards.
+  bool changed = ctx->play_rate_dirty && !ctx->rate_attempts;
+  if (!changed)
+    ctx->prior_rate = 1.0;
+  bool primed = ctx->state == pipeline_state::LOADED && ctx->rate_attempts &&
+                ctx->play_rate_millis == 1000;
+  ctx->rate_attempts = primed ? 1 : 0;
+  if (ctx->play_rate_millis != 1000 || changed)
+    send_rate_locked(ctx, lk);
+
+  ctx->state = pipeline_state::PLAYING;
+  lk.unlock();
+  bool ok = sf_backend_play(ctx->backend);
+  lk.lock();
+  if (ok)
+    send_rate_locked(ctx, lk);
+  return ok;
+}
+
 static bool maybe_start_delayed_play_locked(starfish_ctx *ctx,
                                             std::unique_lock<std::mutex> &lk) {
   if (!delayed_play_ready_locked(ctx))
@@ -869,15 +918,7 @@ static bool maybe_start_delayed_play_locked(starfish_ctx *ctx,
   const int64_t target_ns = ctx->play_after_preroll_target_ns;
   ctx->play_after_preroll_pending = false;
   ctx->play_after_preroll_target_ns = INT64_MIN;
-  ctx->state = pipeline_state::PLAYING;
-  const int play_rate_millis = ctx->play_rate_millis;
-  ctx->play_rate_dirty = false;
-
-  lk.unlock();
-  bool ok = sf_backend_play(ctx->backend);
-  sf_backend_set_play_rate(ctx->backend, play_rate_millis, true);
-  lk.lock();
-
+  bool ok = play_locked(ctx, lk);
   if (!ok) {
       mp_warn(ctx->log, "Starfish delayed Play failed target=%.3f\n", (double)target_ns / 1e9);
       mark_pipeline_failed_locked(ctx, "play-failed");
@@ -1303,17 +1344,27 @@ static void sample_clock_if_due(starfish_ctx *ctx,
   }
   new_ns = accept_clock_sample_locked(ctx, new_ns, sample.host_time_ns, true);
   if (ctx->rate_call_ns) {
-    // First observation more than one 24 Hz frame off the old trajectory.
-    // Include the SDK call and the time needed to observe a quantized change.
+    // After Play there may be no pre-call sample. Start with the first
+    // frame on the new timeline, never a projection across a seek or pause.
+    if (ctx->rate_call_pts == MP_NOPTS_VALUE) {
+      ctx->rate_call_ns = ctx->clock_sample_host_ns;
+      ctx->rate_call_pts = ctx->clock_sample_pts;
+    }
     double elapsed = (ctx->clock_sample_host_ns - ctx->rate_call_ns) / 1e9;
     double delta = ctx->clock_sample_pts - ctx->rate_call_pts;
-    if (elapsed > 0 && std::abs(delta - elapsed * ctx->prior_rate) > 0.05) {
-      mp_info(ctx->log, "Starfish first rate change requested=%.3f baseline=%.3f observed_ms=%.1f\n",
+    double change = ctx->play_rate_millis / 1000.0 - ctx->prior_rate;
+    double frame = ctx->fps > 0 ? 1.0 / ctx->fps : 0.05;
+    // Wait for 50 ms of separation from the old trajectory, one frame
+    // and enough margin for the SDK call and clock sampling.
+    if (elapsed > 0 && std::copysign(1.0, change) * (delta - elapsed * ctx->prior_rate) > 0.05) {
+      mp_info(ctx->log, "Starfish first rate change requested=%.3f baseline=%.3f "
+              "observed_ms=%.1f confirmed attempt=%d\n",
               ctx->play_rate_millis / 1000.0, ctx->prior_rate,
-              (now - ctx->rate_call_ns) / 1e6);
+              (now - ctx->rate_call_ns) / 1e6, ctx->rate_attempts);
       ctx->rate_call_ns = 0;
-    } else if (elapsed > 2.5) {
+    } else if (elapsed > 0.05 / std::abs(change) + frame / ctx->prior_rate + 0.1) {
       ctx->rate_call_ns = 0;
+      ctx->play_rate_dirty = ctx->rate_attempts < MAX_RATE_ATTEMPTS;
     }
   }
   if (ctx->clock_export_ready && !ctx->started) {
@@ -1511,21 +1562,16 @@ static void worker_loop(starfish_ctx *ctx) {
       if (ctx->state == pipeline_state::PLAYING && ctx->started)
         maybe_log_worker_status_locked(ctx, "periodic");
 
-      if (ctx->play_rate_dirty) {
-        const int play_rate_millis = ctx->play_rate_millis;
-        ctx->play_rate_dirty = false;
-        if (ctx->started && ctx->clock_sample_valid) {
-          ctx->rate_call_ns = mp_time_ns();
-          ctx->rate_call_pts = ctx->clock_sample_pts + ctx->prior_rate *
-              ((ctx->rate_call_ns - ctx->clock_sample_host_ns) / 1e9);
-        }
-        lk.unlock();
-        const bool ok = sf_backend_set_play_rate(ctx->backend,
-                                                 play_rate_millis, true);
-        lk.lock();
-        if (!ok)
-          mp_warn(ctx->log, "Starfish SetPlayRate failed rate=%.3f\n",
-                  play_rate_millis / 1000.0);
+      // Keep the original 1x command before initial segment setup. Other
+      // preroll and paused requests go directly through play_locked().
+      bool initial_rate = ctx->state == pipeline_state::LOADED && ctx->need_segment &&
+                          ctx->play_rate_millis == 1000 && ctx->prior_rate == 1.0 &&
+                          !ctx->rate_attempts;
+      bool playing = ctx->state == pipeline_state::PLAYING && ctx->play_requested &&
+                     !ctx->need_segment && !ctx->play_after_preroll_pending;
+      if (ctx->play_rate_dirty && (initial_rate || playing) &&
+          ctx->rate_attempts < MAX_RATE_ATTEMPTS && mp_time_ns() >= ctx->rate_retry_ns) {
+        send_rate_locked(ctx, lk);
         continue;
       }
 
@@ -1549,13 +1595,7 @@ static void worker_loop(starfish_ctx *ctx) {
           !ctx->need_segment && !ctx->play_after_preroll_pending &&
           (ctx->state == pipeline_state::PAUSED ||
            ctx->state == pipeline_state::LOADED)) {
-        ctx->state = pipeline_state::PLAYING;
-        const int play_rate_millis = ctx->play_rate_millis;
-        ctx->play_rate_dirty = false;
-        lk.unlock();
-        bool ok = sf_backend_play(ctx->backend);
-        sf_backend_set_play_rate(ctx->backend, play_rate_millis, true);
-        lk.lock();
+        bool ok = play_locked(ctx, lk);
         if (!ok) {
           mp_warn(ctx->log, "Starfish Play failed\n");
           mark_pipeline_failed_locked(ctx, "play-failed");
@@ -2039,7 +2079,10 @@ bool starfish_ctx_set_playback_speed(struct starfish_ctx *ctx, double speed) {
     if (ctx->play_rate_millis == rate)
       return true;
     mp_info(ctx->log, "Starfish requested rate=%.3f\n", rate / 1000.0);
-    ctx->prior_rate = ctx->play_rate_millis / 1000.0;
+    if (!ctx->play_rate_dirty)
+      ctx->prior_rate = ctx->play_rate_millis / 1000.0;
+    ctx->rate_attempts = 0;
+    ctx->rate_retry_ns = 0;
     ctx->rate_call_ns = 0;
     ctx->play_rate_millis = rate;
     ctx->play_rate_dirty = true;

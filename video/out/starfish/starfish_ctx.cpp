@@ -1648,7 +1648,8 @@ static void worker_loop(starfish_ctx *ctx) {
              (is_loaded_state(ctx->state) &&
               ((should_feed_packets_locked(ctx) &&
                 (!ctx->video_queue.empty() || !ctx->audio_queue.empty())) ||
-               (ctx->eos_pending && !ctx->eos_pushed) ||
+               (ctx->eos_pending && !ctx->eos_pushed &&
+                ctx->video_queue.empty() && ctx->audio_queue.empty()) ||
                (ctx->play_requested &&
                 !ctx->need_segment && !ctx->play_after_preroll_pending &&
                 (ctx->state == pipeline_state::PAUSED ||

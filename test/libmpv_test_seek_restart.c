@@ -50,5 +50,8 @@ int main(int argc, char **argv)
     wait_for_restart();
     seek_to("0.8");
     seek_to("1.4");
+    set_property_string("pause", "yes");
+    set_property_string("audio-delay", "0.5");
+    seek_to("0");
     return 0;
 }

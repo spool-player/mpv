@@ -1305,7 +1305,10 @@ static void handle_playback_restart(struct MPContext *mpctx)
         }
 
         audio_start_ao(mpctx);
-        if (mpctx->audio_status == STATUS_READY)
+        // Only split-clock playback waits for a live video clock. A normal
+        // audio gap cannot count down while paused. Report the seek now and
+        // let fill_audio_out_buffers() start the AO when playback resumes.
+        if (mpctx->audio_status == STATUS_READY && starfish_split_clock(mpctx))
             return;
     }
 

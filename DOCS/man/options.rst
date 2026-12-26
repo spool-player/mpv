@@ -3019,8 +3019,9 @@ Subtitles
 ``--sub-sdf-softness=<0.5-2.0>``
     Set the anti-aliasing ramp width used when reconstructing image subtitles
     with the signed-distance scaler (default: 1.0). Values below 1.0 produce a
-    crisper edge; values above 1.0 produce a softer edge. Downscaling always
-    uses exact area coverage and is unaffected by this option.
+    crisper edge and values above 1.0 produce a softer edge. When either
+    dimension is reduced below 98% of its source size, the scaler uses area
+    coverage and ignores this option.
 
 ``--sub-sdf-shadow=<yes|no>``
     Add an analytic two-layer black shadow while reconstructing image
@@ -3042,8 +3043,6 @@ Subtitles
 ``--sub-sdf-shadow-dither=<yes|no>``
     Apply triangular-PDF output dithering to partial shadow coverage to prevent
     visible banding (default: yes).
-
-
 
 ``--sub-gray``
     Convert image subtitles to grayscale. Can help to make yellow DVD/Vobsubs

@@ -12,10 +12,12 @@
 
 #include "common/common.h"
 
+struct sub_bitmap;
 struct sub_bitmaps;
 struct mp_osd_res;
 
 struct mp_rect mp_image_subtitle_viewport(struct mp_osd_res output, bool allow_margins);
+struct mp_rect mp_image_subtitle_ink(const struct sub_bitmap *part, int extend);
 float mp_image_subtitle_text_scale(
     const struct sub_bitmaps *imgs, int extend, float user_scale, struct mp_rect visible);
 void mp_image_subtitle_reposition_all(struct sub_bitmaps *imgs, int extend, struct mp_rect visible, float sub_pos);

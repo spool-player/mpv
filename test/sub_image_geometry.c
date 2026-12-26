@@ -47,6 +47,14 @@ static void assert_rect_matches(struct mp_rect actual, struct mp_rect expected)
     assert_int_equal(actual.y1, expected.y1);
 }
 
+static void test_ink_uses_display_dimensions(void)
+{
+    struct sub_bitmap part = bitmap(30, 40, 110, 50);
+    part.dw = 220;
+    part.dh = 150;
+    assert_rect_matches(mp_image_subtitle_ink(&part, 5), (struct mp_rect) { 40, 55, 240, 175 });
+}
+
 static void test_authored_y_normalizes_to_one_anchor(void)
 {
     struct mp_rect visible = { 0, 0, 1920, 1080 };
@@ -277,6 +285,7 @@ static void test_bitmap_text_scale_detects_alpha_row_height(void)
 
 int main(void)
 {
+    test_ink_uses_display_dimensions();
     test_authored_y_normalizes_to_one_anchor();
     test_bottom_anchored_multipart_scale();
     test_padding_noops_and_top_clamp();

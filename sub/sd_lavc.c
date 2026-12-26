@@ -605,11 +605,6 @@ static struct sub *get_current(struct sd_lavc_priv *priv, double pts)
     return current;
 }
 
-static struct mp_rect part_ink(struct sub_bitmap *b, int extend)
-{
-    return (struct mp_rect) { b->x + extend, b->y + extend, b->x + b->w - extend, b->y + b->h - extend };
-}
-
 static int compare_int(const void *pa, const void *pb)
 {
     return *(const int *)pa - *(const int *)pb;
@@ -640,7 +635,7 @@ static void reposition_bitmaps(struct sd *sd, struct sub_bitmaps *res, int exten
     // blocks of text. Unioning every part instead would drag a translated sign
     // at the top of the frame down onto the dialogue.
     for (int i = 0; i < n; i++)
-        block_of[i] = mp_rect_h(part_ink(&res->parts[i], extend));
+        block_of[i] = mp_rect_h(mp_image_subtitle_ink(&res->parts[i], extend));
     qsort(block_of, n, sizeof(block_of[0]), compare_int);
     int max_gap = MPMAX(1, block_of[n / 2] * 3 / 2);
 
@@ -649,9 +644,9 @@ static void reposition_bitmaps(struct sd *sd, struct sub_bitmaps *res, int exten
         order[i] = i;
     for (int i = 1; i < n; i++) {
         int cur = order[i];
-        int y = part_ink(&res->parts[cur], extend).y0;
+        int y = mp_image_subtitle_ink(&res->parts[cur], extend).y0;
         int j = i - 1;
-        while (j >= 0 && part_ink(&res->parts[order[j]], extend).y0 > y) {
+        while (j >= 0 && mp_image_subtitle_ink(&res->parts[order[j]], extend).y0 > y) {
             order[j + 1] = order[j];
             j--;
         }
@@ -661,7 +656,7 @@ static void reposition_bitmaps(struct sd *sd, struct sub_bitmaps *res, int exten
     int num_blocks = 0;
     int prev_bottom = 0;
     for (int i = 0; i < n; i++) {
-        struct mp_rect ink = part_ink(&res->parts[order[i]], extend);
+        struct mp_rect ink = mp_image_subtitle_ink(&res->parts[order[i]], extend);
         if (i == 0 || ink.y0 - prev_bottom > max_gap) {
             blocks[num_blocks++] = ink;
             prev_bottom = ink.y1;

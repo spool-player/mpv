@@ -785,7 +785,7 @@ static bool try_start_load(starfish_ctx *ctx,
   ctx->failure_reason.clear();
   ctx->last_failure_wake_ns = 0;
   ctx->eos_pushed = false;
-  ctx->eos_pending = false;
+  // A short stream can already have queued its EOF before Load starts.
   prepare_segment_timeline_locked(ctx, load_pts_ns, "initial-load");
 
   mp_info(ctx->log,
@@ -2386,6 +2386,12 @@ bool starfish_ctx_push_eos(struct starfish_ctx *ctx) {
     std::lock_guard<std::mutex> lk(ctx->lock);
     if (ctx->eos_pushed)
       return true;
+    // No keyframe made it through the decoder. There is no pipeline to
+    // drain and no SDK event that could wake the decoder at EOF.
+    if (ctx->state == pipeline_state::IDLE && ctx->video_queue.empty()) {
+      ctx->ended = true;
+      return true;
+    }
     ctx->eos_pending = true;
     ctx->ended = false;
   }

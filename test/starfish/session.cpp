@@ -115,6 +115,15 @@ int main(int argc, char **argv) {
         int64_t target;
         mp_require(!starfish_ctx_get_seek_target_ns(ctx, &target));
         mp_require(starfish_ctx_get_video_fps(ctx) == 0);
+    } else if (test == "empty") {
+        mp_require(starfish_ctx_push_eos(ctx));
+        mp_require(wait_for([&] { return starfish_ctx_has_ended(ctx); }));
+    } else if (test == "short") {
+        mp_require(starfish_ctx_configure_audio_pcm(ctx, 2, 48000, 16, nullptr, nullptr));
+        feed(ctx, 0);
+        mp_require(starfish_ctx_push_eos(ctx));
+        mp_require(starfish_ctx_feed_audio(ctx, "a", 1, 50000000) == STARFISH_FEED_OK);
+        mp_require(wait_for([&] { return starfish_ctx_has_ended(ctx); }));
     } else if (test == "pause-error") {
         SDK::fail_pause = true;
         feed(ctx, 0);

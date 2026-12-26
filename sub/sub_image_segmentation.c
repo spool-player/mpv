@@ -67,8 +67,11 @@ int mp_image_subtitle_split_columns(const struct sub_bitmap *source, int extend,
         if (boundary || (x == ink_width && group_start >= 0)) {
             int view_x0 = group_start;
             int view_x1 = MPMIN(source->w, previous + 1 + extend * 2);
-            int display_x0 = lrint(view_x0 * source->dw / (double)source->w);
-            int display_x1 = lrint(view_x1 * source->dw / (double)source->w);
+            // The decoder splits before osd_rescale_bitmaps sets dw. In
+            // that case x is still in the source bitmap's coordinate space.
+            int width = source->dw > 0 ? source->dw : source->w;
+            int display_x0 = lrint(view_x0 * width / (double)source->w);
+            int display_x1 = lrint(view_x1 * width / (double)source->w);
             struct sub_bitmap part = *source;
             part.bitmap = (uint8_t *)part.bitmap + view_x0 * 4;
             part.src_x += view_x0;

@@ -257,6 +257,14 @@ static void test_vobsub_pixel_groups_and_multiline_layout(void)
     mp_image_subtitle_reposition_all(&imgs, EXTEND, (struct mp_rect) { 0, 0, 1200, 800 }, 100);
     int ink_gap = split[1].x + EXTEND - (split[0].x + split[0].w - EXTEND);
     assert_int_equal(ink_gap, (H - EXTEND * 2) / 2);
+
+    // sd_lavc splits before the OSD assigns display dimensions.
+    source.dw = source.dh = 0;
+    count = mp_image_subtitle_split_columns(
+        &source, EXTEND, split, MP_ARRAY_SIZE(split), occupied, MP_ARRAY_SIZE(occupied));
+    assert_int_equal(count, 2);
+    assert_int_equal(split[0].x, source.x + 15 - EXTEND);
+    assert_int_equal(split[1].x, source.x + 290 - EXTEND);
 }
 
 static void test_bitmap_text_scale_detects_alpha_row_height(void)

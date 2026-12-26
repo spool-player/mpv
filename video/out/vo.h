@@ -141,6 +141,7 @@ enum mp_voctrl {
     // to it.
     VOCTRL_GET_EXTERNAL_VIDEO_CLOCK,     // struct voctrl_external_video_clock*
     VOCTRL_SET_PLAYBACK_SPEED,           // double*
+    VOCTRL_SET_AUDIO_EXPECTED,           // bool*
 };
 
 // Helper to expose what kind of content is currently playing to the VO.

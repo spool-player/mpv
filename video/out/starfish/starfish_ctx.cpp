@@ -2177,6 +2177,20 @@ bool starfish_ctx_enable_generated_dovi(struct starfish_ctx *ctx) {
   return true;
 }
 
+// The player decides whether to wait for the AO. Only the AO knows the
+// format, and a running pipeline cannot change its Load configuration.
+void starfish_ctx_set_audio_expected(struct starfish_ctx *ctx, bool expected) {
+  std::lock_guard<std::mutex> lk(ctx->lock);
+  if (ctx->state != pipeline_state::IDLE)
+    return;
+  ctx->need_audio = expected;
+  if (!expected) {
+    ctx->audio_queue.clear();
+    ctx->audio_queue_bytes = 0;
+    ctx->cv.notify_all();
+  }
+}
+
 bool starfish_ctx_configure_audio_passthrough(struct starfish_ctx *ctx,
                                               int format, int samplerate,
                                               const struct mp_chmap *channels) {

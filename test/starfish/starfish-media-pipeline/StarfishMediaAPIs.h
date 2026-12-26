@@ -39,7 +39,10 @@ struct StarfishMediaAPIs {
     Clock::time_point anchor;
     int64_t pts = 0;
 
-    bool Load(const char *, Callback callback, void *data) {
+    inline static bool need_audio;
+    inline static int first_stream;
+    bool Load(const char *payload, Callback callback, void *data) {
+        need_audio = std::strstr(payload, "\"needAudio\":true");
         event = [=](int type) { callback(type, 0, "", data); };
         ++loads;
         if (!delay_load && !fail_load)
@@ -68,7 +71,9 @@ struct StarfishMediaAPIs {
             event(PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM);
         return !fail_eos;
     }
-    std::string Feed(const char *) {
+    std::string Feed(const char *payload) {
+        if (!feeds)
+            first_stream = std::strstr(payload, "\"esData\":1") ? 1 : 2;
         if (error_on_feed)
             event(PF_EVENT_TYPE_INT_ERROR);
         ++feeds;

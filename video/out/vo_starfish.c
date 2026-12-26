@@ -669,10 +669,6 @@ static int preinit(struct vo *vo)
         return -1;
     if (!starfish_ctx_set_dovi_policy(p->ctx, p->dovi_policy))
         goto err;
-    if (p->audio_hint &&
-        !starfish_ctx_configure_audio_pcm(p->ctx, 2, 48000, 16, "S16LE",
-                                          "interleaved"))
-        goto err;
 
     if (!external_window && !vo_wayland_init(vo))
         goto err;
@@ -812,6 +808,12 @@ static int control(struct vo *vo, uint32_t request, void *data)
                    ? VO_TRUE
                    : VO_FALSE;
     }
+    case VOCTRL_SET_AUDIO_EXPECTED:
+        if (!data)
+            return VO_FALSE;
+        if (p->audio_hint)
+            starfish_ctx_set_audio_expected(p->ctx, *(bool *)data);
+        return VO_TRUE;
     case VOCTRL_SET_PLAYBACK_SPEED:
         return data && starfish_ctx_set_playback_speed(p->ctx, *(double *)data)
                    ? VO_TRUE : VO_FALSE;

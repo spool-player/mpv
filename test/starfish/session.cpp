@@ -162,12 +162,26 @@ int main(int argc, char **argv) {
     } else if (test == "empty") {
         mp_require(starfish_ctx_push_eos(ctx));
         mp_require(wait_for([&] { return starfish_ctx_has_ended(ctx); }));
+    } else if (test == "no-audio" || test == "audio-open-failed") {
+        // A selected track can disappear either before the first video
+        // packet or after video has queued while the AO tries to open.
+        starfish_ctx_set_audio_expected(ctx, true);
+        if (test == "audio-open-failed")
+            feed(ctx, 0);
+        starfish_ctx_set_audio_expected(ctx, false);
+        if (test == "no-audio")
+            feed(ctx, 0);
+        mp_require(wait_for([] { return SDK::plays == 1; }));
+        mp_require(!SDK::need_audio && SDK::first_stream == 1);
     } else if (test == "short") {
-        mp_require(starfish_ctx_configure_audio_pcm(ctx, 2, 48000, 16, nullptr, nullptr));
+        starfish_ctx_set_audio_expected(ctx, true);
         feed(ctx, 0);
+        mp_require(starfish_ctx_configure_audio_pcm(ctx, 2, 48000, 16, nullptr, nullptr));
         mp_require(starfish_ctx_push_eos(ctx));
+        mp_require(SDK::loads == 0);
         mp_require(starfish_ctx_feed_audio(ctx, "a", 1, 50000000) == STARFISH_FEED_OK);
         mp_require(wait_for([&] { return starfish_ctx_has_ended(ctx); }));
+        mp_require(SDK::need_audio && SDK::first_stream == 1 && SDK::feeds == 2);
     } else if (test == "pause-error") {
         SDK::fail_pause = true;
         feed(ctx, 0);

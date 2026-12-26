@@ -100,6 +100,8 @@ STARFISH_CTX_API bool starfish_ctx_set_video_geometry(struct starfish_ctx *ctx,
 STARFISH_CTX_API bool
 starfish_ctx_set_dovi_policy(struct starfish_ctx *ctx,
                              enum starfish_dovi_policy policy);
+STARFISH_CTX_API void
+starfish_ctx_set_audio_expected(struct starfish_ctx *ctx, bool expected);
 STARFISH_CTX_API bool
 starfish_ctx_set_audio_feed_ahead(struct starfish_ctx *ctx, double seconds);
 STARFISH_CTX_API bool

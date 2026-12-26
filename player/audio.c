@@ -416,6 +416,10 @@ static void ao_chain_set_ao(struct ao_chain *ao_c, struct ao *ao)
     if (ao_c->ao != ao) {
         mp_assert(!ao_c->ao);
         ao_c->ao = ao;
+        // The Starfish AO has already supplied its format. An alternate
+        // output will never feed the hardware video session.
+        if (!is_starfish_audio_out(ao_c->mpctx))
+            set_starfish_audio_expected(ao_c->mpctx, false);
         ao_c->ao_queue = ao_get_queue(ao_c->ao);
         ao_c->queue_filter = mp_async_queue_create_filter(ao_c->ao_filter, MP_PIN_IN, ao_c->ao_queue);
         mp_async_queue_set_notifier(ao_c->queue_filter, ao_c->ao_filter);
@@ -580,6 +584,8 @@ init_error:
     uninit_audio_chain(mpctx);
     uninit_audio_out(mpctx);
     error_on_track(mpctx, track);
+    if (!mpctx->ao_chain)
+        set_starfish_audio_expected(mpctx, false);
     return -1;
 }
 
@@ -617,6 +623,8 @@ void reinit_audio_chain(struct MPContext *mpctx)
         if (!mpctx->encode_lavc_ctx)
             uninit_audio_out(mpctx);
         error_on_track(mpctx, track);
+        if (!mpctx->ao_chain)
+            set_starfish_audio_expected(mpctx, false);
         return;
     }
     reinit_audio_chain_src(mpctx, track);

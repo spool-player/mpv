@@ -298,6 +298,12 @@ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
 
     update_window_title(mpctx, true);
 
+    // Set the gate before the first video packet, including on a reused VO.
+    struct ao_chain *audio = mpctx->ao_chain;
+    bool expect_audio = audio ? !audio->ao || is_starfish_audio_out(mpctx)
+                              : !!mpctx->current_track[0][STREAM_AUDIO];
+    set_starfish_audio_expected(mpctx, expect_audio);
+
     struct vo_chain *vo_c = talloc_zero(NULL, struct vo_chain);
     mpctx->vo_chain = vo_c;
     vo_c->log = mpctx->log;

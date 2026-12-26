@@ -28,6 +28,12 @@ static inline bool is_starfish_audio_out(struct MPContext *mpctx)
     return name && strcmp(name, "starfish") == 0;
 }
 
+static inline void set_starfish_audio_expected(struct MPContext *mpctx, bool expected)
+{
+    if (is_starfish_video_out(mpctx))
+        vo_control(mpctx->video_out, VOCTRL_SET_AUDIO_EXPECTED, &expected);
+}
+
 static inline bool starfish_split_clock(struct MPContext *mpctx)
 {
     const char *name = active_audio_out_name(mpctx);

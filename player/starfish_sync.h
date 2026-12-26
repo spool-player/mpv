@@ -44,7 +44,7 @@ static inline bool query_external_video_clock(struct MPContext *mpctx,
     if (vo_control(mpctx->video_out, VOCTRL_GET_EXTERNAL_VIDEO_CLOCK, &clock)
         != VO_TRUE)
         return false;
-    if (clock.pts == MP_NOPTS_VALUE || clock.host_time_ns <= 0)
+    if (clock.provisional || clock.buffering || clock.pts == MP_NOPTS_VALUE || clock.host_time_ns <= 0)
         return false;
     double age = MP_TIME_NS_TO_S(mp_time_ns() - clock.host_time_ns);
     if (age < 0 || age > 0.250)

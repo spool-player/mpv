@@ -153,6 +153,8 @@ enum mp_content_type {
 struct voctrl_external_video_clock {
     double pts;
     int64_t host_time_ns;
+    bool provisional; // usable for rate measurement only
+    bool buffering;
 };
 
 #define VO_TRUE         true

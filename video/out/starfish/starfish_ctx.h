@@ -166,11 +166,12 @@ STARFISH_CTX_API bool starfish_ctx_get_osd_pts(struct starfish_ctx *ctx,
 
 // Real Starfish video-master clock. The session worker samples
 // StarfishMediaAPIs::getCurrentPlaytime() periodically; this returns the most
-// recent valid sample without blocking on the SDK. Returns false during
-// pre-roll or while paused (when no recent sample exists).
+// recent valid sample without blocking on the SDK. Provisional samples
+// during preroll can verify the requested rate but must not start audio.
 STARFISH_CTX_API bool starfish_ctx_get_video_clock(struct starfish_ctx *ctx,
                                                    double *pts,
-                                                   int64_t *host_time_ns);
+                                                   int64_t *host_time_ns,
+                                                   bool *provisional, bool *buffering);
 STARFISH_CTX_API bool
 starfish_ctx_get_audio_status(struct starfish_ctx *ctx,
                               struct starfish_audio_status *status);

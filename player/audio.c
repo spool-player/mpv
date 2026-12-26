@@ -28,6 +28,7 @@
 #include "common/common.h"
 #include "common/encode.h"
 #include "common/msg.h"
+#include "options/m_property.h"
 #include "options/options.h"
 #include "osdep/timer.h"
 
@@ -49,6 +50,8 @@ enum {
     AD_WAIT = -4,
 };
 
+// Seconds between SetPlayRate and a change in the clock, pending TV data.
+#define STARFISH_RATE_LEAD 0.0
 #define STARFISH_AUDIO_SYNC_PERIOD_NS (50LL * 1000 * 1000)
 // Use a slow PI controller for independent audio and Starfish video clocks. The
 // integral term learns their persistent rate difference, while the phase term
@@ -254,9 +257,9 @@ void update_playback_speed(struct MPContext *mpctx)
     double speed = mpctx->opts->playback_speed;
     if (is_starfish_video_out(mpctx)) {
         if (mpctx->video_speed != speed && playing_split_audio(mpctx)) {
-            double delay = ao_get_delay(mpctx->ao);
+            double delay = ao_get_delay(mpctx->ao) - STARFISH_RATE_LEAD;
             starfish_schedule_rate(&mpctx->starfish_rates, mpctx->video_speed,
-                                   speed, mp_time_ns_add(mp_time_ns(), delay));
+                                   speed, mp_time_ns_add(mp_time_ns(), MPMAX(0, delay)));
             update_starfish_rate(mpctx);
         } else if (!mpctx->starfish_rates.count) {
             vo_control(mpctx->video_out, VOCTRL_SET_PLAYBACK_SPEED, &speed);
@@ -295,6 +298,7 @@ static void ao_chain_reset_state(struct ao_chain *ao_c)
 
 void reset_audio_state(struct MPContext *mpctx)
 {
+    starfish_probe_interrupt(&mpctx->starfish_probe);
     clear_starfish_rates(mpctx);
     if (mpctx->ao_chain) {
         ao_chain_reset_state(mpctx->ao_chain);
@@ -922,6 +926,14 @@ void prepare_starfish_audio_resume(struct MPContext *mpctx)
     mp_wakeup_core(mpctx);
 }
 
+static void restore_starfish_rate(struct MPContext *mpctx, double fallback, const char *reason)
+{
+    MP_WARN(mpctx, "Starfish rate mismatch reason=%s requested=%.3f measured=%.3f restoring=%.3f\n",
+            reason, mpctx->opts->playback_speed, mpctx->starfish_probe.previous, fallback);
+    if (mp_property_do("speed", M_PROPERTY_SET, &fallback, mpctx) <= 0)
+        MP_WARN(mpctx, "Failed to restore playback speed\n");
+}
+
 static void sync_audio_to_starfish_clock(struct MPContext *mpctx)
 {
     struct MPOpts *opts = mpctx->opts;
@@ -944,6 +956,7 @@ static void sync_audio_to_starfish_clock(struct MPContext *mpctx)
     double video_pts = MP_NOPTS_VALUE;
     double audio_pts = playing_audio_pts(mpctx);
     if (!query_external_video_clock(mpctx, &video_pts) || video_pts == MP_NOPTS_VALUE || audio_pts == MP_NOPTS_VALUE) {
+        starfish_probe_interrupt(&mpctx->starfish_probe);
         reset_starfish_audio_sync(mpctx);
         mp_set_timeout(mpctx, MP_TIME_NS_TO_S(STARFISH_AUDIO_SYNC_PERIOD_NS));
         return;
@@ -984,7 +997,8 @@ static void sync_audio_to_starfish_clock(struct MPContext *mpctx)
         return;
     }
 
-    if (fabs(av_diff) >= STARFISH_AUDIO_SYNC_HARD_REALIGN_THRESHOLD) {
+    if (!mpctx->starfish_probe.hold && !mpctx->starfish_rates.count &&
+        fabs(av_diff) >= STARFISH_AUDIO_SYNC_HARD_REALIGN_THRESHOLD) {
         int direction = av_diff > 0 ? 1 : -1;
         if (!mpctx->starfish_audio_sync_hard_since_ns || direction != mpctx->starfish_audio_sync_hard_direction) {
             mpctx->starfish_audio_sync_hard_since_ns = now;
@@ -998,7 +1012,10 @@ static void sync_audio_to_starfish_clock(struct MPContext *mpctx)
             mpctx->starfish_audio_sync_last_realign_ns = now;
             mpctx->starfish_audio_sync_hard_since_ns = 0;
             mpctx->starfish_audio_sync_hard_direction = 0;
+            double fallback = starfish_probe_realign(&mpctx->starfish_probe, direction);
             realign_starfish_audio_start(mpctx, target);
+            if (fallback)
+                restore_starfish_rate(mpctx, fallback, "repeated-drift");
             return;
         }
     } else {
@@ -1111,7 +1128,9 @@ static void realign_starfish_audio_start(struct MPContext *mpctx, double pts)
     if (!ao_c || !ao_c->ao)
         return;
 
-    MP_VERBOSE(mpctx, "Starfish reclip queued audio to %f\n", pts);
+    MP_INFO(mpctx, "Starfish audio realign reason=%s offset=%.3f queued=%.3f\n",
+            mpctx->audio_status == STATUS_READY ? "start" : "sustained-drift",
+            playing_audio_pts(mpctx) - pts, ao_get_delay(ao_c->ao));
     clear_starfish_rates(mpctx);
     ao_reset(ao_c->ao);
     ao_chain_reset_state(ao_c);
@@ -1230,12 +1249,58 @@ void audio_start_ao(struct MPContext *mpctx)
     mp_wakeup_core(mpctx);
 }
 
+// Probe the actual frame clock even during preroll: a rejected startup
+// rate can prevent that clock from ever passing the audio-start gate.
+static void check_starfish_rate(struct MPContext *mpctx)
+{
+    struct starfish_rate_probe *p = &mpctx->starfish_probe;
+    double speed = mpctx->opts->playback_speed;
+    if (!p->requested && speed == 1.0)
+        p->requested = p->confirmed = 1.0;
+    int64_t now = mp_time_ns();
+    if (speed != p->requested) {
+        starfish_probe_begin(p, speed);
+        // Wait for a frame sampled after the request.
+        p->next_poll_ns = now + STARFISH_AUDIO_SYNC_PERIOD_NS;
+    }
+    if (!p->active)
+        return;
+
+    struct voctrl_external_video_clock clock = {0};
+    if (get_internal_paused(mpctx) || mpctx->video_status == STATUS_EOF ||
+        mpctx->play_dir < 0) {
+        starfish_probe_interrupt(p);
+        return;
+    }
+    if (now < p->next_poll_ns) {
+        mp_set_timeout(mpctx, MP_TIME_NS_TO_S(p->next_poll_ns - now));
+        return;
+    }
+    p->next_poll_ns = now + STARFISH_AUDIO_SYNC_PERIOD_NS;
+    mp_set_timeout(mpctx, MP_TIME_NS_TO_S(STARFISH_AUDIO_SYNC_PERIOD_NS));
+    if (vo_control(mpctx->video_out, VOCTRL_GET_EXTERNAL_VIDEO_CLOCK, &clock) != VO_TRUE ||
+        clock.buffering || clock.pts == MP_NOPTS_VALUE || clock.host_time_ns <= 0) {
+        starfish_probe_interrupt(p);
+        return;
+    }
+
+    double measured = 0;
+    double fallback = starfish_probe_sample(p, clock.host_time_ns, clock.pts, &measured);
+    if (measured > 0)
+        MP_INFO(mpctx, "Starfish rate after 1s requested=%.3f measured=%.3f\n", speed, measured);
+    if (fallback > 0)
+        restore_starfish_rate(mpctx, fallback, "clock");
+}
+
 void fill_audio_out_buffers(struct MPContext *mpctx)
 {
     struct MPOpts *opts = mpctx->opts;
 
     if (mpctx->starfish_rates.count)
         update_starfish_rate(mpctx);
+    if ((mpctx->starfish_probe.active || opts->playback_speed != mpctx->starfish_probe.requested) &&
+        !mpctx->starfish_rates.count && starfish_split_clock(mpctx))
+        check_starfish_rate(mpctx);
 
     if (mpctx->ao && ao_query_and_reset_events(mpctx->ao, AO_EVENT_RELOAD))
         reload_audio_output(mpctx);
@@ -1308,6 +1373,7 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
         } else {
             if (!ao_c->ao_underrun) {
                 MP_WARN(mpctx, "Audio device underrun detected.\n");
+                starfish_probe_interrupt(&mpctx->starfish_probe);
                 ao_c->ao_underrun = true;
                 mp_wakeup_core(mpctx);
                 ao_c->underrun = true;

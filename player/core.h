@@ -360,6 +360,7 @@ typedef struct MPContext {
     double audio_drift_compensation;
     double avd_filtered;
     struct starfish_rates starfish_rates;
+    struct starfish_rate_probe starfish_probe;
     int64_t starfish_audio_sync_last_ns;
     int64_t starfish_audio_sync_last_log_ns;
     int64_t starfish_audio_sync_start_ns;

@@ -208,6 +208,9 @@ struct starfish_ctx {
   bool play_requested = true;
   int play_rate_millis = 1000;
   bool play_rate_dirty = true;
+  int64_t rate_call_ns = 0;
+  double prior_rate = 1.0;
+  double rate_call_pts = 0.0;
   bool need_segment = false;
   bool flush_requested = false;
   bool unload_requested = false;
@@ -669,6 +672,7 @@ static void prepare_segment_timeline_locked(starfish_ctx *ctx,
   ctx->play_after_preroll_target_ns = INT64_MIN;
   ctx->ready_frames.clear();
   ctx->clock_sample_valid = false;
+  ctx->rate_call_ns = 0;
   ctx->clock_export_ready = false;
   ctx->clock_stability_probe_pts_ns = INT64_MIN;
   ctx->clock_stability_probe_host_ns = 0;
@@ -1298,6 +1302,20 @@ static void sample_clock_if_due(starfish_ctx *ctx,
     ctx->clock_stability_probe_host_ns = sample.host_time_ns;
   }
   new_ns = accept_clock_sample_locked(ctx, new_ns, sample.host_time_ns, true);
+  if (ctx->rate_call_ns) {
+    // First observation more than one 24 Hz frame off the old trajectory.
+    // Include the SDK call and the time needed to observe a quantized change.
+    double elapsed = (ctx->clock_sample_host_ns - ctx->rate_call_ns) / 1e9;
+    double delta = ctx->clock_sample_pts - ctx->rate_call_pts;
+    if (elapsed > 0 && std::abs(delta - elapsed * ctx->prior_rate) > 0.05) {
+      mp_info(ctx->log, "Starfish first rate change requested=%.3f baseline=%.3f observed_ms=%.1f\n",
+              ctx->play_rate_millis / 1000.0, ctx->prior_rate,
+              (now - ctx->rate_call_ns) / 1e6);
+      ctx->rate_call_ns = 0;
+    } else if (elapsed > 2.5) {
+      ctx->rate_call_ns = 0;
+    }
+  }
   if (ctx->clock_export_ready && !ctx->started) {
       queue_first_displayed_frame_locked(ctx, new_ns);
       lk.unlock();
@@ -1496,6 +1514,11 @@ static void worker_loop(starfish_ctx *ctx) {
       if (ctx->play_rate_dirty) {
         const int play_rate_millis = ctx->play_rate_millis;
         ctx->play_rate_dirty = false;
+        if (ctx->started && ctx->clock_sample_valid) {
+          ctx->rate_call_ns = mp_time_ns();
+          ctx->rate_call_pts = ctx->clock_sample_pts + ctx->prior_rate *
+              ((ctx->rate_call_ns - ctx->clock_sample_host_ns) / 1e9);
+        }
         lk.unlock();
         const bool ok = sf_backend_set_play_rate(ctx->backend,
                                                  play_rate_millis, true);
@@ -2015,6 +2038,9 @@ bool starfish_ctx_set_playback_speed(struct starfish_ctx *ctx, double speed) {
     const int rate = (int)llround(speed * 1000.0);
     if (ctx->play_rate_millis == rate)
       return true;
+    mp_info(ctx->log, "Starfish requested rate=%.3f\n", rate / 1000.0);
+    ctx->prior_rate = ctx->play_rate_millis / 1000.0;
+    ctx->rate_call_ns = 0;
     ctx->play_rate_millis = rate;
     ctx->play_rate_dirty = true;
   }
@@ -2336,6 +2362,7 @@ bool starfish_ctx_pause(struct starfish_ctx *ctx) {
     ctx->clock_stability_probe_pts_ns = INT64_MIN;
     ctx->clock_stability_probe_host_ns = 0;
     ctx->last_clock_attempt_ns = 0;
+    ctx->rate_call_ns = 0;
     ctx->play_requested = false;
   }
   ctx->cv.notify_all();
@@ -2476,14 +2503,16 @@ int64_t starfish_ctx_take_dropped_frames(struct starfish_ctx *ctx) {
 }
 
 bool starfish_ctx_get_video_clock(struct starfish_ctx *ctx, double *pts,
-                                  int64_t *host_time_ns) {
-  if (!ctx || !pts || !host_time_ns)
+                                  int64_t *host_time_ns, bool *provisional,
+                                  bool *buffering) {
+  if (!ctx || !pts || !host_time_ns || !provisional || !buffering)
     return false;
   std::lock_guard<std::mutex> lk(ctx->lock);
-  if (ctx->state != pipeline_state::PLAYING || !ctx->started)
+  if (ctx->state != pipeline_state::PLAYING || ctx->need_segment ||
+      ctx->flush_requested || !ctx->play_requested)
     return false;
-  if (!ctx->clock_export_ready)
-    return false;
+  *provisional = !ctx->started || !ctx->clock_export_ready;
+  *buffering = ctx->bufferlow_active;
 
   const int64_t now = mp_time_ns();
   if (ctx->clock_sample_valid) {

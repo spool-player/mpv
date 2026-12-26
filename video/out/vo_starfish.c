@@ -807,7 +807,8 @@ static int control(struct vo *vo, uint32_t request, void *data)
         if (!clock)
             return VO_FALSE;
         return starfish_ctx_get_video_clock(p->ctx, &clock->pts,
-                                            &clock->host_time_ns)
+                                            &clock->host_time_ns, &clock->provisional,
+                                            &clock->buffering)
                    ? VO_TRUE
                    : VO_FALSE;
     }

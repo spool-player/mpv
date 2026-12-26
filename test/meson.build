@@ -73,6 +73,13 @@ img_utils = static_library('img-utils', 'img_utils.c', include_directories: incd
                            dependencies: [libavcodec, libplacebo], objects: img_utils_objects)
 
 # The actual tests.
+if features['alsa']
+    ao_alsa = executable('ao-alsa', 'ao_alsa.c', include_directories: [incdir, incdir_public],
+                         objects: libmpv.extract_all_objects(recursive: true),
+                         dependencies: dependencies)
+    test('ao-alsa', ao_alsa)
+endif
+
 chmap_files = [
     'audio/chmap_avchannel.c',
     'audio/chmap_sel.c',

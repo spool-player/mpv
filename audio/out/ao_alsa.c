@@ -1168,8 +1168,11 @@ alsa_error:
 static void offset_audio_planes(struct ao *ao, void **dst, void **src,
                                 int offset)
 {
+    struct priv *p = ao->priv;
+    // ao->sstride describes the input, before e.g. packing S32 into S24_3.
+    int stride = p->convert.dst_bits / 8 * (ao->channels.num / ao->num_planes);
     for (int n = 0; n < ao->num_planes; n++)
-        dst[n] = (uint8_t *)src[n] + (size_t)offset * ao->sstride;
+        dst[n] = (uint8_t *)src[n] + (size_t)offset * stride;
 }
 
 static bool wait_for_write_ready(struct ao *ao)

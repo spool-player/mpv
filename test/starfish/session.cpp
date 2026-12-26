@@ -84,6 +84,12 @@ int main(int argc, char **argv) {
         feed(ctx, 0);
         mp_require(wait_for([&] { return starfish_ctx_is_failed(ctx); }));
         mp_require(SDK::plays == 1);
+    } else if (test == "eos-error") {
+        SDK::fail_eos = true;
+        feed(ctx, 0);
+        mp_require(wait_for([] { return SDK::plays == 1; }));
+        mp_require(starfish_ctx_push_eos(ctx));
+        mp_require(wait_for([&] { return starfish_ctx_is_failed(ctx); }));
     } else if (test == "seek-gap") {
         feed(ctx, 0);
         mp_require(wait_for([] { return SDK::plays == 1; }));

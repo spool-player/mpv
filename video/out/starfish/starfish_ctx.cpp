@@ -1567,9 +1567,12 @@ static void worker_loop(starfish_ctx *ctx) {
           ctx->audio_queue.empty()) {
         ctx->eos_pushed = true;
         lk.unlock();
-        if (!sf_backend_push_eos(ctx->backend))
-          mp_warn(ctx->log, "Starfish pushEOS failed\n");
+        const bool ok = sf_backend_push_eos(ctx->backend);
         lk.lock();
+        if (!ok && !ctx->ended) {
+          mp_warn(ctx->log, "Starfish pushEOS failed\n");
+          mark_pipeline_failed_locked(ctx, "eos-failed");
+        }
         ctx->eos_pending = false;
         continue;
       }

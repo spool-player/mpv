@@ -1036,7 +1036,11 @@ static feed_result try_drain(starfish_ctx *ctx,
   ctx->last_feed_media_pts_ns = packet.pts_ns;
   ctx->last_feed_sdk_pts_ns = bp.pts_ns;
 
-  if (ctx->stop || ctx->unload_requested || ctx->flush_requested)
+  // A synchronous error callback or a concurrent reset can discard this
+  // packet while Feed is running. Never account it against a new queue.
+  if (ctx->stop || ctx->unload_requested || ctx->flush_requested ||
+      !is_loaded_state(ctx->state) || queue->empty() ||
+      queue->front().data != packet.data)
     return feed_result::BLOCKED;
 
   if (r == SF_BACKEND_FEED_BUFFER_FULL || r == SF_BACKEND_FEED_RETRY) {

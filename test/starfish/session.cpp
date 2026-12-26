@@ -67,6 +67,10 @@ int main(int argc, char **argv) {
         starfish_ctx_unref(ctx);
         old(PF_EVENT_TYPE_DROPPED_FRAME);
         return 0;
+    } else if (test == "feed-error") {
+        SDK::error_on_feed = true;
+        feed(ctx, 0);
+        mp_require(wait_for([&] { return starfish_ctx_is_failed(ctx); }));
     } else {
         abort();
     }

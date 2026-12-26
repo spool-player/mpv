@@ -1,0 +1,57 @@
+#include <starfish-media-pipeline/StarfishMediaAPIs.h>
+#include <chrono>
+#include <thread>
+
+extern "C" {
+#define _Atomic
+#include <libavcodec/avcodec.h>
+#include "demux/stheader.h"
+#include "osdep/timer.h"
+#undef _Atomic
+#include "video/out/starfish/starfish_ctx.h"
+
+int mp_codec_to_av_codec_id(const char *) { return AV_CODEC_ID_H264; }
+}
+
+using namespace std::chrono_literals;
+using SDK = StarfishMediaAPIs;
+
+template<class F> static bool wait_for(F ready) {
+    auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (!ready()) {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
+
+static void configure(starfish_ctx *ctx, double fps) {
+    mp_codec_params codec = {};
+    codec.codec = "h264";
+    codec.fps = fps;
+    mp_require(starfish_ctx_configure_video(ctx, &codec));
+    mp_require(starfish_ctx_set_video_geometry(ctx, 640, 360, 0));
+}
+
+static void feed(starfish_ctx *ctx, double pts) {
+    mp_require(starfish_ctx_feed_video(ctx, "v", 1, pts, true) == STARFISH_FEED_OK);
+}
+
+int main(int argc, char **argv) {
+    mp_time_init();
+    mp_require(argc == 2);
+    std::string test = argv[1];
+    auto *ctx = starfish_ctx_create(nullptr);
+    mp_require(starfish_ctx_set_window_id(ctx, "window"));
+    configure(ctx, 25);
+    if (test == "smoke") {
+        feed(ctx, 0);
+        mp_require(wait_for([] { return SDK::plays == 1; }));
+        mp_require(starfish_ctx_push_eos(ctx));
+        mp_require(wait_for([&] { return starfish_ctx_has_ended(ctx); }));
+    } else {
+        abort();
+    }
+    starfish_ctx_unref(ctx);
+}

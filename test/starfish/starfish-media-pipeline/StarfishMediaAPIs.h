@@ -1,0 +1,67 @@
+#pragma once
+
+#include <atomic>
+#include <functional>
+#include <string>
+#include <player-factory/customplayer.hpp>
+
+enum {
+    PF_EVENT_TYPE_FRAMEREADY,
+    PF_EVENT_TYPE_STR_STATE_UPDATE__PRELOADCOMPLETED,
+    PF_EVENT_TYPE_STR_STATE_UPDATE__LOADCOMPLETED,
+    PF_EVENT_TYPE_STR_STATE_UPDATE__UNLOADCOMPLETED,
+    PF_EVENT_TYPE_STR_STATE_UPDATE__PLAYING,
+    PF_EVENT_TYPE_STR_STATE_UPDATE__PAUSED,
+    PF_EVENT_TYPE_STR_STATE_UPDATE__SEEKDONE,
+    PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM,
+    PF_EVENT_TYPE_INT_BUFFERLOW, PF_EVENT_TYPE_STR_BUFFERLOW,
+    PF_EVENT_TYPE_STR_BUFFERFULL, PF_EVENT_TYPE_STR_VIDEO_INFO,
+    PF_EVENT_TYPE_STR_AUDIO_INFO, PF_EVENT_TYPE_DROPPED_FRAME,
+    PF_EVENT_TYPE_STR_ERROR, PF_EVENT_TYPE_INT_ERROR,
+};
+
+// Only the worker calls the commands. A test can save a copy of a Load
+// callback and deliver an event from another thread at a chosen point.
+struct StarfishMediaAPIs {
+    using Callback = void (*)(int32_t, int64_t, const char *, void *);
+    std::shared_ptr<mediapipeline::CustomPlayer> player;
+    inline static std::function<void(int)> event;
+    inline static std::atomic<int> loads, feeds, plays, flushes, ends, unloads;
+    inline static bool delay_load, fail_load, fail_play, fail_eos, error_on_feed;
+    inline static bool delay_unload, fail_pause;
+
+    bool Load(const char *, Callback callback, void *data) {
+        event = [=](int type) { callback(type, 0, "", data); };
+        ++loads;
+        if (!delay_load && !fail_load)
+            event(PF_EVENT_TYPE_STR_STATE_UPDATE__LOADCOMPLETED);
+        return !fail_load;
+    }
+    bool Unload() {
+        ++unloads;
+        if (event && !delay_unload)
+            event(PF_EVENT_TYPE_STR_STATE_UPDATE__UNLOADCOMPLETED);
+        return true;
+    }
+    bool Play() { ++plays; return !fail_play; }
+    bool Pause() { return !fail_pause; }
+    bool flush() { ++flushes; return true; }
+    bool pushEOS() {
+        ++ends;
+        if (!fail_eos)
+            event(PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM);
+        return !fail_eos;
+    }
+    std::string Feed(const char *) {
+        if (error_on_feed)
+            event(PF_EVENT_TYPE_INT_ERROR);
+        ++feeds;
+        return "Ok";
+    }
+    bool setTimeToDecode(const char *) { return true; }
+    bool SetPlayRate(const char *) { return true; }
+    bool notifyForeground() { return true; }
+    bool setHdrInfo(const char *) { return true; }
+    std::string getMediaID() { return "test"; }
+    int64_t getCurrentPlaytime() { return -1; }
+};

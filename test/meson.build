@@ -280,3 +280,9 @@ if refdir != ''
         test('scale-zimg', scale_zimg, args: [refdir, outdir], suite: 'ffmpeg')
     endif
 endif
+
+if host_machine.system() == 'linux' and not meson.is_cross_build()
+    if add_languages('cpp', native: false, required: false)
+        subdir('starfish')
+    endif
+endif

@@ -50,6 +50,23 @@ int main(int argc, char **argv) {
         mp_require(wait_for([] { return SDK::plays == 1; }));
         mp_require(starfish_ctx_push_eos(ctx));
         mp_require(wait_for([&] { return starfish_ctx_has_ended(ctx); }));
+    } else if (test == "late") {
+        SDK::delay_load = true;
+        feed(ctx, 0);
+        mp_require(wait_for([] { return SDK::loads == 1; }));
+        auto old = SDK::event;
+        old(PF_EVENT_TYPE_STR_STATE_UPDATE__LOADCOMPLETED);
+        mp_require(wait_for([] { return SDK::plays == 1; }));
+        configure(ctx, 24);
+        feed(ctx, 1);
+        mp_require(wait_for([] { return SDK::loads == 2; }));
+        old(PF_EVENT_TYPE_INT_ERROR);
+        mp_require(!starfish_ctx_is_failed(ctx));
+        SDK::event(PF_EVENT_TYPE_STR_STATE_UPDATE__LOADCOMPLETED);
+        mp_require(wait_for([] { return SDK::plays == 2; }));
+        starfish_ctx_unref(ctx);
+        old(PF_EVENT_TYPE_DROPPED_FRAME);
+        return 0;
     } else {
         abort();
     }

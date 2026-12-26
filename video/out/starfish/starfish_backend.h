@@ -92,7 +92,6 @@ enum sf_backend_feed_result sf_backend_feed(struct sf_backend *b,
                                             const struct sf_backend_packet *packet);
 bool sf_backend_get_current_playtime(struct sf_backend *b,
                                      struct sf_backend_clock_sample *sample);
-const char *sf_backend_get_media_id(struct sf_backend *b);
 
 // Warm allocation. Subsequent sf_backend_create() reuses the primed instance.
 bool sf_backend_prime_media(struct mp_log *log);
@@ -107,7 +106,7 @@ void sf_backend_acb_destroy(struct sf_backend_acb *acb);
 bool sf_backend_acb_set_display_window(struct sf_backend_acb *acb,
                                        int src_x, int src_y, int src_w, int src_h,
                                        int dst_x, int dst_y, int dst_w, int dst_h);
-void sf_backend_acb_attach(struct sf_backend_acb *acb, const char *media_id);
+void sf_backend_acb_attach(struct sf_backend_acb *acb, struct sf_backend *b);
 void sf_backend_acb_set_play_state(struct sf_backend_acb *acb, int play_state);
 void sf_backend_acb_set_video_info(struct sf_backend_acb *acb,
                                    const char *payload);

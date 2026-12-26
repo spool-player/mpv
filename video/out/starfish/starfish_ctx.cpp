@@ -1640,9 +1640,12 @@ static void backend_event_cb(void *opaque, enum sf_backend_event_type type,
   bool wake_audio = false;
   const int64_t event_host_ns = mp_time_ns();
 
-  if (ctx->state == pipeline_state::UNLOADING &&
-      type != SF_EVENT_UNLOAD_COMPLETED)
+  if (ctx->state == pipeline_state::IDLE || ctx->state == pipeline_state::FAILED ||
+      (ctx->state == pipeline_state::UNLOADING && type != SF_EVENT_UNLOAD_COMPLETED))
     return;
+
+  if (type == SF_EVENT_UNLOAD_COMPLETED && ctx->state != pipeline_state::UNLOADING)
+    type = SF_EVENT_ERROR;
 
   switch (type) {
   case SF_EVENT_FRAME_READY:
@@ -1655,11 +1658,10 @@ static void backend_event_cb(void *opaque, enum sf_backend_event_type type,
     ctx->state = pipeline_state::LOADED;
     ctx->need_segment = true;
     ctx->ended = false;
-    const char *media_id = sf_backend_get_media_id(ctx->backend);
     sf_backend_acb *acb = ctx->acb;
     if (acb) {
       lk.unlock();
-      sf_backend_acb_attach(acb, media_id);
+      sf_backend_acb_attach(acb, ctx->backend);
       lk.lock();
     }
     wake_video = true;

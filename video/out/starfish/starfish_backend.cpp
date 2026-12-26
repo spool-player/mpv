@@ -10,6 +10,7 @@
 #include <cstring>
 #include <exception>
 #include <inttypes.h>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -177,7 +178,8 @@ struct sf_backend {
     std::mutex callback_lock;
     sf_backend_callbacks callbacks = {};
     std::unique_ptr<StarfishMediaAPIs> media;
-    std::string cached_media_id;
+    uintptr_t callback_id = 0;
+    bool unloading = false;
 };
 
 struct sf_backend_acb {
@@ -187,17 +189,43 @@ struct sf_backend_acb {
     bool initialized = false;
 };
 
+// The SDK owns a copy of the opaque argument and may deliver events after
+// Unload. Give every Load a distinct handle, never a pointer into our heap.
+// Always take the registry lock before callback_lock. After lookup the
+// callback holds only callback_lock, which fences retirement of its target.
+static std::mutex registry_lock;
+static std::map<uintptr_t, sf_backend *> registrations;
+static uintptr_t next_id;
+
+static void *register_load(sf_backend *b)
+{
+    std::lock_guard<std::mutex> registry(registry_lock);
+    std::lock_guard<std::mutex> callback(b->callback_lock);
+    registrations.erase(b->callback_id);
+    do {
+        b->callback_id = ++next_id;
+    } while (!b->callback_id || registrations.count(b->callback_id));
+    registrations.emplace(b->callback_id, b);
+    b->unloading = false;
+    return reinterpret_cast<void *>(b->callback_id);
+}
+
 static void player_callback_trampoline(int32_t type, int64_t num_value,
                                        const char *str_value, void *opaque)
 {
-    auto *b = static_cast<sf_backend *>(opaque);
-    if (!b)
+    std::unique_lock<std::mutex> registry(registry_lock);
+    auto it = registrations.find(reinterpret_cast<uintptr_t>(opaque));
+    if (it == registrations.end())
         return;
-    std::lock_guard<std::mutex> lock(b->callback_lock);
-    if (!b->callbacks.event)
+    auto *b = it->second;
+    std::lock_guard<std::mutex> callback(b->callback_lock);
+    registry.unlock();
+    auto event = map_event(type);
+    if (b->unloading && event != SF_EVENT_UNLOAD_COMPLETED)
         return;
-    b->callbacks.event(b->callbacks.opaque, map_event(type), num_value,
-                       str_value);
+    if (b->callbacks.event)
+        b->callbacks.event(b->callbacks.opaque, event, num_value,
+                           str_value);
 }
 
 struct sf_backend *sf_backend_create(struct mp_log *log,
@@ -226,11 +254,9 @@ void sf_backend_destroy(struct sf_backend *b)
     if (!b)
         return;
     {
-        // Waiting for this lock fences any callback already executing against
-        // the owning starfish_ctx. Nulling the callback before Unload also
-        // makes teardown-generated events harmless.
-        std::lock_guard<std::mutex> lock(b->callback_lock);
-        b->callbacks = {};
+        std::lock_guard<std::mutex> registry(registry_lock);
+        registrations.erase(b->callback_id);
+        std::lock_guard<std::mutex> callback(b->callback_lock);
     }
     if (b->media)
         try_bool(b->log, "Unload",
@@ -252,23 +278,22 @@ bool sf_backend_load(struct sf_backend *b,
     if (!b || !b->media || !params || !params->payload_json)
         return false;
     mp_info(b->log, "Starfish Load payload: %s\n", params->payload_json);
-    bool ok = try_bool(b->log, "Load", [&] {
+    void *id = register_load(b);
+    return try_bool(b->log, "Load", [&] {
         return b->media->Load(params->payload_json,
-                              &player_callback_trampoline, b);
+                              &player_callback_trampoline, id);
     });
-    if (ok)
-        b->cached_media_id.clear();
-    return ok;
 }
 
 bool sf_backend_unload(struct sf_backend *b)
 {
     if (!b || !b->media)
         return true;
-    bool ok = try_bool(b->log, "Unload",
-                       [&] { return b->media->Unload(); });
-    b->cached_media_id.clear();
-    return ok;
+    {
+        std::lock_guard<std::mutex> callback(b->callback_lock);
+        b->unloading = true;
+    }
+    return try_bool(b->log, "Unload", [&] { return b->media->Unload(); });
 }
 
 bool sf_backend_play(struct sf_backend *b)
@@ -441,20 +466,6 @@ bool sf_backend_get_current_playtime(struct sf_backend *b,
     return true;
 }
 
-const char *sf_backend_get_media_id(struct sf_backend *b)
-{
-    if (!b || !b->media)
-        return nullptr;
-    if (b->cached_media_id.empty()) {
-        try {
-            b->cached_media_id = b->media->getMediaID();
-        } catch (...) {
-            return nullptr;
-        }
-    }
-    return b->cached_media_id.empty() ? nullptr : b->cached_media_id.c_str();
-}
-
 bool sf_backend_prime_media(struct mp_log *log)
 {
     std::lock_guard<std::mutex> lk(g_prime_lock);
@@ -523,13 +534,15 @@ bool sf_backend_acb_set_display_window(struct sf_backend_acb *acb,
     return disp == 0 || custom == 0 || disp == 1 || custom == 1;
 }
 
-void sf_backend_acb_attach(struct sf_backend_acb *acb, const char *media_id)
+void sf_backend_acb_attach(struct sf_backend_acb *acb, struct sf_backend *b)
 {
     if (!acb)
         return;
     AcbAPI_setSinkType(acb->acb_id, SINK_TYPE_MAIN);
-    if (media_id && media_id[0])
-        AcbAPI_setMediaId(acb->acb_id, media_id);
+    auto media_id = try_string(b->log, "getMediaID",
+                               [&] { return b->media->getMediaID(); });
+    if (!media_id.empty())
+        AcbAPI_setMediaId(acb->acb_id, media_id.c_str());
     AcbAPI_setState(acb->acb_id, APPSTATE_FOREGROUND, PLAYSTATE_LOADED,
                     &acb->task_id);
 }

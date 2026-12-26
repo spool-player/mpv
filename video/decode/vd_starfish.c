@@ -359,6 +359,8 @@ static AVDynamicHDRPlus *find_hdr10plus_in_hevc_sei(struct priv *p,
 
     size_t nalu_start = i + header_len;
     uint8_t nal_type = (buf[nalu_start] >> 1) & 0x3F;
+    if (nal_type < 32)
+      break; // the metadata comes before the picture, which is most of the data
     if (nal_type != 39 && nal_type != 40)
       continue;
 

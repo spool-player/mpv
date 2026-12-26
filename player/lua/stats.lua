@@ -1028,7 +1028,7 @@ local function add_curl_metrics(s)
                      metrics["requests-per-stream"] or 1,
                      utils.format_bytes_humanized(metrics["range-bytes"] or 0),
                      utils.format_bytes_humanized(metrics["ring-bytes"] or 0),
-                     metrics["latency-ms"] or 0),
+                     metrics["ttfb-ms"] or 0),
            {prefix="Curl Policy:"})
     append(s, format("%d active / %d peak across %d / %d streams; %d of %d finished",
                      metrics["active-requests"] or 0,

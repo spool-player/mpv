@@ -659,6 +659,8 @@ static void prepare_segment_timeline_locked(starfish_ctx *ctx,
                                             int64_t start_pts_ns,
                                             const char *reason) {
   ctx->started = false;
+  ctx->fed_video_pts_ns = INT64_MIN;
+  ctx->fed_audio_pts_ns = INT64_MIN;
   ctx->current_pts_ns = start_pts_ns == INT64_MIN ? 0 : start_pts_ns;
   ctx->video_clock_base_pts_ns = INT64_MIN;
   ctx->video_clock_base_host_ns = 0;

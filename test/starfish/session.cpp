@@ -91,6 +91,16 @@ int main(int argc, char **argv) {
         mp_require(wait_for([] { return SDK::flushes == 1; }));
         feed(ctx, 23);
         mp_require(wait_for([] { return SDK::plays == 2; }));
+    } else if (test == "backward") {
+        feed(ctx, 120);
+        mp_require(wait_for([] { return SDK::plays == 1; }));
+        mp_require(starfish_ctx_flush(ctx, 20));
+        mp_require(wait_for([] { return SDK::flushes == 1; }));
+        feed(ctx, 15);
+        mp_require(wait_for([] { return SDK::feeds == 2; }));
+        mp_require(starfish_ctx_push_eos(ctx));
+        mp_require(wait_for([&] { return starfish_ctx_has_ended(ctx); }));
+        mp_require(SDK::plays == 1);
     } else if (test == "pause-error") {
         SDK::fail_pause = true;
         feed(ctx, 0);

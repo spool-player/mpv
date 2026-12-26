@@ -1125,6 +1125,8 @@ class CurlTransport(unittest.TestCase):
                 {"transport-samples": [{}]},
                 {"transport-samples": [0]},
                 {"joint-extra-grant-bytes": 1},
+                {"delivery-size-bytes": 1 << 60, "delivery-duration-seconds": 1e-300},
+                {"direct-file": True, "source-size-bytes": 1 << 60, "source-duration-seconds": 1e-300},
             )
             for bad in invalid_controls:
                 with self.subTest(fields=tuple(bad)):

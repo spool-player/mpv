@@ -2184,6 +2184,12 @@ static int mp_property_curl_transport_control(void *ctx,
                                 &control))
             return M_PROPERTY_ERROR;
     }
+    // Finite inputs can still overflow when converted to bits per second.
+    if ((control.delivery_duration > 0 &&
+         !isfinite(control.delivery_size * 8.0 / control.delivery_duration)) ||
+        (control.source_duration > 0 &&
+         !isfinite(control.source_size * 8.0 / control.source_duration)))
+        return M_PROPERTY_ERROR;
     if (control.fixed_requests > control.max_requests)
         return M_PROPERTY_ERROR;
     return mp_curl_set_control(mpctx->global, &control)

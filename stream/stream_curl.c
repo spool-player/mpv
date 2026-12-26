@@ -1757,6 +1757,9 @@ static void set_failed(struct curl_ctx *ctx, const char *error)
 {
     ctx->error = error;
     atomic_store_explicit(&ctx->failed, true, memory_order_release);
+    // No transfer finishes from here on, so nothing else would wake a reader.
+    for (struct priv *p = ctx->streams; p; p = p->metric_next)
+        request_failed(p);
 }
 
 static bool curl_failed(struct curl_ctx *ctx, struct mp_log *log, int level)

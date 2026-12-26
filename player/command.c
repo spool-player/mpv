@@ -9016,9 +9016,12 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
                 int ret = sub_control(sub, SD_CTRL_UPDATE_OPTS, &flags);
                 if (ret == CONTROL_OK && flags & (UPDATE_SUB_FILT | UPDATE_SUB_HARD | UPDATE_SUB_ASS_HARD)) {
                     sub_redecode_cached_packets(sub);
-                    sub_reset(sub);
-                    if (track->selected && flags & (UPDATE_SUB_FILT | UPDATE_SUB_HARD))
+                    // ASS-only changes do not reread the stream. Keep the
+                    // packets for subsequent changes at the same position.
+                    if (track->selected && flags & (UPDATE_SUB_FILT | UPDATE_SUB_HARD)) {
+                        sub_reset(sub);
                         reselect_demux_stream(mpctx, track, true);
+                    }
                 }
             }
         }

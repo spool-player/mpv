@@ -539,6 +539,9 @@ else
                               starfish_playerfactory.found() and
                               starfish_acb.found() and
                               starfish_gobject.found()}
+    if starfish_opt.enabled() and not features['starfish']
+        error('Starfish requires libplayerAPIs, libpf-1.0, libAcbAPI and gobject-2.0')
+    endif
     if features['starfish']
         starfish_deps = [starfish_playerapis, starfish_playerfactory,
                          starfish_acb, starfish_gobject]

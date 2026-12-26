@@ -6063,20 +6063,19 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     missing byte (see ``--curl-max-retries``).
 
 ``--curl-buffer-size=<bytes>``
-    Size of the per-stream producer-side ring buffer that decouples the
-    network thread from the consumer (default: 4 MiB, minimum: 32 KiB).
-    Lower values may reduce in-flight data and reduce latency.
+    Baseline allowance for buffered media data shared by streams in one
+    player core (default: 8 MiB, minimum: 32 KiB). The host can grant extra
+    memory through ``curl-transport-control``.
 
 ``--curl-read-size=<bytes>``
     Preferred libcurl receive buffer size (default: 256KiB, 16KiB to 10MiB).
     Larger values may reduce receive calls, but body write callbacks remain
-    capped by libcurl's ``CURL_MAX_WRITE_SIZE``. Since curl 8.7, one transfer
-    buffer is shared by every easy handle in a multi handle; older curl
-    versions allocate per transfer. This is not a whole-process memory limit.
+    capped by libcurl's ``CURL_MAX_WRITE_SIZE``. The easy handles in one multi
+    handle share a transfer buffer.
 
 ``--curl-max-request-size=<bytes>``
-    For seekable streams, split the transfer into Range requests of at most
-    this size (default: 0, i.e. one open-ended request for the whole stream).
+    Limit the size of chunked Range requests for seekable streams (default:
+    16 MiB). Set this to 0 to use an open-ended request instead.
     A non-zero value can help with very long-running connections that some
     CDNs or proxies recycle aggressively, and is also a common workaround for
     per-connection bandwidth throttling employed by some CDNs (notably some

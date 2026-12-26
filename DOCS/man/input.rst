@@ -2799,12 +2799,12 @@ Property list
 
     ``playback-state-updates``, ``playback-buffer-seconds``, ``playback-demand-bits-per-second``, ``playback-user-paused``
         Playback state the player reports to the transport every 250 ms while
-        a curl stream is open, including while the cache is full. Demand is the
-        larger of the demuxer's measured audio plus video bitrate (scaled by
-        playback speed) and the ``curl-transport-control`` bitrate. Only
-        the viewer's pause counts as paused; pausing for cache does not. Once
-        the player reports, ``curl-transport-control`` supplies only that
-        bitrate prior, and its buffer and pause fields are ignored.
+        a curl stream is open, including while the cache is full. The player
+        initially uses the declared bitrate scaled by playback speed. Two
+        seconds after the first positive measurement, demand follows the
+        larger of the smoothed audio plus video bitrate and its recent peak.
+        Both measurements account for playback speed. Only the viewer's
+        pause counts as paused.
 
     ``stream-id``, ``ttfb-ms``, ``capacity-bytes-per-second``, ``capacity-samples``
         Monotonic identity of the latest opened stream, estimated first-byte
@@ -2839,9 +2839,9 @@ Property list
     Playback pause, buffer and consumption come from the player itself.
 
     ``op`` 0 configures one playback's media facts, before or after load. It
-    installs only a strictly newer epoch; repeating the installed configure is
-    accepted, a different one under the same epoch is an error, and older
-    epochs are ignored (counted as ``stale-controls``). Optional facts:
+    requires a strictly newer epoch. Reusing the current epoch fails even
+    for an identical map and increments ``rejected-controls``. Older epochs
+    fail and increment ``stale-controls``. Optional facts:
     ``source-bitrate`` and ``delivery-bitrate`` (bits/s, at most 1e12),
     ``source-size-bytes`` and ``delivery-size-bytes`` (integers),
     ``source-duration-seconds`` and ``delivery-duration-seconds``, and
@@ -2853,7 +2853,8 @@ Property list
     ``op`` 1 updates the current epoch: ``background-network`` (boolean) says
     the host is fetching other data over the network. While it is set,
     capacity evidence is not accepted, as when another core in the process
-    is transferring. Updates for any other epoch are ignored.
+    is transferring. Updates for any other epoch fail and increment
+    ``stale-controls``.
 
 
 ``demuxer-cache-duration``

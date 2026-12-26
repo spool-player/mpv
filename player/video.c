@@ -289,6 +289,9 @@ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
             mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
             goto err_out;
         }
+        // The initial speed may have been set before the VO existed.
+        if (is_starfish_video_out(mpctx))
+            vo_control(mpctx->video_out, VOCTRL_SET_PLAYBACK_SPEED, &mpctx->opts->playback_speed);
         mpctx->mouse_cursor_visible = true;
     }
 

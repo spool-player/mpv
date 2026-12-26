@@ -48,6 +48,7 @@ extern "C" {
 }
 
 #include "starfish_backend.h"
+#include "starfish_clock.h"
 #include "starfish_json.h"
 
 namespace {
@@ -65,9 +66,6 @@ constexpr int64_t CLOCK_SAMPLE_SLOW_NS = 50LL * 1000 * 1000;
 constexpr int64_t CLOCK_BACKWARD_TOLERANCE_NS = 100LL * 1000 * 1000;
 constexpr int64_t CLOCK_FED_VIDEO_SLACK_NS = 500LL * 1000 * 1000;
 constexpr int64_t CLOCK_FRESHNESS_NS = 250LL * 1000 * 1000;
-constexpr int64_t CLOCK_EXPORT_STABLE_WINDOW_NS = 250LL * 1000 * 1000;
-constexpr double CLOCK_EXPORT_MIN_RATE = 0.80;
-constexpr double CLOCK_EXPORT_MAX_RATE = 1.20;
 constexpr int64_t CLOCK_SEGMENT_TOLERANCE_NS = 5LL * 1000 * 1000 * 1000;
 constexpr int64_t WORKER_STATUS_PERIOD_NS = 1000LL * 1000 * 1000;
 constexpr int64_t FAILURE_WAKE_PERIOD_NS = 250LL * 1000 * 1000;
@@ -1280,12 +1278,11 @@ static void sample_clock_if_due(starfish_ctx *ctx,
           sample.host_time_ns - ctx->clock_stability_probe_host_ns;
       const int64_t pts_delta_ns =
           new_ns - ctx->clock_stability_probe_pts_ns;
-      if (wall_delta_ns >= CLOCK_EXPORT_STABLE_WINDOW_NS) {
+      if (starfish_clock_window_complete(wall_delta_ns, ctx->play_rate_millis)) {
         const double rate = pts_delta_ns > 0
                                 ? (double)pts_delta_ns / wall_delta_ns
                                 : 0.0;
-        if (pts_delta_ns >= 0 && rate >= CLOCK_EXPORT_MIN_RATE &&
-            rate <= CLOCK_EXPORT_MAX_RATE) {
+        if (starfish_clock_rate_stable(rate, ctx->play_rate_millis)) {
           ctx->clock_export_ready = true;
           mp_info(ctx->log,
                   "Starfish clock export ready pts=%.3f window=%.3f rate=%.3f\n",

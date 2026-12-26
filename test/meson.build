@@ -123,6 +123,9 @@ test('linked-list', linked_list)
 timer = executable('timer', files('timer.c'), include_directories: incdir, link_with: test_utils)
 test('timer', timer)
 
+starfish_clock = executable('starfish-clock', 'starfish_clock.c', include_directories: incdir)
+test('starfish-clock', starfish_clock)
+
 format = executable('format', files('format.c'), include_directories: incdir, link_with: test_utils)
 test('format', format)
 

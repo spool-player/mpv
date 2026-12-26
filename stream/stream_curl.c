@@ -518,6 +518,10 @@ struct priv {
     bool finished;             // current request has reached EOF
     bool reply_ranged;         // current response is a 206 byte range
     bool reply_eof;            // current response marks the end of the file
+    // Follow-up work a libcurl callback or a finished transfer asked for. The
+    // curl thread runs it before it takes the next command, so none is left
+    // when a command to remove the stream lets its owner free it.
+    void (*deferred)(struct priv *p);
 
     // Parallel ranged prefetch. Transfers write straight into an ordered
     // queue of ranges after the primary request; the consumer reads the
@@ -901,9 +905,7 @@ enum cmd_kind {
     CMD_SEEK,
     CMD_UNPAUSE,
     CMD_EXIT,
-    CMD_START_DYNAMIC,
     CMD_PUMP,
-    CMD_FALLBACK_DYNAMIC,
 };
 
 struct cmd {
@@ -1716,9 +1718,6 @@ static void run_cmd(void *arg)
         c->p->generation++;
         start_request(c->p);
         break;
-    case CMD_START_DYNAMIC:
-        start_dynamic(c->p);
-        break;
     case CMD_PUMP:
         // The consumer freed a queue range; refill transfer slots.
         mp_mutex_lock(&c->p->mtx);
@@ -1726,9 +1725,6 @@ static void run_cmd(void *arg)
         mp_mutex_unlock(&c->p->mtx);
         if (c->p->dynamic_started)
             fill_dynamic(c->p);
-        break;
-    case CMD_FALLBACK_DYNAMIC:
-        fallback_dynamic(c->p);
         break;
     case CMD_EXIT:
         ctx->exit = true;
@@ -2487,6 +2483,11 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 p->next_service_ns = service_now + RATE_BUCKET_NS;
                 rescue_stalled_range(p, service_now);
                 fill_dynamic(p);
+            }
+            while (p->deferred) {
+                void (*run)(struct priv *) = p->deferred;
+                p->deferred = NULL;
+                run(p);
             }
         }
         retire_trial_pool(ctx);
@@ -3617,7 +3618,7 @@ static void probe_http(struct priv *p, struct bstr line)
 done:
     finalize_probe(p);
     if (p->stream_ok && schedule_dynamic)
-        cmd_async(p, CMD_START_DYNAMIC);
+        p->deferred = start_dynamic;
 }
 
 static void probe_ftp(struct priv *p, struct bstr line)
@@ -3702,7 +3703,7 @@ static void validate_http_response(struct priv *p, struct bstr line)
         p->primary_end = end;
         p->primary_response_ns = mp_time_ns();
         refresh_handle(&p->primary_ref);
-        cmd_async(p, CMD_START_DYNAMIC);
+        p->deferred = start_dynamic;
     }
 }
 
@@ -3926,6 +3927,9 @@ static void start_request(struct priv *p)
     } else {
         curl_easy_setopt(p->curl, CURLOPT_RANGE, NULL);
     }
+    // The ranges after this request are planned from its own reply.
+    if (p->deferred == start_dynamic)
+        p->deferred = NULL;
     p->primary_done = false;
     p->primary_response_ns = 0;
     p->response_ok = false;
@@ -4416,7 +4420,7 @@ static bool start_range_transfer(struct dynamic_request *request,
         range->request = NULL;
         MP_WARN(p, "could not schedule parallel range: %s\n",
                 curl_multi_strerror(result));
-        cmd_async(p, CMD_FALLBACK_DYNAMIC);
+        p->deferred = fallback_dynamic;
         return false;
     }
     begin_measurement(&request->ref);
@@ -4777,6 +4781,7 @@ static bool retain_warm_request(struct dynamic_request *request)
 
 static void stop_dynamic(struct priv *p)
 {
+    p->deferred = NULL;
     end_ring_wait(p);
     if (p->phase_reservation) {
         mp_curl_budget_release_raw(&p->ctx->budget, p->phase_reservation);
@@ -5090,7 +5095,7 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
 
     if (!aborted) {
         MP_WARN(p, "parallel range failed; continuing with one request\n");
-        cmd_async(p, CMD_FALLBACK_DYNAMIC);
+        p->deferred = fallback_dynamic;
     }
 }
 
@@ -5180,7 +5185,7 @@ static void on_done(struct priv *p, CURLcode code)
                     if (received && p->request_start < p->primary_end) {
                         start_request(p);
                     } else {
-                        cmd_async(p, CMD_FALLBACK_DYNAMIC);
+                        p->deferred = fallback_dynamic;
                     }
                     return;
                 }

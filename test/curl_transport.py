@@ -725,6 +725,27 @@ class CurlTransport(unittest.TestCase):
             finally:
                 player.close()
 
+    def test_a_film_closed_as_its_reply_arrives(self):
+        # The reply asks for parallel ranges just as the reader, whose load was
+        # given up, closes the stream. Nothing may run for it after that.
+        with Origin(size=3 << 20, latency=0.004, per_lane=0) as origin:
+            player = Player(LIBRARY)
+            try:
+                for n in range(150):
+                    before = len(origin.requests)
+                    player.command("loadfile", origin.url)
+                    deadline = time.monotonic() + 5
+                    while len(origin.requests) == before and time.monotonic() < deadline:
+                        time.sleep(0.0002)
+                    # Spread around the moment the reply leaves the server.
+                    time.sleep(0.003 + n % 15 * 0.0002)
+                    player.command("stop")
+                    while (event := player.lib.mpv_wait_event(player.handle, 5).contents.id) != 7:
+                        self.assertNotEqual(event, 0, "the closed film never ended")
+                player.play(origin.url)
+            finally:
+                player.close()
+
     def test_invalid_and_truncated_ranges_preserve_pcm(self):
         for fault in ("range", "truncate", "unavailable"):
             with (

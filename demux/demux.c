@@ -2252,7 +2252,9 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
 
     // (keep in mind that even if the reader went out of data, the queue is not
     // necessarily empty due to the backbuffer)
-    if (!ds->reader_head && (!ds->skip_to_keyframe || dp->keyframe)) {
+    // Unselected streams have no decoder to advance the reader. Leave
+    // their packets in the back cache so they can be pruned normally.
+    if (ds->selected && !ds->reader_head && (!ds->skip_to_keyframe || dp->keyframe)) {
         ds->reader_head = dp;
         ds->skip_to_keyframe = false;
     }
@@ -3681,6 +3683,16 @@ static struct demuxer *open_given_type(struct mpv_global *global,
 
         update_opts(demuxer);
 
+        // Matroska blocks are interleaved. Keeping the subtitles we pass
+        // costs no extra reads, unlike selecting a separate HLS rendition.
+        if (desc == &demuxer_desc_matroska && in->max_bytes_bw && !params->depth) {
+            for (int n = 0; n < in->num_streams; n++) {
+                struct demux_stream *ds = in->streams[n]->ds;
+                if (ds->type == STREAM_SUB)
+                    ds->preloaded = true;
+            }
+        }
+
         demux_update(demuxer, MP_NOPTS_VALUE);
 
         demuxer = sub ? sub : demuxer;
@@ -4039,6 +4051,8 @@ static void execute_cache_seek(struct demux_internal *in,
         struct demux_stream *ds = in->streams[n]->ds;
         struct demux_queue *queue = range->streams[n];
 
+        if (!ds->selected)
+            continue;
         struct demux_packet *target = find_seek_target(queue, pts, flags);
         ds->reader_head = target;
         ds->skip_to_keyframe = !target;
@@ -4322,8 +4336,14 @@ static bool select_track(struct demux_internal *in,
     update_stream_selection_state(in, ds);
     in->tracks_switched = true;
     if (ds->selected) {
-        if (ds->preloaded) {
-            ref_pts = MP_ADD_PTS(ref_pts, -in->ts_offset);
+        // After a cold seek with subtitles off the first cached cue may
+        // be in the future. Use the normal refresh seek for missing preroll.
+        struct demux_queue *q = ds->queue;
+        double start = MP_ADD_PTS(ref_pts, -in->ts_offset);
+        if (ds->preloaded && (q->range->is_bof || q->range->seek_start <= start ||
+            (q->head && q->head->pts <= in->last_playback_pts)))
+        {
+            ref_pts = start;
             ds->reader_head = find_seek_target(ds->queue, ref_pts, 0);
             ds->skip_to_keyframe = false;
             if (ds->reader_head) {

@@ -3016,6 +3016,11 @@ Subtitles
 
         Never applied to text subtitles.
 
+``--sub-sdf-release=<yes|no>``
+    Release expanded image subtitles and their scaling buffers after display
+    (default: no). This saves memory at the cost of rendering again when
+    stepping back into a cached subtitle.
+
 ``--sub-sdf-softness=<0.5-2.0>``
     Set the anti-aliasing ramp width used when reconstructing image subtitles
     with the signed-distance scaler (default: 1.0). Values below 1.0 produce a

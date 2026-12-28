@@ -314,6 +314,7 @@ const struct m_sub_options mp_subtitle_sub_opts = {
         {"sub-fix-timing-keep", OPT_INT(sub_fix_timing_keep)},
         {"sub-stretch-durations", OPT_BOOL(sub_stretch_durations)},
         {"sub-gauss", OPT_FLOAT(sub_gauss), M_RANGE(0.0, 3.0)},
+        {"sub-sdf-release", OPT_BOOL(sub_sdf_release)},
         {"sub-sdf-softness", OPT_FLOAT(sub_sdf_softness), M_RANGE(0.5, 2.0)},
         {"sub-sdf-shadow", OPT_BOOL(sub_sdf_shadow)},
         {"sub-sdf-shadow-core-sigma", OPT_FLOAT(sub_sdf_shadow_core_sigma), M_RANGE(0.1, 4.0)},

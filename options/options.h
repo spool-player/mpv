@@ -113,6 +113,7 @@ struct mp_subtitle_opts {
     bool sub_scale_signs;
     bool ass_override_colors;
     float sub_gauss;
+    bool sub_sdf_release;
     float sub_sdf_softness;
     bool sub_sdf_shadow;
     float sub_sdf_shadow_core_sigma;

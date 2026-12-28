@@ -127,10 +127,8 @@ sub_cache_sample = custom_target('subtitle-cache.mkv',
     output: 'subtitle-cache.mkv',
     depends: [sub_long, sub_dense],
     command: [ffmpeg, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=duration=120:size=128x72',
-              '-f', 'lavfi', '-i', 'sine=frequency=1000:duration=120:sample_rate=8000',
-              '-i', sub_long, '-i', sub_dense,
-              '-map', '0', '-map', '1', '-map', '2', '-map', '3', '-g', '25',
-              '-c:v', 'mpeg2video', '-c:a', 'flac', '-c:s', 'srt', '@OUTPUT@'],
+              '-i', sub_long, '-i', sub_dense, '-map', '0', '-map', '1', '-map', '2',
+              '-g', '25', '-c:v', 'mpeg2video', '-c:s', 'srt', '@OUTPUT@'],
 )
 
 subtitle_cache = executable('libmpv-test-subtitle-cache', '../libmpv_test_subtitle_cache.c',

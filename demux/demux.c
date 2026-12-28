@@ -2343,7 +2343,7 @@ static bool lazy_stream_needs_wait(struct demux_stream *ds)
     // stopped for some reason (true EOF, queue overflow).
     return !ds->eager && !in->back_demuxing &&
            !in->eof && ds->force_read_until != MP_NOPTS_VALUE &&
-           (in->demux_ts == MP_NOPTS_VALUE ||
+           (in->seeking || in->demux_ts == MP_NOPTS_VALUE ||
             in->demux_ts <= ds->force_read_until);
 }
 
@@ -4285,6 +4285,9 @@ static void initiate_refresh_seek(struct demux_internal *in,
     }
 
     MP_VERBOSE(in, "refresh seek to %f\n", start_ts);
+    // A paused subtitle reader can run before execute_seek(). Don't let
+    // it see EOF or the read-ahead timestamp from before the refresh.
+    in->eof = false;
     in->seeking = true;
     in->seek_flags = SEEK_HR;
     in->seek_pts = start_ts;

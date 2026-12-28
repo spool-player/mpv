@@ -2238,7 +2238,9 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
         return;
     }
 
-    record_packet(in, dp);
+    // (preloaded streams are not part of the recording)
+    if (ds->selected)
+        record_packet(in, dp);
 
     if (in->cache && in->d_user->opts->disk_cache && !dp->is_wrapped_avframe) {
         int64_t pos = demux_cache_write(in->cache, dp);
@@ -4715,7 +4717,7 @@ static void dump_cache(struct demux_internal *in, double start, double end)
             struct demux_queue *q = r->streams[i];
             struct demux_stream *ds = q->ds;
 
-            ds->dump_pos = find_seek_target(q, pts, flags);
+            ds->dump_pos = ds->selected ? find_seek_target(q, pts, flags) : NULL;
         }
 
         // We need to reinterleave the separate streams somehow, which makes

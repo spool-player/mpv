@@ -4506,6 +4506,19 @@ bool demux_stream_has_packets(struct sh_stream *stream)
     return r;
 }
 
+// Return true if a refresh seek makes the demuxer read again what the selected
+// streams already returned, so they get no new packets for now.
+bool demux_is_refreshing(struct demuxer *demuxer)
+{
+    struct demux_internal *in = demuxer->in;
+    bool r = false;
+    mp_mutex_lock(&in->lock);
+    for (int n = 0; n < in->num_streams; n++)
+        r |= in->streams[n]->ds->selected && in->streams[n]->ds->refreshing;
+    mp_mutex_unlock(&in->lock);
+    return r;
+}
+
 bool demux_stream_is_reading(struct sh_stream *stream)
 {
     if (!stream)

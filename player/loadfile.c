@@ -821,13 +821,8 @@ void mp_switch_track_n(struct MPContext *mpctx, int order, enum stream_type type
     }
 
     bool subtitle_preloaded = type == STREAM_SUB && track && demux_stream_is_reading(track->stream);
-    if (type == STREAM_SUB && track) {
-        if (subtitle_preloaded) {
-            MP_VERBOSE(mpctx, "Starfish subtitle switch using preloaded stream without hold\n");
-        } else {
-            set_subtitle_switch_pause(mpctx, true);
-        }
-    }
+    if (type == STREAM_SUB && track && !subtitle_preloaded)
+        set_subtitle_switch_pause(mpctx, true);
 
     if (order == 0) {
         if (type == STREAM_VIDEO) {
@@ -868,6 +863,14 @@ void mp_switch_track_n(struct MPContext *mpctx, int order, enum stream_type type
     if (track) {
         track->selected = true;
         reselect_demux_stream(mpctx, track, false);
+        if (subtitle_preloaded) {
+            // The cache does not always reach back far enough.
+            if (demux_is_refreshing(track->demuxer)) {
+                set_subtitle_switch_pause(mpctx, true);
+            } else {
+                MP_VERBOSE(mpctx, "Starfish subtitle switch using preloaded stream without hold\n");
+            }
+        }
     }
 
     if (type == STREAM_VIDEO && order == 0) {

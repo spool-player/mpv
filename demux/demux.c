@@ -284,6 +284,7 @@ struct demux_internal {
 
     // demux user state (user thread, somewhat similar to reader/decoder state)
     double last_playback_pts;   // last playback_pts from demux_update()
+    double last_reader_ts;      // timestamp of the last packet any stream returned
     bool force_metadata_update;
 
     // Chapter/edition lists staged by the demux thread (demux_lists_changed),
@@ -877,6 +878,7 @@ static void clear_reader_state(struct demux_internal *in,
 {
     for (int n = 0; n < in->num_streams; n++)
         ds_clear_reader_state(in->streams[n]->ds, clear_back_state);
+    in->last_reader_ts = MP_NOPTS_VALUE;
     in->warned_queue_overflow = false;
     in->d_user->filepos = -1; // implicitly synchronized
     in->blocked = false;
@@ -950,7 +952,8 @@ static void update_stream_selection_state(struct demux_internal *in,
                                           struct demux_stream *ds)
 {
     ds->eof = false;
-    ds->refreshing = false;
+    if (!ds->preloaded)
+        ds->refreshing = false;
 
     update_stream_eager_state(in);
 
@@ -1945,7 +1948,7 @@ static void attempt_range_joining(struct demux_internal *in)
         q2->keyframe_first = NULL;
         q2->keyframe_latest = NULL;
 
-        if (ds->selected && !ds->reader_head)
+        if (!ds->reader_head)
             ds->reader_head = join_point;
         ds->skip_to_keyframe = false;
 
@@ -1965,7 +1968,7 @@ static void attempt_range_joining(struct demux_internal *in)
         free_index(q2);
 
         // For moving demuxer position.
-        ds->refreshing = ds->selected;
+        ds->refreshing = ds->selected || ds->preloaded;
     }
 
     for (int n = 0; n < next->num_metadata; n++) {
@@ -2216,15 +2219,18 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
         // Resume reading once the old position was reached (i.e. we start
         // returning packets where we left off before the refresh).
         // If it's the same position, drop, but continue normally next time.
-        if (queue->correct_dts) {
+        // The next packet of a sparse stream can be past it right away.
+        if (queue->correct_dts && queue->last_dts != MP_NOPTS_VALUE) {
             ds->refreshing = dp->dts < queue->last_dts;
+            drop = dp->dts <= queue->last_dts;
         } else if (queue->correct_pos) {
             ds->refreshing = dp->pos < queue->last_pos;
+            drop = dp->pos <= queue->last_pos;
         } else {
             ds->refreshing = false; // should not happen
             MP_WARN(in, "stream %d: demux refreshing failed\n", ds->index);
+            drop = true;
         }
-        drop = true;
     }
 
     if (drop) {
@@ -2252,9 +2258,10 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
 
     // (keep in mind that even if the reader went out of data, the queue is not
     // necessarily empty due to the backbuffer)
-    // Unselected streams have no decoder to advance the reader. Leave
-    // their packets in the back cache so they can be pruned normally.
-    if (ds->selected && !ds->reader_head && (!ds->skip_to_keyframe || dp->keyframe)) {
+    // Preloaded streams have no reader while they are not selected. They follow
+    // the others, so that only what is still ahead counts as forward cache.
+    bool passed = !ds->selected && dp->pts <= in->last_reader_ts;
+    if (!ds->reader_head && !passed && (!ds->skip_to_keyframe || dp->keyframe)) {
         ds->reader_head = dp;
         ds->skip_to_keyframe = false;
     }
@@ -2378,7 +2385,7 @@ static bool read_packet(struct demux_internal *in)
                 mark_stream_eof(ds); // let playback continue
             }
         }
-        refresh_more |= ds->refreshing;
+        refresh_more |= ds->selected && ds->refreshing;
         if (ds->eager && ds->queue->last_ts != MP_NOPTS_VALUE &&
             in->min_secs > 0 && ds->base_ts != MP_NOPTS_VALUE &&
             ds->queue->last_ts >= ds->base_ts &&
@@ -2951,7 +2958,15 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
 
     double ts = MP_PTS_OR_DEF(pkt->dts, pkt->pts);
     if (ts != MP_NOPTS_VALUE)
-        ds->base_ts = ts;
+        ds->base_ts = in->last_reader_ts = ts;
+
+    // (see add_packet_locked())
+    for (int n = 0; n < in->num_streams; n++) {
+        struct demux_stream *other = in->streams[n]->ds;
+        while (!other->selected && other->reader_head &&
+               other->reader_head->pts <= in->last_reader_ts)
+            advance_reader_head(other);
+    }
 
     if (pkt->keyframe && ts != MP_NOPTS_VALUE) {
         // Update bitrate - only at keyframe points, because we use the
@@ -3623,6 +3638,7 @@ static struct demuxer *open_given_type(struct mpv_global *global,
         .after_seek = true, // (assumed identical to initial demuxer state)
         .after_seek_to_start = true,
         .highest_av_pts = MP_NOPTS_VALUE,
+        .last_reader_ts = MP_NOPTS_VALUE,
         .seeking_in_progress = MP_NOPTS_VALUE,
         .demux_ts = MP_NOPTS_VALUE,
         .owns_stream = !params->external_stream,
@@ -4051,8 +4067,6 @@ static void execute_cache_seek(struct demux_internal *in,
         struct demux_stream *ds = in->streams[n]->ds;
         struct demux_queue *queue = range->streams[n];
 
-        if (!ds->selected)
-            continue;
         struct demux_packet *target = find_seek_target(queue, pts, flags);
         ds->reader_head = target;
         ds->skip_to_keyframe = !target;
@@ -4085,7 +4099,7 @@ static void execute_cache_seek(struct demux_internal *in,
         for (int n = 0; n < in->num_streams; n++) {
             struct demux_stream *ds = in->streams[n]->ds;
 
-            ds->refreshing = ds->selected;
+            ds->refreshing = ds->selected || ds->preloaded;
         }
 
         MP_VERBOSE(in, "resuming demuxer to end of cached range\n");
@@ -4231,6 +4245,9 @@ static void initiate_refresh_seek(struct demux_internal *in,
     for (int n = 0; n < in->num_streams; n++) {
         struct demux_stream *ds = in->streams[n]->ds;
 
+        // These have packets to discard, even if they are not selected.
+        normal_seek &= !ds->preloaded;
+
         if (!ds->selected)
             continue;
 
@@ -4339,13 +4356,15 @@ static bool select_track(struct demux_internal *in,
     update_stream_selection_state(in, ds);
     in->tracks_switched = true;
     if (ds->selected) {
-        // After a cold seek with subtitles off the first cached cue may
-        // be in the future. Use the normal refresh seek for missing preroll.
+        // The cache may not reach back to ref_pts, for example soon after a
+        // seek. It still does if it has the packet for the current position.
         struct demux_queue *q = ds->queue;
         double start = MP_ADD_PTS(ref_pts, -in->ts_offset);
-        if (ds->preloaded && (q->range->is_bof || q->range->seek_start <= start ||
-            (q->head && q->head->pts <= in->last_playback_pts)))
-        {
+        bool cached = q->range->is_bof ||
+            (q->range->seek_start != MP_NOPTS_VALUE &&
+             q->range->seek_start <= start) ||
+            (q->head && q->head->pts <= in->last_playback_pts);
+        if (ds->preloaded && cached) {
             ref_pts = start;
             ds->reader_head = find_seek_target(ds->queue, ref_pts, 0);
             ds->skip_to_keyframe = false;

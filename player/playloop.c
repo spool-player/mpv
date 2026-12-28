@@ -967,6 +967,10 @@ static void handle_update_subtitles(struct MPContext *mpctx)
             if (track)
                 track->demuxer_ready = true;
         }
+        // The redraw requested by osd_set_sub() may already have happened
+        // while the demuxer was still fetching the subtitle.
+        if (mpctx->paused)
+            osd_changed(mpctx->osd);
         pending = false;
     }
 

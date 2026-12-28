@@ -585,12 +585,6 @@ static void decode(struct sd *sd, struct demux_packet *packet)
     }
 }
 
-static bool sub_expired(const struct sub *sub, double pts)
-{
-    return sub->endpts == MP_NOPTS_VALUE ? pts >= sub->pts + 60
-                                         : pts + 1e-6 >= sub->endpts;
-}
-
 static struct sub *get_current(struct sd_lavc_priv *priv, double pts)
 {
     struct sub *current = NULL;
@@ -602,7 +596,7 @@ static struct sub *get_current(struct sd_lavc_priv *priv, double pts)
             || ((sub->pts == MP_NOPTS_VALUE || pts + 1e-6 >= sub->pts)
                 && (sub->endpts == MP_NOPTS_VALUE || pts + 1e-6 < sub->endpts))) {
             // Ignore "trailing" subtitles with unknown length after 1 minute.
-            if (sub->endpts == MP_NOPTS_VALUE && sub_expired(sub, pts))
+            if (sub->endpts == MP_NOPTS_VALUE && pts >= sub->pts + 60)
                 break;
             current = sub;
             break;
@@ -903,21 +897,20 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res d, int f
 
     priv->current_pts = pts;
 
-    // Use presentation time, not decode time: packets can arrive well ahead
-    // of the displayed frame. Keep the indexed AVSubtitle for a backward step.
-    if (opts->sub_sdf_release && pts != MP_NOPTS_VALUE) {
-        for (int n = 0; n < MAX_QUEUE; n++) {
-            struct sub *sub = &priv->subs[n];
-            if (sub->valid && sub->data && sub_expired(sub, pts)) {
-                TA_FREEP(&sub->sdf);
-                TA_FREEP(&sub->data);
-                TA_FREEP(&sub->inbitmaps);
-                sub->count = 0;
-            }
+    struct sub *current = get_current(priv, pts);
+
+    // Events that are over keep the decoded rects only, which are small. If
+    // playback steps back to one, it is expanded again below.
+    for (int n = 0; n < MAX_QUEUE && opts->sub_sdf_release; n++) {
+        struct sub *sub = &priv->subs[n];
+        if (sub != current && sub->pts <= pts) {
+            TA_FREEP(&sub->sdf);
+            TA_FREEP(&sub->data);
+            TA_FREEP(&sub->inbitmaps);
+            sub->count = 0;
         }
     }
 
-    struct sub *current = get_current(priv, pts);
     if (!current)
         return NULL;
     if (!current->inbitmaps)
@@ -1097,11 +1090,8 @@ static void reset(struct sd *sd)
 {
     struct sd_lavc_priv *priv = sd->priv;
 
-    for (int n = 0; n < MAX_QUEUE; n++) {
+    for (int n = 0; n < MAX_QUEUE; n++)
         clear_sub(&priv->subs[n]);
-        if (sd->opts->sub_sdf_release)
-            TA_FREEP(&priv->subs[n].data);
-    }
     // lavc might not do this right for all codecs; may need close+reopen
     avcodec_flush_buffers(priv->avctx);
 

@@ -67,6 +67,7 @@
 #include "curl_controller.h"
 #include "curl_budget.h"
 #include "curl_policy.h"
+#include "curl_home.h"
 
 #include "common/common.h"
 #include "common/global.h"
@@ -1914,33 +1915,9 @@ static void probe_host_limits(struct curl_ctx *ctx)
         ctx->sockets[n].fd = CURL_SOCKET_BAD;
 }
 
-// Match Spool's HomeNetwork::localAddress, in network byte order.
-static bool home_address(int family, const unsigned char *a)
-{
-    if (family == AF_INET6) {
-        static const unsigned char mapped[12] = {[10] = 0xff, [11] = 0xff};
-        static const unsigned char nat64[12] = {0, 0x64, 0xff, 0x9b};
-        static const unsigned char compatible[12] = {0};
-        if (a[0] == 0x20 && a[1] == 0x02) // 6to4
-            a += 2;
-        else if (!memcmp(a, mapped, 12) || !memcmp(a, nat64, 12) ||
-                 !memcmp(a, compatible, 12))
-            a += 12;
-        else
-            return (a[0] & 0xfe) == 0xfc || a[0] == 0xff ||
-                   (a[0] == 0xfe && a[1] >= 0x80); // link and site local
-    }
-    return a[0] == 0 || a[0] == 10 || a[0] == 127 ||
-           (a[0] == 100 && (a[1] & 0xc0) == 64) ||
-           (a[0] == 169 && a[1] == 254) ||
-           (a[0] == 172 && (a[1] & 0xf0) == 16) ||
-           (a[0] == 192 && a[1] == 168) || (a[0] & 0xf0) == 224 ||
-           !memcmp(a, "\xff\xff\xff\xff", 4);
-}
-
 static bool deny_home(CURL *c, int family, const void *addr)
 {
-    if (!home_address(family, addr))
+    if (!mp_curl_home_address(family == AF_INET6, addr))
         return false;
     long proxy = 0;
     curl_easy_getinfo(c, CURLINFO_USED_PROXY, &proxy);

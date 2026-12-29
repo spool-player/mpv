@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.parse
 from typing import Any
 
@@ -1282,6 +1283,26 @@ class CurlTransport(unittest.TestCase):
                     # headers a load carries stay with the load.
                     self.assertEqual(set(origin.authorizations),
                                      {("HEAD", None), ("GET", "Bearer fixture")})
+
+    def test_home_redirect(self):
+        # A local proxy stands in for the public origin. The redirect
+        # bypasses it, so curl must check the direct connection again.
+        with Origin() as proxy, Origin(size=1 << 20) as home, patch.dict(
+                os.environ, {"no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"}):
+            film = "http://film.invalid/movie.wav"
+            proxy.redirects = {film: home.url}
+            player = Player(LIBRARY, **{"http-proxy": proxy.url.rsplit("/", 1)[0]})
+            try:
+                player.play(film)
+                self.assertTrue(home.requests)
+                home.requests.clear()
+                player.set("options/curl-allow-home", "no")
+                with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+                    player.play(film)
+                self.assertFalse(home.requests)
+                self.assertEqual(len(proxy.tokens), 2)
+            finally:
+                player.close()
 
     def test_a_redirect_to_another_origin_gets_no_custom_headers(self):
         # http-header-fields carry what the app adds for the server it named,

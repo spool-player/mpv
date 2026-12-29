@@ -6050,6 +6050,14 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     Select the maximum HTTP protocol version libcurl is allowed to negotiate.
     (default: ``auto``, i.e. let libcurl pick)
 
+``--curl-allow-home=<yes|no>``
+    Allow direct curl connections to local networks (default: yes).
+    With ``no``, refuse loopback, private, link-local, site-local, shared
+    carrier, multicast, broadcast and unspecified addresses, including
+    embedded IPv4 addresses. This applies to redirects and reused connections.
+    A proxy may itself be local and must enforce its own destination policy.
+    This option only covers the curl backend.
+
 ``--curl-max-redirects=<0-100>``
     Maximum number of HTTP redirects to follow before reporting an error
     (default: 16).

@@ -38,6 +38,9 @@
 #include <ws2tcpip.h>
 #define HAVE_SOCKET_PROBES 1
 #else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #define HAVE_SOCKET_PROBES 0
 #endif
 #if defined(__linux__)
@@ -111,6 +114,7 @@ struct curl_open_args {
 
 struct curl_opts {
     bool enabled;
+    bool allow_home;
     int http_version;
     int max_redirects;
     int max_retries;
@@ -139,6 +143,7 @@ struct curl_opts {
 const struct m_sub_options curl_conf = {
     .opts = (const struct m_option[]) {
         {"enabled", OPT_BOOL(enabled)},
+        {"allow-home", OPT_BOOL(allow_home)},
         {"http-version", OPT_CHOICE(http_version,
             {"auto", CURL_HTTP_VERSION_NONE},
             {"1.0", CURL_HTTP_VERSION_1_0},
@@ -170,6 +175,7 @@ const struct m_sub_options curl_conf = {
 #ifdef CURL_BY_DEFAULT
         .enabled = true,
 #endif
+        .allow_home = true,
         .http_version = CURL_HTTP_VERSION_NONE,
         .max_redirects = 16,
         .max_retries = 5,
@@ -381,6 +387,7 @@ struct curl_handle_ref {
     uint64_t received;
     bool blocked;
     bool measuring;
+    bool home_denied;
     bool requested_h3;
     bool fresh_connection;
     int64_t last_progress_ns;
@@ -1273,6 +1280,7 @@ static CURLMcode add_curl_handle(struct curl_ctx *ctx, CURL *handle)
     CURLMcode result = curl_multi_add_handle(ref->pool, handle);
     if (result != CURLM_OK)
         return result;
+    ref->home_denied = false;
     ref->handle = handle;
     ref->connection_id = 0;
     ref->http_version = 0;
@@ -1906,6 +1914,55 @@ static void probe_host_limits(struct curl_ctx *ctx)
         ctx->sockets[n].fd = CURL_SOCKET_BAD;
 }
 
+// Match Spool's HomeNetwork::localAddress, in network byte order.
+static bool home_address(int family, const unsigned char *a)
+{
+    if (family == AF_INET6) {
+        static const unsigned char mapped[12] = {[10] = 0xff, [11] = 0xff};
+        static const unsigned char nat64[12] = {0, 0x64, 0xff, 0x9b};
+        static const unsigned char compatible[12] = {0};
+        if (a[0] == 0x20 && a[1] == 0x02) // 6to4
+            a += 2;
+        else if (!memcmp(a, mapped, 12) || !memcmp(a, nat64, 12) ||
+                 !memcmp(a, compatible, 12))
+            a += 12;
+        else
+            return (a[0] & 0xfe) == 0xfc || a[0] == 0xff ||
+                   (a[0] == 0xfe && a[1] >= 0x80); // link and site local
+    }
+    return a[0] == 0 || a[0] == 10 || a[0] == 127 ||
+           (a[0] == 100 && (a[1] & 0xc0) == 64) ||
+           (a[0] == 169 && a[1] == 254) ||
+           (a[0] == 172 && (a[1] & 0xf0) == 16) ||
+           (a[0] == 192 && a[1] == 168) || (a[0] & 0xf0) == 224 ||
+           !memcmp(a, "\xff\xff\xff\xff", 4);
+}
+
+static bool deny_home(CURL *c, int family, const void *addr)
+{
+    if (!home_address(family, addr))
+        return false;
+    long proxy = 0;
+    curl_easy_getinfo(c, CURLINFO_USED_PROXY, &proxy);
+    if (proxy)
+        return false;
+    struct curl_handle_ref *ref = NULL;
+    curl_easy_getinfo(c, CURLINFO_PRIVATE, &ref);
+    ref->home_denied = true;
+    return true;
+}
+
+// Reusing a connection skips the socket callback. Check the peer before
+// sending a request, even when another file opened the connection.
+static int check_peer(void *data, char *ip, char *local, int port, int local_port)
+{
+    unsigned char addr[16];
+    int family = strchr(ip, ':') ? AF_INET6 : AF_INET;
+    if (inet_pton(family, ip, addr) != 1 || deny_home(data, family, addr))
+        return CURL_PREREQFUNC_ABORT;
+    return CURL_PREREQFUNC_OK;
+}
+
 #if HAVE_SOCKET_PROBES
 static void register_socket(struct curl_ctx *ctx, curl_socket_t fd, bool tcp, int receive_buffer,
                             int receive_requested, int receive_status, uint64_t charge)
@@ -1941,10 +1998,24 @@ static void register_socket(struct curl_ctx *ctx, curl_socket_t fd, bool tcp, in
     ctx->socket_snapshot_truncated |= !registered;
 }
 
+#endif
+
 static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
                                     struct curl_sockaddr *address)
 {
-    struct priv *p = clientp;
+    CURL *c = clientp;
+    struct curl_handle_ref *ref = NULL;
+    curl_easy_getinfo(c, CURLINFO_PRIVATE, &ref);
+    struct priv *p = ref->p;
+    if (!p->opts->allow_home) {
+        const struct sockaddr *sa = &address->addr;
+        if ((sa->sa_family == AF_INET &&
+             deny_home(c, AF_INET, &((const struct sockaddr_in *)sa)->sin_addr)) ||
+            (sa->sa_family == AF_INET6 &&
+             deny_home(c, AF_INET6, &((const struct sockaddr_in6 *)sa)->sin6_addr)))
+            return CURL_SOCKET_BAD;
+    }
+#if HAVE_SOCKET_PROBES
     struct curl_ctx *ctx = p->ctx;
     int type = address->socktype;
     // libcurl may already have tucked creation flags into the type.
@@ -2012,8 +2083,12 @@ static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
     register_socket(ctx, fd, kind == SOCK_STREAM, kind == SOCK_DGRAM ? udp_effective : -1,
                     udp_wanted, udp_status, udp_charge);
     return fd;
+#else
+    return socket(address->family, address->socktype, address->protocol);
+#endif
 }
 
+#if HAVE_SOCKET_PROBES
 // A preconnect has no stream to size a socket for, and never uses UDP.
 static curl_socket_t open_preconnect_socket_cb(void *clientp, curlsocktype purpose,
                                                struct curl_sockaddr *address)
@@ -5064,6 +5139,12 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
     }
     range->request = NULL;
 
+    if (request->ref.home_denied && code != CURLE_OK) {
+        MP_ERR(p, "Home network connection denied.\n");
+        request_failed(p);
+        return;
+    }
+
     if (request->changed) {
         // Bytes already delivered no longer match the server's file.
         MP_ERR(p, "parallel range %" PRIu64 "-%" PRIu64 " changed while "
@@ -5138,6 +5219,12 @@ static void on_done(struct priv *p, CURLcode code)
         return;
     }
     talloc_free(redirect);
+
+    if (p->primary_ref.home_denied && code != CURLE_OK) {
+        MP_ERR(p, "Home network connection denied.\n");
+        request_failed(p);
+        return;
+    }
 
     if (!p->probed && !aborted && downgrade_http(p, &p->primary_ref, code)) {
         start_request(p);
@@ -5358,9 +5445,13 @@ static void setup_curl(struct priv *p, CURL *c)
 
     if (p->headers)
         curl_easy_setopt(c, CURLOPT_HTTPHEADER, p->headers);
-#if HAVE_SOCKET_PROBES
     curl_easy_setopt(c, CURLOPT_OPENSOCKETFUNCTION, open_socket_cb);
-    curl_easy_setopt(c, CURLOPT_OPENSOCKETDATA, p);
+    curl_easy_setopt(c, CURLOPT_OPENSOCKETDATA, c);
+    if (!p->opts->allow_home) {
+        curl_easy_setopt(c, CURLOPT_PREREQFUNCTION, check_peer);
+        curl_easy_setopt(c, CURLOPT_PREREQDATA, c);
+    }
+#if HAVE_SOCKET_PROBES
     curl_easy_setopt(c, CURLOPT_SOCKOPTFUNCTION, socket_options_cb);
     curl_easy_setopt(c, CURLOPT_SOCKOPTDATA, p);
     curl_easy_setopt(c, CURLOPT_CLOSESOCKETFUNCTION, close_socket_cb);

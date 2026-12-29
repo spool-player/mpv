@@ -214,7 +214,7 @@ class Player:
             "configure",
         )
 
-    def play(self, url, loaded=None, timeout=90):
+    def play(self, url, loaded=None, timeout=90, file_options=""):
         if self.initial_requests or self.delivery_bitrate:
             current = self.get("curl-transport-metrics") or {}
             epoch = current.get("playback-epoch", 0) + 1
@@ -230,7 +230,10 @@ class Player:
                 primary_origin=authority, delivery_bitrate=self.delivery_bitrate,
                 transport_samples=priors)
         started = time.monotonic()
-        self.command("loadfile", url)
+        if file_options:
+            self.command("loadfile", url, "replace", "-1", file_options)
+        else:
+            self.command("loadfile", url)
         samples = []
         positions = []
         first_progress = None
@@ -324,6 +327,7 @@ class Origin:
         self.fault_range = None
         self.pause_started = threading.Event()
         self.pause_window = None
+        self.connections = 0
         self.active = 0
         self.lock = threading.Lock()
         self.disk = threading.Lock()
@@ -337,6 +341,8 @@ class Origin:
             protocol_version = "HTTP/1.1"
 
             def setup(self):
+                with origin.lock:
+                    origin.connections += 1
                 if origin.handshake_delay:
                     time.sleep(origin.handshake_delay)
                     self.request.do_handshake()
@@ -1284,6 +1290,23 @@ class CurlTransport(unittest.TestCase):
                     self.assertEqual(set(origin.authorizations),
                                      {("HEAD", None), ("GET", "Bearer fixture")})
 
+    def test_home_playlist(self):
+        with Origin(size=1 << 20) as home, tempfile.TemporaryDirectory() as directory:
+            playlist = pathlib.Path(directory) / "film.m3u"
+            playlist.write_text("#EXTM3U\n" + home.url + "\n")
+            player = Player(LIBRARY)
+            try:
+                player.command("loadfile", playlist, "replace", "-1", "curl-allow-home=no")
+                ends = 0
+                deadline = time.monotonic() + 15
+                while ends < 2 and time.monotonic() < deadline:
+                    if player.lib.mpv_wait_event(player.handle, 0.1).contents.id == 7:
+                        ends += 1
+                self.assertEqual(ends, 2)
+                self.assertFalse(home.requests)
+            finally:
+                player.close()
+
     def test_home_redirect(self):
         # A local proxy stands in for the public origin. The redirect
         # bypasses it, so curl must check the direct connection again.
@@ -1293,14 +1316,21 @@ class CurlTransport(unittest.TestCase):
             proxy.redirects = {film: home.url}
             player = Player(LIBRARY, **{"http-proxy": proxy.url.rsplit("/", 1)[0]})
             try:
+                def refused():
+                    proxy.tokens.clear()
+                    with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+                        player.play(film, file_options="curl-allow-home=no")
+                    self.assertFalse(home.requests)
+                    self.assertEqual(len(proxy.tokens), 1)
+
+                refused()
+                self.assertEqual(home.connections, 0)
                 player.play(film)
                 self.assertTrue(home.requests)
                 home.requests.clear()
-                player.set("options/curl-allow-home", "no")
-                with self.assertRaisesRegex(AssertionError, "before file-loaded"):
-                    player.play(film)
-                self.assertFalse(home.requests)
-                self.assertEqual(len(proxy.tokens), 2)
+                refused()  # a connection from the allowed file is still pooled
+                player.play(film)
+                self.assertTrue(home.requests)
             finally:
                 player.close()
 

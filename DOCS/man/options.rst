@@ -6056,7 +6056,9 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     carrier, multicast, broadcast and unspecified addresses, including
     embedded IPv4 addresses. This applies to redirects and reused connections.
     A proxy may itself be local and must enforce its own destination policy.
-    This option only covers the curl backend.
+    A restriction forces curl for supported streams even if
+    ``--curl-enabled=no`` and is inherited by expanded playlist entries.
+    It does not cover other protocols or requests outside the curl backend.
 
 ``--curl-max-redirects=<0-100>``
     Maximum number of HTTP redirects to follow before reporting an error

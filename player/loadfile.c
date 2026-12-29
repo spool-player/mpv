@@ -1181,6 +1181,17 @@ void prepare_playlist(struct MPContext *mpctx, struct playlist *pl, bool overwri
         pl->current = playlist_get_first(pl);
 }
 
+// The next file's options are not applied until after prefetch. A file
+// that sets a connection policy must open under its own options.
+static struct playlist_param *home_policy(struct playlist_entry *entry)
+{
+    for (int i = entry->num_params - 1; i >= 0; i--) {
+        if (bstr_equals0(entry->params[i].name, "curl-allow-home"))
+            return &entry->params[i];
+    }
+    return NULL;
+}
+
 // Replace the current playlist entry with playlist contents. Moves the entries
 // from the given playlist pl, so the entries don't actually need to be copied.
 // The new entries inherit the file-local options of the current entry.
@@ -1196,6 +1207,15 @@ static void transfer_playlist(struct MPContext *mpctx, struct playlist *pl,
             playlist_set_params(pl, current->params, current->num_params);
         else if (current && new && mpctx->opts->playlist_inherit_options == 2)
             playlist_entry_add_params(new, current->params, current->num_params);
+        // A playlist must not shed a restriction when ordinary playback
+        // options (seek position, tracks, etc.) are not inherited.
+        if (current && mpctx->opts->playlist_inherit_options != 1) {
+            struct playlist_param *policy = home_policy(current);
+            if (policy && bstr_equals0(policy->value, "no")) {
+                for (int i = 0; i < pl->num_entries; i++)
+                    playlist_entry_add_params(pl->entries[i], policy, 1);
+            }
+        }
         *start_id = playlist_transfer_entries(mpctx->playlist, pl);
         // current entry is replaced
         if (current)
@@ -1421,7 +1441,7 @@ void prefetch_next(struct MPContext *mpctx)
         return;
 
     struct playlist_entry *new_entry = mp_next_file(mpctx, +1, false, false);
-    if (new_entry && new_entry->filename) {
+    if (new_entry && new_entry->filename && !home_policy(new_entry)) {
         MP_VERBOSE(mpctx, "Prefetching: %s\n", new_entry->filename);
         start_open(mpctx, new_entry->filename, new_entry->stream_flags, true);
     }

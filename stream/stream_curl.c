@@ -143,7 +143,7 @@ struct curl_opts {
 const struct m_sub_options curl_conf = {
     .opts = (const struct m_option[]) {
         {"enabled", OPT_BOOL(enabled)},
-        {"allow-home", OPT_BOOL(allow_home)},
+        {"allow-home", OPT_BOOL(allow_home), .flags = UPDATE_DEMUXER},
         {"http-version", OPT_CHOICE(http_version,
             {"auto", CURL_HTTP_VERSION_NONE},
             {"1.0", CURL_HTTP_VERSION_1_0},
@@ -1958,6 +1958,10 @@ static int check_peer(void *data, char *ip, char *local, int port, int local_por
 {
     unsigned char addr[16];
     int family = strchr(ip, ':') ? AF_INET6 : AF_INET;
+    // Another address may have won the race after a refused candidate.
+    struct curl_handle_ref *ref = NULL;
+    curl_easy_getinfo(data, CURLINFO_PRIVATE, &ref);
+    ref->home_denied = false;
     if (inet_pton(family, ip, addr) != 1 || deny_home(data, family, addr))
         return CURL_PREREQFUNC_ABORT;
     return CURL_PREREQFUNC_OK;
@@ -5673,10 +5677,11 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     }
 
     struct curl_opts *opts = mp_get_config_group(s, s->global, &curl_conf);
-    if (!opts->enabled)
+    // The fallback backend cannot enforce a direct connection restriction.
+    if (!opts->enabled && opts->allow_home)
         return STREAM_NO_MATCH;
     if (curl_failed(s->global->curl, s->log, MSGL_ERR))
-        return STREAM_NO_MATCH;
+        return opts->allow_home ? STREAM_NO_MATCH : STREAM_ERROR;
 
     struct priv *p = talloc_zero(s, struct priv);
     s->priv = p;
@@ -5725,7 +5730,7 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     p->curl = curl_easy_init();
     if (!p->curl) {
         MP_ERR(s, "curl_easy_init failed\n");
-        return STREAM_NO_MATCH;
+        return opts->allow_home ? STREAM_NO_MATCH : STREAM_ERROR;
     }
 
     p->headers = build_header_list(p, true);
@@ -5755,7 +5760,7 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     mp_mutex_unlock(&p->mtx);
 
     // libcurl may have failed while the request was in flight.
-    if (!p->stream_ok && curl_failed(s->global->curl, s->log, MSGL_ERR))
+    if (opts->allow_home && !p->stream_ok && curl_failed(s->global->curl, s->log, MSGL_ERR))
         return STREAM_NO_MATCH;
     if (!p->stream_ok || atomic_load(&p->aborted))
         return STREAM_ERROR;
@@ -5907,7 +5912,8 @@ static int open_curl_transport(struct demuxer *demuxer, AVIOContext **pb_out,
         return AVERROR(ENOSYS);
 
     struct curl_opts *opts = mp_get_config_group(NULL, demuxer->global, &curl_conf);
-    bool enabled = opts->enabled;
+    bool allow_home = opts->allow_home;
+    bool enabled = opts->enabled || !allow_home;
     talloc_free(opts);
     if (!enabled)
         return AVERROR(ENOSYS);
@@ -5915,7 +5921,7 @@ static int open_curl_transport(struct demuxer *demuxer, AVIOContext **pb_out,
     // The context is required to be initialized in global.
     mp_require(demuxer->global && demuxer->global->curl);
     if (curl_failed(demuxer->global->curl, demuxer->log, MSGL_V))
-        return AVERROR(ENOSYS);
+        return allow_home ? AVERROR(ENOSYS) : AVERROR(EIO);
 
     struct curl_open_args oa = {0};
     if (options && *options) {

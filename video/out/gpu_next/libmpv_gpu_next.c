@@ -74,8 +74,7 @@ struct priv {
     bool rendered_hdr_valid;
     struct mp_image_params target_params;
 
-    // Vulkan and Direct3D 11: the caller's device, imported, and the target
-    // it handed over last, wrapped once and again whenever it hands over a
+    // Wrap the caller's target once and again whenever it hands over a
     // different one. A Qt-style renderer keeps handing back the same image
     // until the item resizes, and wrapping one twice is undefined (Vulkan) or
     // takes a reference each time (Direct3D 11).
@@ -83,6 +82,7 @@ struct priv {
     pl_tex target;
     uint64_t target_id;
     int target_w, target_h, target_format;
+    bool target_flipped;
 #if defined(MP_LIBMPV_VULKAN)
     pl_vulkan vulkan;
     // Handing the image back requires a semaphore. A timeline one can be
@@ -450,16 +450,35 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
         if (err < 0)
             return err;
 
-        pl_tex fbo = gpu_ctx_wrap_ra_tex(gpu, ra, tex);
+        // Only the framebuffer name is wrapped, not its attachment. A new
+        // attachment under the same name and description works as-is.
+        mpv_opengl_fbo *fb =
+            get_mpv_render_param(params, MPV_RENDER_PARAM_OPENGL_FBO, NULL);
+        bool flipped = GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_FLIP_Y, int, 0);
+        if (fb && (!p->target || p->target_id != (unsigned) fb->fbo ||
+                   p->target_w != fb->w || p->target_h != fb->h ||
+                   p->target_format != fb->internal_format || p->target_flipped != flipped))
+        {
+            gpu_ctx_unwrap_ra_tex(gpu, ra, &p->target);
+            p->target_id = (unsigned) fb->fbo;
+            p->target_w = fb->w;
+            p->target_h = fb->h;
+            p->target_format = fb->internal_format;
+            p->target_flipped = flipped;
+        }
+
+        pl_tex fbo = p->target ? p->target : gpu_ctx_wrap_ra_tex(gpu, ra, tex);
         if (!fbo) {
             p->context->fns->done_frame(p->context, frame->display_synced);
             return MPV_ERROR_UNSUPPORTED;
         }
+        if (fb)
+            p->target = fbo;
 
         int fbo_depth = fbo->params.format->component_depth[0];
         target = (struct pl_swapchain_frame) {
             .fbo = fbo,
-            .flipped = GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_FLIP_Y, int, 0),
+            .flipped = flipped,
             .color_repr = {
                 .sys = PL_COLOR_SYSTEM_RGB,
                 .levels = PL_COLOR_LEVELS_FULL,
@@ -500,7 +519,8 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
     bool ok = mppl_video_render_frame(p->renderer, frame, &target, depth, NULL, &target_params);
 
     if (p->context) {
-        gpu_ctx_unwrap_ra_tex(gpu, p->context->ra_ctx->ra, &target.fbo);
+        if (!p->target)
+            gpu_ctx_unwrap_ra_tex(gpu, p->context->ra_ctx->ra, &target.fbo);
         p->context->fns->done_frame(p->context, frame->display_synced);
     } else {
 #if defined(MP_LIBMPV_VULKAN)
@@ -567,6 +587,8 @@ static void destroy(struct render_backend *ctx)
     hwdec_devices_destroy(ctx->hwdec_devs);
 
     if (p->context) {
+        if (p->target)
+            gpu_ctx_unwrap_ra_tex(p->gpu_ctx->gpu, p->context->ra_ctx->ra, &p->target);
         gpu_ctx_destroy(&p->gpu_ctx);
         libmpv_gpu_context_destroy(&p->context);
     } else {

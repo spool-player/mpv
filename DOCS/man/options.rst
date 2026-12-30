@@ -7568,7 +7568,10 @@ them.
     Needs to be set by the embedding application if the dimensions change during
     runtime (i.e. if the device is rotated), via the surfaceChanged callback.
 
-    Android with ``--gpu-context=android`` only.
+    With ``--vo=mediacodec_embed`` this is the window around the surface instead,
+    black bars included. Subtitles and the OSD are placed in it.
+
+    Android with ``--gpu-context=android`` or ``--vo=mediacodec_embed`` only.
 
 ``--d3d11-composition-size=<WxH>``
     Set size of the output for d3d11 composition mode.

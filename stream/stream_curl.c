@@ -324,6 +324,7 @@ struct curl_ctx {
     struct mp_curl_trial last_trial;
     int64_t host_rmem_max;      // unprivileged SO_RCVBUF ceiling, -1 unknown
     int64_t host_autotune_max;  // receive autotuning ceiling, -1 unknown
+    int64_t adv_win_scale;      // signed Linux tcp_adv_win_scale, INT64_MIN unknown
     int hw_aes;                 // 1 yes, 0 no, -1 unknown
     // Player state handed over without waiting for this thread.
     mp_mutex state_lock;
@@ -1915,20 +1916,20 @@ static int detect_hw_aes(void)
 
 #if defined(__linux__)
 // The field'th whitespace-separated integer of a small /proc file.
-static int64_t read_proc_value(const char *path, int field)
+static int64_t read_proc_value(const char *path, int field, int64_t unknown)
 {
     FILE *f = fopen(path, "r");
     if (!f)
-        return -1;
-    long long value = -1;
+        return unknown;
+    long long value = unknown;
     for (int n = 0; n <= field; n++) {
         if (fscanf(f, "%lld", &value) != 1) {
-            value = -1;
+            value = unknown;
             break;
         }
     }
     fclose(f);
-    return value >= 0 ? value : -1;
+    return value;
 }
 #endif
 
@@ -1950,8 +1951,9 @@ static void probe_host_limits(struct curl_ctx *ctx)
 {
     ctx->host_rmem_max = ctx->host_autotune_max = -1;
 #if defined(__linux__)
-    ctx->host_rmem_max = read_proc_value("/proc/sys/net/core/rmem_max", 0);
-    ctx->host_autotune_max = read_proc_value("/proc/sys/net/ipv4/tcp_rmem", 2);
+    ctx->host_rmem_max = read_proc_value("/proc/sys/net/core/rmem_max", 0, -1);
+    ctx->host_autotune_max = read_proc_value("/proc/sys/net/ipv4/tcp_rmem", 2, -1);
+    ctx->adv_win_scale = read_proc_value("/proc/sys/net/ipv4/tcp_adv_win_scale", 0, INT64_MIN);
 #elif defined(__APPLE__)
     ctx->host_rmem_max = read_sysctl_value("kern.ipc.maxsockbuf");
     ctx->host_autotune_max = read_sysctl_value("net.inet.tcp.autorcvbufmax");
@@ -4480,6 +4482,12 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
         if (socket->state.rtt_us >= 0)
             rtt_ms = MPMAX(rtt_ms, socket->state.rtt_us / 1000.0);
         int64_t window = socket->state.link.window;
+#if defined(__linux__)
+        // Keep the diagnostic reading unknown on older kernels. Only
+        // the scheduling decision can use an estimate in its place.
+        window = mp_curl_linux_window(window, socket->state.link.rcvbuf,
+                                      p->ctx->adv_win_scale, socket->state.link.window_cap);
+#endif
         if (window > 0)
             rcv_wnd = rcv_wnd ? MPMIN(rcv_wnd, (uint64_t)window) : (uint64_t)window;
     }

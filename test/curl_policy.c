@@ -143,6 +143,17 @@ static void h3_adoption(void)
 
 int main(void)
 {
+    // Before Linux 6.2, the live receive window is absent from TCP_INFO.
+    // A real measurement, including zero, always wins over an estimate.
+    assert(mp_curl_linux_window(70000, 100000, 1, 60000) == 70000);
+    assert(mp_curl_linux_window(0, 100000, 1, 60000) == 0);
+    assert(mp_curl_linux_window(-1, 100000, 1, 60000) == 50000);
+    assert(mp_curl_linux_window(-1, 100000, 2, 60000) == 60000);
+    assert(mp_curl_linux_window(-1, 100000, -2, -1) == 25000);
+    assert(mp_curl_linux_window(-1, 100000, 0, -1) == 100000);
+    assert(mp_curl_linux_window(-1, 100000, INT64_MIN, 60000) == 60000);
+    assert(mp_curl_linux_window(-1, -1, 1, -1) == -1);
+
     // A blocked read-ahead thread need not mean playback has stalled.
     assert(mp_curl_read_deadline(SECOND, 90, false) == 0);
     assert(mp_curl_read_deadline(SECOND, .25, false) == 16 * SECOND);

@@ -16,6 +16,9 @@
 int64_t mp_curl_read_deadline(int64_t now, double buffer_seconds, bool paused_for_cache);
 int64_t mp_curl_seek_deadline(int64_t now, int64_t deadline, bool pending);
 
+// Estimate payload room only when TCP_INFO lacks the advertised window.
+int64_t mp_curl_linux_window(int64_t advertised, int64_t buffer, int64_t scale, int64_t cap);
+
 // All rates below are bits/s except explicitly named byte rates. CPU is a
 // fraction of one worker core. No function opens sockets or changes policy.
 struct mp_curl_policy_decision {

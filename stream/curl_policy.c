@@ -5,6 +5,19 @@
 #define MIB UINT64_C(1048576)
 #define SECOND INT64_C(1000000000)
 
+int64_t mp_curl_linux_window(int64_t advertised, int64_t buffer, int64_t scale, int64_t cap)
+{
+    if (advertised >= 0)
+        return advertised;
+    // Linux 5.4 include/net/tcp.h, tcp_win_from_space(). SO_RCVBUF
+    // includes protocol overhead. rcv_ssthresh can constrain it further.
+    // This estimates an empty socket, not the current space in the queue.
+    if (buffer <= 0 || scale < -31 || scale > 31)
+        return cap;
+    int64_t payload = scale <= 0 ? buffer >> -scale : buffer - (buffer >> scale);
+    return cap > 0 && cap < payload ? cap : payload;
+}
+
 int64_t mp_curl_read_deadline(int64_t now, double buffer_seconds, bool paused_for_cache)
 {
     // While refilling, even several seconds of media cannot play.

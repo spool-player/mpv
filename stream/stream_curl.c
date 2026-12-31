@@ -4491,8 +4491,17 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
 #if defined(__linux__)
         // Keep the diagnostic reading unknown on older kernels. Only
         // the scheduling decision can use an estimate in its place.
-        window = mp_curl_linux_window(window, socket->state.link.rcvbuf,
-                                      p->ctx->adv_win_scale, socket->state.link.window_cap);
+        if (out_rcv_wnd && window < 0 && socket->connection_id) {
+            for (struct curl_handle_ref *ref = p->ctx->handles; ref; ref = ref->next) {
+                if (ref->p != p || ref->kind == CURL_HANDLE_WARM ||
+                    ref->connection_id != socket->connection_id)
+                    continue;
+                window = mp_curl_linux_window(window, socket->state.link.rcvbuf,
+                                              p->ctx->adv_win_scale, socket->state.link.window_cap,
+                                              socket->body_bytes);
+                break;
+            }
+        }
 #endif
         if (window > 0)
             rcv_wnd = rcv_wnd ? MPMIN(rcv_wnd, (uint64_t)window) : (uint64_t)window;
@@ -4513,11 +4522,7 @@ static uint64_t initial_window(const struct priv *p, uint64_t advertised)
     int64_t limit = p->ctx->host_autotune_max;
     uint64_t estimate = 0;
 #if defined(__linux__)
-    // Linux include/net/tcp.h, tcp_win_from_space: adv_win_scale=1 on
-    // webOS 5.4 kernels, TCP_DEFAULT_SCALING_RATIO on 6.12. The actual
-    // payload fraction can change as packets arrive.
-    if (limit > 0)
-        estimate = (uint64_t)limit / 2;
+    return mp_curl_linux_initial_window(limit, advertised, HAVE_ANDROID);
 #elif defined(__APPLE__)
     // XNU 12377.121.6 tcp_input.c (autorcvbufmax) and tcp_subr.c (tcp_init).
     // The 2 MiB base can grow on larger devices. A sandbox can hide sysctl.

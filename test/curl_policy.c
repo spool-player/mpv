@@ -145,14 +145,24 @@ int main(void)
 {
     // Before Linux 6.2, the live receive window is absent from TCP_INFO.
     // A real measurement, including zero, always wins over an estimate.
-    assert(mp_curl_linux_window(70000, 100000, 1, 60000) == 70000);
-    assert(mp_curl_linux_window(0, 100000, 1, 60000) == 0);
-    assert(mp_curl_linux_window(-1, 100000, 1, 60000) == 50000);
-    assert(mp_curl_linux_window(-1, 100000, 2, 60000) == 60000);
-    assert(mp_curl_linux_window(-1, 100000, -2, -1) == 25000);
-    assert(mp_curl_linux_window(-1, 100000, 0, -1) == 100000);
-    assert(mp_curl_linux_window(-1, 100000, INT64_MIN, 60000) == 60000);
-    assert(mp_curl_linux_window(-1, -1, 1, -1) == -1);
+    assert(mp_curl_linux_window(70000, 100000, 1, 60000, 200000) == 70000);
+    assert(mp_curl_linux_window(0, 100000, 1, 60000, 200000) == 0);
+    assert(mp_curl_linux_window(-1, 100000, 1, 60000, 200000) == 50000);
+    assert(mp_curl_linux_window(-1, 100000, 2, 60000, 200000) == 60000);
+    assert(mp_curl_linux_window(-1, 100000, -2, -1, 200000) == 25000);
+    assert(mp_curl_linux_window(-1, 100000, 0, -1, 200000) == 100000);
+    assert(mp_curl_linux_window(-1, 100000, INT64_MIN, 60000, 200000) == 60000);
+    assert(mp_curl_linux_window(-1, -1, 1, -1, 200000) == -1);
+
+    // A new or idle spare must not make a healthy line look limited.
+    assert(mp_curl_linux_window(-1, 131072, 1, 64000, 0) == -1);
+    assert(mp_curl_linux_window(-1, 131072, 1, 64000, 12000) == -1);
+    assert(mp_curl_linux_window(-1, 131072, 1, 64000, 64000) == 64000);
+    assert(mp_curl_linux_window(93000, 131072, 1, 64000, 0) == 93000);
+    assert(mp_curl_linux_initial_window(-1, 0, true) == MIB);
+    assert(mp_curl_linux_initial_window(-1, 2 * MIB, true) == 2 * MIB);
+    assert(mp_curl_linux_initial_window(6 * MIB, 0, true) == 3 * MIB);
+    assert(mp_curl_linux_initial_window(-1, 0, false) == 256 * 1024);
 
     // A blocked read-ahead thread need not mean playback has stalled.
     assert(mp_curl_read_deadline(SECOND, 90, false) == 0);

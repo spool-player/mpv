@@ -5,17 +5,34 @@
 #define MIB UINT64_C(1048576)
 #define SECOND INT64_C(1000000000)
 
-int64_t mp_curl_linux_window(int64_t advertised, int64_t buffer, int64_t scale, int64_t cap)
+int64_t mp_curl_linux_window(int64_t advertised, int64_t buffer, int64_t scale,
+                             int64_t cap, int64_t active_bytes)
 {
     if (advertised >= 0)
         return advertised;
     // Linux 5.4 include/net/tcp.h, tcp_win_from_space(). SO_RCVBUF
     // includes protocol overhead. rcv_ssthresh can constrain it further.
     // This estimates an empty socket, not the current space in the queue.
-    if (buffer <= 0 || scale < -31 || scale > 31)
-        return cap;
-    int64_t payload = scale <= 0 ? buffer >> -scale : buffer - (buffer >> scale);
-    return cap > 0 && cap < payload ? cap : payload;
+    if (buffer > 0 && scale >= -31 && scale <= 31) {
+        int64_t payload = scale <= 0 ? buffer >> -scale : buffer - (buffer >> scale);
+        if (cap <= 0 || payload < cap)
+            cap = payload;
+    }
+    // A newly opened or idle spare has not exercised its window.
+    return cap > 0 && active_bytes >= cap ? cap : -1;
+}
+
+uint64_t mp_curl_linux_initial_window(int64_t autotune, uint64_t observed, bool android)
+{
+    // AOSP Wifi config_wifi_tcp_buffers sets a 2 MiB receive ceiling.
+    // A device or network override can change it. Assume half for payload
+    // (Linux tcp_win_from_space at scale 1, or TCP_DEFAULT_SCALING_RATIO).
+    if (autotune <= 0 && android)
+        autotune = 2 * MIB;
+    uint64_t estimate = autotune > 0 ? (uint64_t)autotune / 2 : 0;
+    if (observed > estimate)
+        estimate = observed;
+    return estimate ? estimate : 256 << 10;
 }
 
 int64_t mp_curl_read_deadline(int64_t now, double buffer_seconds, bool paused_for_cache)

@@ -2222,6 +2222,38 @@ class CurlTransport(unittest.TestCase):
                 self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
                 self.assertTrue(output.read_bytes() == media.pcm)
 
+    def test_refreshed_link_retries_parallel_ranges_once(self):
+        for single_only in (False, True):
+            with self.subTest(single_only=single_only), Origin(size=4096) as entry, \
+                    Origin(size=24 * 192000, latency=.01, per_lane=4 << 20) as media, \
+                    contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "2",
+                        "http-header-fields": "X-Fixture-Token: secret",
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+                media.payload = media.pcm
+                entry.redirects["/fixture.wav"] = media.url + "?old"
+                overlaps = []
+
+                def refuse(path, start):
+                    if path.endswith("?old") and start >= 1 << 20:
+                        entry.redirects["/fixture.wav"] = media.url + "?new"
+                        return 403, None
+                    if path.endswith("?new") and media.active:
+                        overlaps.append(len(media.requests))
+                        if single_only:
+                            return 403, None
+
+                media.reject = refuse
+                result = player.play(entry.url, timeout=15)
+                self.assertEqual(len(entry.tokens), 2)
+                self.assertTrue(overlaps)
+                if single_only:
+                    # The single retry can race the cancelled socket closing.
+                    # No further overlap is allowed after it succeeds.
+                    self.assertEqual(len(set(overlaps)), 1)
+                    self.assertLessEqual(len(overlaps), 2)
+                self.assertEqual(result["metrics"]["selected-requests"], 1 if single_only else 2)
+                self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
+
     def test_refresh_is_bounded_when_the_new_target_also_refuses(self):
         with Origin(size=4096) as entry, Origin(size=4096) as media, \
                 contextlib.closing(Player(LIBRARY)) as player:

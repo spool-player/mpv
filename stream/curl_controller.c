@@ -9,6 +9,8 @@
 
 static const double demand_headroom = 1.75;
 static const double recovery_urgency = 0.7;
+// Above this much buffered playback no consumer is waiting.
+static const double ample_buffer_seconds = 8;
 
 static int bounded_count(int count, int maximum)
 {
@@ -167,7 +169,8 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
 // consumer. With a full buffer it costs nothing and may run again.
 static bool starves_consumer(const struct mp_curl_controller *c)
 {
-    return c->candidate && c->candidate < c->baseline && c->trial_buffer_seconds < 8;
+    return c->candidate && c->candidate < c->baseline
+        && c->trial_buffer_seconds < ample_buffer_seconds;
 }
 
 static void retire(struct mp_curl_controller *c, int reason)
@@ -309,7 +312,10 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
     } else if (c->experiment
         && ((c->completion_deadline_ns && o->now_ns > c->completion_deadline_ns)
             || (c->safety_deadline_ns && o->now_ns > c->safety_deadline_ns)
-            || (buffer && c->trial_buffer_seconds - o->buffer_seconds > 2 - c->urgency)
+            // The smaller ranges of a trial hold less than the ranges they
+            // replace, so a large buffer shrinks with nothing wrong.
+            || (buffer && o->buffer_seconds < ample_buffer_seconds
+                && c->trial_buffer_seconds - o->buffer_seconds > 2 - c->urgency)
             // An underrun ends a trial that had buffer to lose. A consumer that
             // was already starving underruns throughout the very trial that
             // may get it out.

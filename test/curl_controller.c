@@ -295,6 +295,31 @@ static void disturbed_exploration_runs_again(void)
     assert(c.reason == MP_CURL_REASON_ACCEPTED);
 }
 
+// The smaller ranges of a trial hold less. That ends it only once the
+// consumer could feel it.
+static void ample_buffer_may_shrink_during_a_trial(void)
+{
+    for (int low = 0; low < 2; low++) {
+        struct mp_curl_controller c = { 0 };
+        struct mp_curl_observation o = observation(4);
+        o.demand_bps = 1536000;
+        o.capacity = 1000000;
+        o.buffer_seconds = low ? 9 : 19;
+        o.profile.range_bytes = 64 * 1024;
+        o.cache_target_reached = true;
+        o.explore = true;
+        mp_curl_controller_decide(&c, &o);
+        o.now_ns += 9 * SECOND;
+        mp_curl_controller_decide(&c, &o);
+        assert(c.experiment && c.candidate == 3);
+        o.buffer_seconds -= 3;
+        o.now_ns += SECOND;
+        mp_curl_controller_tick(&c, &o);
+        assert(c.experiment == !low);
+        assert(!low || c.reason == MP_CURL_REASON_DEADLINE);
+    }
+}
+
 static void startup_physics_and_doubling(void)
 {
     struct mp_curl_controller c = { 0 };
@@ -488,6 +513,7 @@ int main(void)
     fixed_and_stall();
     hysteresis();
     disturbed_exploration_runs_again();
+    ample_buffer_may_shrink_during_a_trial();
     startup_physics_and_doubling();
     trial_range_amortizes_high_rtt_demand();
     slow_origin_on_near_path();

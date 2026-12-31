@@ -144,8 +144,11 @@ static void h3_adoption(void)
 int main(void)
 {
     // A blocked read-ahead thread need not mean playback has stalled.
-    assert(mp_curl_read_deadline(SECOND, 90) == 0);
-    assert(mp_curl_read_deadline(SECOND, .25) == 16 * SECOND);
+    assert(mp_curl_read_deadline(SECOND, 90, false) == 0);
+    assert(mp_curl_read_deadline(SECOND, .25, false) == 16 * SECOND);
+    assert(mp_curl_read_deadline(SECOND, 1, false) == 16 * SECOND);
+    assert(mp_curl_read_deadline(SECOND, 2, false) == 0);
+    assert(mp_curl_read_deadline(SECOND, 2, true) == 16 * SECOND);
     assert(mp_curl_seek_deadline(SECOND, 2 * SECOND, true) == 2 * SECOND);
     assert(mp_curl_seek_deadline(SECOND, 2 * SECOND, false) == 0);
     assert(mp_curl_seek_deadline(SECOND, SECOND, true) == 0);

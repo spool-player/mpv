@@ -1011,6 +1011,33 @@ class CurlTransport(unittest.TestCase):
             player.configure(1)
             player.play(origin.url, loaded=pause, timeout=26)
 
+    def test_cache_pause_bounds_busy_server_with_media_in_hand(self):
+        # At 192000 bytes/s the first two ranges leave about two seconds
+        # after priming audio. Neither a film nor a live body with no known
+        # end can consume that reserve while waiting for four seconds.
+        for live in (False, True):
+            with self.subTest(live=live), Origin(size=4 << 20, unknown_size=live,
+                    latency=.01, per_lane=1 << 20) as origin, contextlib.closing(Player(LIBRARY, **{
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                        "cache-pause": "yes", "cache-pause-initial": "yes", "cache-pause-wait": "4",
+                        "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "8",
+                        "ao-null-untimed": "no", "curl-fixed-requests": "1"})) as player:
+                busy = threading.Event()
+
+                def reject(path, start):
+                    if start >= 512 << 10:
+                        busy.set()
+                        return 503, None
+
+                def check_wait(p):
+                    self.assertTrue(busy.wait(5))
+                    self.assertTrue(p.get("paused-for-cache"))
+                    self.assertTrue(1 < p.get("demuxer-cache-duration") < 4)
+
+                origin.reject = reject
+                with self.assertRaisesRegex(AssertionError, "reason=4, error=-21"):
+                    player.play(origin.url, loaded=check_wait, timeout=23)
+
     def test_exhausted_server_errors_are_not_eof(self):
         with Origin(size=8 << 20, latency=.004, per_lane=8 << 20) as origin:
             origin.reject = lambda path, start: (503, None) if start >= 6 << 20 else None
@@ -2231,6 +2258,38 @@ class CurlTransport(unittest.TestCase):
                 self.assertEqual(set(media.referrers), {None})
                 self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
                 self.assertTrue(output.read_bytes() == media.pcm)
+
+    def test_refreshed_link_retries_parallel_ranges_once(self):
+        for single_only in (False, True):
+            with self.subTest(single_only=single_only), Origin(size=4096) as entry, \
+                    Origin(size=24 * 192000, latency=.01, per_lane=4 << 20) as media, \
+                    contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "2",
+                        "http-header-fields": "X-Fixture-Token: secret",
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+                media.payload = media.pcm
+                entry.redirects["/fixture.wav"] = media.url + "?old"
+                overlaps = []
+
+                def refuse(path, start):
+                    if path.endswith("?old") and start >= 1 << 20:
+                        entry.redirects["/fixture.wav"] = media.url + "?new"
+                        return 403, None
+                    if path.endswith("?new") and media.active:
+                        overlaps.append(len(media.requests))
+                        if single_only:
+                            return 403, None
+
+                media.reject = refuse
+                result = player.play(entry.url, timeout=15)
+                self.assertEqual(len(entry.tokens), 2)
+                self.assertTrue(overlaps)
+                if single_only:
+                    # The single retry can race the cancelled socket closing.
+                    # No further overlap is allowed after it succeeds.
+                    self.assertEqual(len(set(overlaps)), 1)
+                    self.assertLessEqual(len(overlaps), 2)
+                self.assertEqual(result["metrics"]["selected-requests"], 1 if single_only else 2)
+                self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
 
     def test_refresh_is_bounded_when_the_new_target_also_refuses(self):
         with Origin(size=4096) as entry, Origin(size=4096) as media, \

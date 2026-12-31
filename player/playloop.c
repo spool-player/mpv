@@ -928,6 +928,7 @@ static void handle_update_cache(struct MPContext *mpctx)
                 .eof = s.eof,
                 // paused_for_cache is starvation, which the transport must
                 // see as demand, not as the viewer pausing.
+                .paused_for_cache = mpctx->paused_for_cache,
                 .user_paused = opts->pause,
                 .seeking = s.seeking != MP_NOPTS_VALUE,
             };

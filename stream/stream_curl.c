@@ -553,7 +553,8 @@ struct priv {
     bool dynamic_started;
     void (*deferred)(struct priv *p); // outside callbacks, before the next dispatch
     bool dynamic_supported;
-    bool parallel_refused, cancelled_peer;
+    int requests_before_refusal;
+    bool cancelled_peer;
     bool long_request;
     bool slow_origin;
     bool checked_history;
@@ -1683,7 +1684,7 @@ static void seek_stream(void *arg)
     // outage. The first successful read at the new offset ends it.
     int64_t deadline = mp_curl_seek_deadline(learning_time(p->ctx, mp_time_ns()),
                                              p->retry.deadline_ns, p->retry.pending);
-    p->cancelled_peer = p->parallel_refused && p->primary_ref.pool;
+    p->cancelled_peer = p->requests_before_refusal && p->primary_ref.pool;
     stop_stream(p, true);
     mp_mutex_lock(&p->mtx);
     p->head = p->tail = p->count = 0;
@@ -2489,7 +2490,8 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 } else if (!p->retry.deadline_ns && !ctx->playback_paused) {
                     mp_mutex_lock(&p->mtx);
                     if (!p->probed || (p->consumer_waiting && !stream_readable(p)))
-                        p->retry.deadline_ns = mp_curl_read_deadline(clock, ctx->buffer_seconds);
+                        p->retry.deadline_ns = mp_curl_read_deadline(
+                            clock, ctx->buffer_seconds, ctx->playback_state.paused_for_cache);
                     mp_mutex_unlock(&p->mtx);
                 }
                 if (p->retry.deadline_ns && clock >= p->retry.deadline_ns) {
@@ -5379,7 +5381,7 @@ static void fallback_dynamic(struct priv *p)
     bool resume_primary =
         p->primary_done &&
         !atomic_load_explicit(&p->aborted, memory_order_relaxed);
-    if (resume_primary && p->parallel_refused) {
+    if (resume_primary && p->requests_before_refusal) {
         for (int n = 0; n < p->num_requests; n++)
             p->cancelled_peer |= p->requests[n].ref.pool != NULL;
     }
@@ -5415,6 +5417,15 @@ static void refresh_link(struct priv *p)
     p->request_start = queued ? p->queue_pos : p->request_start + p->request_received;
     p->paused = false;
     mp_mutex_unlock(&p->mtx);
+    // The single request was refused too. The old link expired, so its
+    // refusal says nothing about concurrent requests on the new target.
+    if (p->requests_before_refusal) {
+        p->dynamic_supported = true;
+        p->selected_requests = MPMIN(p->requests_before_refusal, p->lane_limit);
+        p->requests_before_refusal = 0;
+        if (p->ctx->stream_id == p->stream_id)
+            p->ctx->selected_requests = p->selected_requests;
+    }
     p->refreshing = true;
     p->retry = (struct server_retry) { 0 };
     p->retry_count = 0;
@@ -5444,7 +5455,7 @@ static bool retry_transfer(struct priv *p, CURL *curl, struct range_desc *range,
         // Some origins refuse concurrent requests even with a valid link.
         // Only the subsequent single request can establish expiry.
         if (range) {
-            p->parallel_refused = true;
+            p->requests_before_refusal = p->selected_requests;
             p->deferred = fallback_dynamic;
             return true;
         }

@@ -90,6 +90,10 @@ struct mp_curl_controller {
     double buffer_slope, last_buffer_seconds, trial_buffer_seconds;
     double previous_capacity, phase_buffer_seconds, trial_demand;
     double baseline_cost, candidate_cost;
+    // A measured deficit invalidates smaller counts on this stream.
+    int refill_floor;
+    int64_t lane_second, growing_since_ns;
+    double lane_rate[10];
     int preferred;
     double preferred_demand;
     bool buffer_seen, experiment, consuming, recovery_adoption, trial_clock, baseline_comparable;

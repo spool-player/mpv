@@ -762,6 +762,66 @@ static void refill_uses_the_sustained_lane_rate(void)
     assert(c.target_requests == 13 && c.action == MP_CURL_RESTORE);
 }
 
+static void independent_lanes_need_a_reserve_before_a_trial(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(8);
+    o.max_requests = 16;
+    o.demand_bps = 60000000;
+    o.buffer_seconds = 2.12;
+    o.received_per_second = 10000000;
+    o.capacity = 15000000;
+    o.ordered_ratio = 2;
+    o.hol_ratio = .4;
+    o.reorder_growing = true;
+    mp_curl_controller_decide(&c, &o);
+    assert(!c.experiment && c.target_requests == 8);
+}
+
+static void early_burst_cannot_undo_a_measured_refill(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(8);
+    o.max_requests = 16;
+    o.demand_bps = 60000000;
+    o.buffer_seconds = 1;
+    o.received_per_second = 4750000;
+    o.prefix_incomplete = o.reorder_growing = true;
+    c.counts[7] = (struct mp_curl_count_evidence){
+        .samples = 1, .playback_samples = 1, .capacity = 12500000, .profile = o.profile,
+    };
+    assert(mp_curl_controller_decide(&c, &o) == 16);
+    // The first phase on sixteen reports less than the earlier burst
+    // on eight. The reader still has only a second of film.
+    o.requests = o.profile.requests = o.profile.connections = 16;
+    o.now_ns += 3 * SECOND;
+    o.capacity = o.received_per_second = 8000000;
+    o.ordered_bytes += 24 * MIB;
+    assert(mp_curl_controller_decide(&c, &o) == 16);
+    assert(!c.experiment);
+    assert(mp_curl_controller_best(&c, 16) == 16);
+    // A real refusal can still lower the limit immediately.
+    assert(mp_curl_controller_best(&c, 6) <= 6);
+    o.buffer_seconds = 12;
+    o.cache_target_reached = true;
+    for (int second = 0; second < 10; second++) {
+        o.now_ns += SECOND;
+        o.received_per_second = second % 2 ? 32000000 : 8000000;
+        o.ordered_bytes += o.received_per_second;
+        mp_curl_controller_tick(&c, &o);
+    }
+    // A high mean conceals the slow seconds. A genuine improvement
+    // must still let the smaller count serve this film again.
+    assert(mp_curl_controller_best(&c, 16) == 16);
+    for (int second = 0; second < 10; second++) {
+        o.now_ns += SECOND;
+        o.received_per_second = 32000000;
+        o.ordered_bytes += o.received_per_second;
+        mp_curl_controller_tick(&c, &o);
+    }
+    assert(mp_curl_controller_best(&c, 16) == 8);
+}
+
 static void widen_when_even_all_arrivals_cannot_feed_playback(void)
 {
     // On a lossy line later ranges routinely overtake the head. A gap
@@ -840,6 +900,8 @@ int main(void)
     refill_does_not_wait_for_another_batch();
     widen_when_even_all_arrivals_cannot_feed_playback();
     refill_uses_the_sustained_lane_rate();
+    early_burst_cannot_undo_a_measured_refill();
+    independent_lanes_need_a_reserve_before_a_trial();
     interrupted_trial_must_serve_the_reader();
     seek_leaves_the_old_trial_behind();
     seeks_bound_speculative_bytes();

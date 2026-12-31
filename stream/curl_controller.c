@@ -51,7 +51,7 @@ static double confidence(const struct mp_curl_count_evidence *e, int64_t now)
     return fmin(e->samples, 64) * exp2(-age / 600) * (e->playback_samples ? 4 : 1);
 }
 
-int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum)
+static int best_observed(const struct mp_curl_controller *c, int maximum)
 {
     maximum = bounded_count(maximum, 16);
     if (c->preferred > 0 && c->preferred <= maximum) {
@@ -79,6 +79,12 @@ int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum)
             return n + 1;
     }
     return 1;
+}
+
+int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum)
+{
+    int best = best_observed(c, maximum);
+    return bounded_count(best < c->refill_floor ? c->refill_floor : best, maximum);
 }
 
 double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb_ms)
@@ -150,7 +156,7 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
 
     // Give a proven healthy single request time to open the file when it
     // already clears demand headroom. A stalled prefix still needs the ramp.
-    if (c && demand_bps > 0) {
+    if (c && !c->refill_floor && demand_bps > 0) {
         const struct mp_curl_count_evidence *single = &c->counts[0];
         int64_t sample_now = in->now_ns > 0 ? in->now_ns : c->last_now_ns;
         double grace_ns = clamp(fmax(4 * pace_ms, in->ttfb_ms + 2 * pace_ms),
@@ -275,6 +281,58 @@ static bool current_epoch(struct mp_curl_controller *c, const struct mp_curl_obs
 
 static bool rejected(const struct mp_curl_count_evidence *e, const struct mp_curl_observation *o);
 
+// Do not undo a refill on the strength of an old burst. Count only
+// fully busy seconds, once each. The lower quartile must cover demand
+// even at the smaller count, and the reserve must have recovered.
+static void review_refill(struct mp_curl_controller *c, const struct mp_curl_observation *o)
+{
+    if (!c->refill_floor)
+        return;
+    bool usable = o->buffer_valid && !o->paused && !o->seeking && !o->retrying &&
+        !o->foreign && !o->blocked && !o->overlap && !o->memory_pressure;
+    if (!usable || c->buffer_slope <= 0)
+        c->growing_since_ns = 0;
+    else if (!c->growing_since_ns)
+        c->growing_since_ns = o->now_ns;
+
+    int64_t second = o->now_ns / SECOND;
+    if (second == c->lane_second)
+        return;
+    if (second - c->lane_second >= 10) {
+        memset(c->lane_rate, 0, sizeof(c->lane_rate));
+    } else {
+        for (int64_t n = c->lane_second + 1; n <= second; n++)
+            c->lane_rate[n % 10] = 0;
+    }
+    c->lane_second = second;
+    if (!usable || !(o->demand_bps > 0) || o->profile.connections < 1)
+        return;
+    c->lane_rate[second % 10] = o->received_per_second / o->profile.connections;
+    bool full = o->cache_target_reached || o->buffer_seconds >= ample_buffer_seconds;
+    if (c->buffer_slope < 0 || (!full && (o->buffer_seconds < ample_buffer_seconds / 3 ||
+        !c->growing_since_ns || o->now_ns - c->growing_since_ns < 3 * SECOND)))
+        return;
+
+    double rates[10];
+    int count = 0;
+    for (int i = 0; i < 10; i++) {
+        double rate = c->lane_rate[i];
+        if (!(rate > 0))
+            continue;
+        int n = count++;
+        while (n && rates[n - 1] > rate) {
+            rates[n] = rates[n - 1];
+            n--;
+        }
+        rates[n] = rate;
+    }
+    if (count < 4)
+        return;
+    double need = ceil(1.25 * o->demand_bps / 8 / rates[(count - 1) / 4]);
+    if (need < c->refill_floor)
+        c->refill_floor = need > 1 ? (int)need : 0;
+}
+
 // A full comparison can take longer than the remaining cache. Add work
 // while it can help the reader, without recording a win for the new count.
 static void refill(struct mp_curl_controller *c, const struct mp_curl_observation *o)
@@ -329,6 +387,8 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
         return;
     c->refill_since_ns = 0;
     c->refill_ns = o->now_ns;
+    if (measured)
+        c->refill_floor = target;
     c->action = MP_CURL_RESTORE;
     c->reason = MP_CURL_REASON_DEMAND;
     c->target_requests = target;
@@ -459,6 +519,7 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
         // must not continuously cancel a freshly reissued suffix.
         c->prefix_progress_ns = o->now_ns;
     }
+    review_refill(c, o);
     refill(c, o);
 }
 
@@ -757,10 +818,18 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         c->reason = MP_CURL_REASON_FIXED;
         return c->target_requests = bounded_count(o->fixed_requests, o->max_requests);
     }
+    // Compare independent, busy lanes only with room for a trial.
+    // A measured deficit can still refill directly above. A serial
+    // origin supplies no per-connection rate and keeps its own test.
+    bool independent = c->refill_floor || o->received_per_second > 0;
+    if (independent && !o->cache_target_reached &&
+        (!o->buffer_valid || o->buffer_seconds < ample_buffer_seconds / 3))
+        return selected;
     bool recovery = c->urgency >= recovery_urgency || (c->negative_since_ns && o->now_ns - c->negative_since_ns >= SECOND)
         || (c->deficit_since_ns && o->now_ns - c->deficit_since_ns >= SECOND);
     int best = mp_curl_controller_best(c, o->max_requests);
-    if (recovery && best != selected && c->counts[best - 1].playback_samples
+    if (recovery && best != selected && (!independent || best > selected) &&
+        c->counts[best - 1].playback_samples
         && c->counts[best - 1].capacity > o->capacity / .9) {
         c->target_requests = best;
         c->action = MP_CURL_RESTORE;
@@ -821,7 +890,10 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
             candidate++;
         reason = MP_CURL_REASON_EXPLORE;
     }
-    if (candidate == selected || rejected(&c->counts[candidate - 1], o))
+    if (independent && candidate < selected && c->buffer_slope < 0)
+        return selected;
+    if (candidate < c->refill_floor || candidate == selected ||
+        rejected(&c->counts[candidate - 1], o))
         return selected;
     // A trial while playback runs drains with the consumer, which is what a
     // full ring of buffered ranges needs: its descriptors free as it plays.

@@ -387,6 +387,7 @@ class Origin:
         self.lock = threading.Lock()
         self.disk = threading.Lock()
         self.next_shared = 0
+        self.allow_headers = None
         self.playlists = {}
         self.requests: list[tuple[int, int]] = []
         self.if_ranges: list[str | None] = []
@@ -443,6 +444,11 @@ class Origin:
                 if location:
                     self.send_response(origin.redirect_status)
                     self.send_header("Location", location)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if origin.allow_headers and not origin.allow_headers(self.path, self.headers):
+                    self.send_response(403)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
@@ -2093,9 +2099,65 @@ class CurlTransport(unittest.TestCase):
                 self.assertTrue(server.requests)
                 self.assertGreaterEqual(len(server.tokens), 3)
                 self.assertEqual(set(server.tokens), {("media", None if redirect else "secret")})
-                self.assertEqual(set(server.referrers), {None if redirect else entry.url})
+                self.assertEqual(server.referrers[0], None if redirect else entry.url)
+                self.assertEqual(set(server.referrers[1:]), {entry.url})
                 if redirect:
                     self.assertEqual(entry.tokens, [("redirect", "secret")])
+
+    def test_nested_hls_cross_origin_playback_headers(self):
+        for route in ("absolute", "redirect-master", "redirect-part"):
+            for custom in (False, True):
+                with self.subTest(route=route, custom=custom), Origin(size=4096) as entry, \
+                        Origin(size=4096) as media:
+                    root = "/master.m3u8"
+                    base = media.url.removesuffix("/fixture.wav")
+                    server = entry
+                    part = "part.aac"
+                    if route == "redirect-master":
+                        entry.redirects[root] = base + root
+                        server = media
+                    elif route == "absolute":
+                        part = base + "/part.aac"
+                    else:
+                        entry.redirects["/part.aac"] = base + "/part.aac"
+                    server.playlists[root] = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nlist.m3u8\n"
+                    server.playlists["/list.m3u8"] = (f"#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
+                        f"#EXTINF:1,\n{part}\n#EXT-X-ENDLIST\n").encode()
+                    media.payload = bytes.fromhex("fff14c8001bffc211004608c1c") * 47
+                    fields = ["Authorization: Bearer fixture", "Cookie: fixture=1", "X-Test-Token: fixture",
+                              "X-Plex-Token: fixture", "X-Emby-Token: fixture", "Accept-Token: fixture",
+                              "oRiGiN: https://example.org", "aCcEpT: audio/aac", "ACCEPT-language: en"]
+                    options = {}
+                    if custom:
+                        fields.extend(["uSeR-aGeNt: Fixture", "rEfErEr: " + entry.url])
+                    else:
+                        options.update({"user-agent": "Fixture", "referrer": entry.url})
+                    options["http-header-fields"] = ",".join(fields)
+                    seen = []
+
+                    def allow(path, headers):
+                        seen.append((path, headers))
+                        return path == root or (headers.get("Referer") == entry.url and
+                                               headers.get("User-Agent") == "Fixture")
+
+                    media.allow_headers = allow
+                    with contextlib.closing(Player(LIBRARY, **options)) as player:
+                        player.play(entry.url.replace("/fixture.wav", root), timeout=8)
+                    self.assertTrue(media.requests)
+                    self.assertIn(("GET", "Bearer fixture"), entry.authorizations)
+                    self.assertTrue(entry.cookie_seen)
+                    for path, headers in seen:
+                        for name in ("Authorization", "Cookie", "X-Test-Token", "X-Plex-Token",
+                                     "X-Emby-Token", "Accept-Token"):
+                            self.assertNotIn(name, headers)
+                        if path == root:
+                            self.assertNotIn("Referer", headers)
+                            continue
+                        self.assertEqual(headers.get("Referer"), entry.url)
+                        self.assertEqual(headers.get("User-Agent"), "Fixture")
+                        self.assertEqual(headers.get("Origin"), "https://example.org")
+                        self.assertEqual(headers.get("Accept"), "audio/aac")
+                        self.assertEqual(headers.get("Accept-Language"), "en")
 
     def test_expired_redirect_refreshes_without_credentials(self):
         for status in (401, 403, 404, 410):

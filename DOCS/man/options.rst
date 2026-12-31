@@ -6023,6 +6023,9 @@ or HTTPS and must not supply userinfo. A relative redirect on the same origin
 can retain the initial credentials. An HTTPS server can redirect playback to
 an HTTP server. Ranges follow redirects afresh unless custom headers, a
 referrer or a client certificate require a separate request to the target.
+Nested playlists and media parts on other origins retain the user agent,
+referrer and only these custom fields: ``User-Agent``, ``Referer``, ``Origin``,
+``Accept`` and ``Accept-Language``. Avoid putting secrets in these fields.
 On HTTP 401, 403, 404 or 410 from a redirected URL the backend can resolve the
 original address again. A successful request permits another renewal.
 

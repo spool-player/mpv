@@ -469,7 +469,7 @@ struct priv {
     struct stream *s;
     struct priv *metric_next;
     bool metric_linked;
-    bool nested, confirming_outage;
+    bool nested, foreign_nested, confirming_outage;
 
     struct curl_opts *opts;
     struct mp_curl_controller controller;
@@ -933,7 +933,7 @@ struct seek_request {
 static bool init_primary(struct priv *p);
 static void reset_phase(struct priv *p, int64_t now);
 static void start_request(struct priv *p);
-static struct curl_slist *build_header_list(struct priv *p, bool custom);
+static struct curl_slist *build_header_list(struct priv *p, bool original);
 static void apply_request_origin(struct priv *p, CURL *c, struct curl_slist *headers);
 static void on_done(struct priv *p, CURLcode code);
 static void start_dynamic(struct priv *p);
@@ -5687,17 +5687,32 @@ static void on_cancel(void *ctx)
 
 // Configuration and initial setup
 
-static struct curl_slist *build_header_list(struct priv *p, bool custom)
+// A playlist can require these fields on another server. Match the whole
+// name and never forward a second line embedded in an allowed field.
+static bool nested_playback_header(const char *field)
+{
+    bstr name, value;
+    if (strpbrk(field, "\r\n") || !bstr_split_tok(bstr0(field), ":", &name, &value))
+        return false;
+    return !bstrcasecmp0(name, "User-Agent") || !bstrcasecmp0(name, "Referer") ||
+           !bstrcasecmp0(name, "Origin") || !bstrcasecmp0(name, "Accept") ||
+           !bstrcasecmp0(name, "Accept-Language");
+}
+
+static struct curl_slist *build_header_list(struct priv *p, bool original)
 {
     struct curl_slist *list = NULL;
-    if (custom && p->net_opts->referrer && p->net_opts->referrer[0]) {
-        char *h = talloc_asprintf(NULL, "Referer: %s", p->net_opts->referrer);
+    bool full = original && !p->foreign_nested;
+    const char *referrer = p->net_opts->referrer;
+    if (referrer && referrer[0] && (full || (p->nested && !strpbrk(referrer, "\r\n")))) {
+        char *h = talloc_asprintf(NULL, "Referer: %s", referrer);
         list = curl_slist_append(list, h);
         talloc_free(h);
     }
-    if (custom && p->net_opts->http_header_fields) {
-        for (int i = 0; p->net_opts->http_header_fields[i]; i++)
-            list = curl_slist_append(list, p->net_opts->http_header_fields[i]);
+    char **fields = p->net_opts->http_header_fields;
+    for (int i = 0; fields && fields[i]; i++) {
+        if (full || (p->nested && nested_playback_header(fields[i])))
+            list = curl_slist_append(list, fields[i]);
     }
     list = curl_slist_append(list, "Icy-MetaData: 1");
     return list;
@@ -6059,9 +6074,8 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
         if (!root || !canonical_origin(root, origin, sizeof(origin)) ||
             strcmp(origin, p->origin))
         {
+            p->foreign_nested = true;
             p->net_opts = talloc_dup(p, p->net_opts);
-            p->net_opts->http_header_fields = NULL;
-            p->net_opts->referrer = NULL;
             p->net_opts->tls_cert_file = p->net_opts->tls_key_file = NULL;
             p->net_opts->cookies_enabled = false;
         }

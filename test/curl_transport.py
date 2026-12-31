@@ -917,6 +917,27 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(metrics["selected-requests"], 2)
             self.assertGreaterEqual(metrics["consumer-delivered-bytes"], len(origin.payload))
 
+    def test_refused_parallel_range_falls_back_before_refresh(self):
+        for redirect in (False, True):
+            with self.subTest(redirect=redirect), Origin(size=4096) as entry, \
+                    Origin(size=8 << 20, latency=.01, per_lane=4 << 20) as media, \
+                    contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "2",
+                        "http-header-fields": "X-Fixture-Token: secret"})) as player:
+                entry.redirects["/fixture.wav"] = media.url
+                refused = []
+
+                def reject(path, start):
+                    if media.active:
+                        refused.append(start)
+                        return 403, None
+
+                media.reject = reject
+                result = player.play(entry.url if redirect else media.url, timeout=15)
+                self.assertTrue(refused)
+                self.assertEqual(len(entry.tokens), int(redirect))
+                self.assertEqual(result["metrics"]["selected-requests"], 1)
+                self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
+
     def test_busy_lanes_recover_one_at_a_time(self):
         with Origin(size=12 << 20, latency=.04, per_lane=2 << 20) as origin, \
                 contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",

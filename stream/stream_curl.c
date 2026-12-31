@@ -5356,6 +5356,12 @@ static bool retry_transfer(struct priv *p, CURL *curl, struct range_desc *range,
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     if (expired_link(status)) {
+        // Some origins refuse concurrent requests even with a valid link.
+        // Only the subsequent single request can establish expiry.
+        if (range) {
+            p->deferred = fallback_dynamic;
+            return true;
+        }
         long followed = 0;
         curl_easy_getinfo(curl, CURLINFO_REDIRECT_COUNT, &followed);
         if ((p->redirects || followed) && !p->refreshing) {

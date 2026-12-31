@@ -139,6 +139,16 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
 int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl_observation *o);
 int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum);
 double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb_ms);
+// Recent body delivery in two successive round trips on one socket.
+struct mp_curl_flight {
+    int64_t start_ns, last_ns;
+    uint64_t current, previous;
+};
+void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint64_t bytes);
+uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64_t rtt);
+uint64_t mp_curl_restart_bytes(double rate, double wait, double fps,
+                               uint64_t decoder, uint64_t room);
+uint64_t mp_curl_restart_piece(uint64_t limit, uint64_t left, uint64_t flight, uint64_t sum);
 // The player needs this prefix for the next picture. Start it in offset
 // order as soon as the seek probe validates the new position.
 uint64_t mp_curl_seek_batch(uint64_t size, uint64_t scheduled, int lanes, uint64_t target);

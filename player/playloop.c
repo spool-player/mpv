@@ -858,7 +858,8 @@ static void handle_update_cache(struct MPContext *mpctx)
     if (!is_low)
         mpctx->demux_underrun = false;
 
-    if (mpctx->paused_for_cache != need_wait) {
+    bool cache_changed = mpctx->paused_for_cache != need_wait;
+    if (cache_changed) {
         mpctx->paused_for_cache = need_wait;
         demux_set_cache_wakeup(mpctx->demuxer, need_wait ? opts->cache_pause_wait : 0);
         update_internal_pause_state(mpctx);
@@ -912,7 +913,7 @@ static void handle_update_cache(struct MPContext *mpctx)
     // The transport learns from consumption even while the cache is full or
     // idle, when the ordinary cache-update timer stops.
     if (mp_curl_has_streams(mpctx->global)) {
-        if (mpctx->next_curl_update <= now) {
+        if (cache_changed || mpctx->next_curl_update <= now) {
             mpctx->next_curl_update = now + 0.25;
             double rates[STREAM_TYPE_COUNT];
             demux_get_bitrate_stats(mpctx->demuxer, rates);
@@ -921,6 +922,7 @@ static void handle_update_cache(struct MPContext *mpctx)
                 .buffer_seconds = s.ts_info.duration,
                 .cache_wait_seconds = opts->cache_pause && opts->cache_pause_initial
                     ? opts->cache_pause_wait : 0,
+                .video_fps = mpctx->vo_chain ? mpctx->vo_chain->filter->container_fps : 0,
                 .retry_buffer_seconds = s.ts_info.duration,
                 .fw_bytes = s.fw_bytes,
                 .max_fw_bytes = s.max_fw_bytes,

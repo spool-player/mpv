@@ -96,6 +96,56 @@ double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb
     return isfinite(ttfb_ms) && ttfb_ms > 0 ? fmin(ttfb_ms, 500) : 0;
 }
 
+// An open but idle connection can save a handshake without retaining
+// its sending window. Only recent body data earns more than IW10.
+static bool cold(const struct mp_curl_flight *f, int64_t now, int64_t rtt)
+{
+    return !f->last_ns || (now - f->last_ns > SECOND / 5 && now - f->last_ns > 2 * rtt);
+}
+
+void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint64_t bytes)
+{
+    if (cold(f, now, rtt)) {
+        *f = (struct mp_curl_flight){.start_ns = now};
+    } else if (now - f->start_ns >= rtt) {
+        f->previous = now - f->start_ns < 2 * rtt ? f->current : 0;
+        f->current = 0;
+        f->start_ns = now;
+    }
+    f->current += bytes;
+    f->last_ns = now;
+}
+
+uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64_t rtt)
+{
+    if (!f || cold(f, now, rtt))
+        return 14600;
+    uint64_t bytes = f->current > f->previous ? f->current : f->previous;
+    return bytes > 14600 ? bytes : 14600;
+}
+
+uint64_t mp_curl_restart_bytes(double rate, double wait, double fps,
+                               uint64_t decoder, uint64_t room)
+{
+    if (!(rate > 0) || !(wait > 0))
+        return 0;
+    // Only complete packets count towards the cache wait. Estimate
+    // preroll from the last restart on this file, initially 250 ms.
+    if (fps > 0 && isfinite(fps))
+        wait = ceil(wait * fps) / fps;
+    double need = rate * wait + (decoder ? decoder : rate / 4);
+    return (uint64_t)fmin(room, ceil(need / 65536) * 65536);
+}
+
+uint64_t mp_curl_restart_piece(uint64_t limit, uint64_t left, uint64_t flight, uint64_t sum)
+{
+    // Over the same number of slow-start rounds the growth factor
+    // cancels. Share the entire remaining prefix in proportion to the
+    // last flights. On a cold start this gives equal pieces.
+    double bytes = sum ? (double)left * flight / sum : left;
+    return (uint64_t)fmin(limit, ceil(bytes / 65536) * 65536);
+}
+
 uint64_t mp_curl_seek_batch(uint64_t size, uint64_t scheduled, int lanes, uint64_t target)
 {
     if (lanes < 2 || scheduled >= target || target - scheduled < 64 * 1024 ||

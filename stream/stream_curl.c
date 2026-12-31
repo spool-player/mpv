@@ -214,6 +214,7 @@ struct curl_socket_info {
     // what it carried still counts for a host that asks once a second.
     struct mp_curl_link_reading *readings;
     int num_readings, next_reading;
+    struct mp_curl_flight flight;
     int64_t body_bytes; // our own count, where the kernel keeps none
     int64_t traced_ns; // when the last arrival trace began
     int64_t closed_ns;
@@ -506,8 +507,8 @@ struct priv {
     double urgency;
     int64_t startup_ns;
     bool seek_probe;
-    bool seek_pending;
-    uint64_t seek_ordered_start, seek_target, decoder_bytes;
+    bool seek_pending, restart_rescued;
+    uint64_t seek_reader_start, restart_end, decoder_bytes;
     bool keep_warm;
     int evidence_http;
     int64_t next_service_ns;
@@ -1381,8 +1382,14 @@ static int64_t record_received_bytes(struct curl_handle_ref *ref, size_t bytes)
     if (ref->started_ns <= p->retry.refusal_ns)
         p->retry.peer_served = true;
     ref->received += bytes;
-    if (ref->socket && ref->socket->connection_id == ref->connection_id)
-        ref->socket->body_bytes += bytes;
+    if (ref->socket && ref->socket->connection_id == ref->connection_id) {
+        struct curl_socket_info *socket = ref->socket;
+        socket->body_bytes += bytes;
+        int64_t rtt = socket->state.link.base_delay_us * 1000;
+        if (rtt <= 0)
+            rtt = MP_TIME_MS_TO_NS(MPMAX(1, p->connect_rtt_ms));
+        mp_curl_flight_add(&socket->flight, now, rtt, bytes);
+    }
     if (ref->http_version) {
         if (ref->p->phase_http && ref->p->phase_http != ref->http_version)
             ref->p->phase_invalid = true;
@@ -1766,6 +1773,7 @@ static void seek_stream(void *arg)
         clear_warm_requests(p);
     stop_stream(p, p->lane_limit > 1);
     mp_mutex_lock(&p->mtx);
+    p->seek_reader_start = p->delivered_bytes;
     p->head = p->tail = p->count = 0;
     p->paused = false;
     p->stream_eof = false;
@@ -1788,15 +1796,16 @@ static void seek_stream(void *arg)
     p->spares_opened = 0;
     p->seek_probe = true;
     p->seek_pending = p->ctx->state_updates != 0;
-    p->seek_ordered_start = p->total_ordered;
-    p->seek_target = 0;
+    p->restart_end = 0;
+    p->restart_rescued = false;
     const struct mp_curl_playback_state *state = &p->ctx->playback_state;
-    if (state->cache_wait_seconds > 0 && state->speed > 0 && p->ctx->media_bitrate > 0) {
-        double reserve = state->cache_wait_seconds * p->ctx->media_bitrate / (8 * state->speed);
-        // The first seek has no decoder history. Leave room for a short
-        // prefix in addition to the packets that stay in the demux cache.
-        uint64_t prefix = p->decoder_bytes ? p->decoder_bytes : 1 << 20;
-        p->seek_target = MPMIN(reserve + prefix, p->ctx->budget.baseline);
+    if (p->seek_pending && state->speed > 0 && !p->opts->fixed_requests && !p->nested) {
+        double rate = p->ctx->media_bitrate / (8 * state->speed);
+        uint64_t room = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
+        uint64_t need = mp_curl_restart_bytes(rate, state->cache_wait_seconds,
+                                               state->video_fps, p->decoder_bytes, room);
+        if (need)
+            p->restart_end = p->request_start + need;
     }
     int best = mp_curl_controller_best(&p->controller, p->lane_limit);
     p->selected_requests = p->long_request ? 1
@@ -3338,13 +3347,16 @@ static void apply_playback_state(struct curl_ctx *ctx)
     ctx->playback_state = state;
     if (state.restart_complete && !state.seeking && !state.paused_for_cache) {
         for (struct priv *p = ctx->streams; p; p = p->metric_next) {
-            // Only learn from this file. Ordered bytes outside the forward
-            // cache include decoder preroll and some transport read-ahead.
-            if (p->seek_pending && p->seek_target && !state.eof && state.fw_bytes > 0) {
-                uint64_t ordered = p->total_ordered - p->seek_ordered_start;
-                if (ordered > (uint64_t)state.fw_bytes)
-                    p->decoder_bytes = MPMIN(ordered - state.fw_bytes, p->ctx->budget.baseline);
+            // Bytes still in curl cannot have reached the decoder.
+            // Keep the cost of preroll and downstream queues on this file.
+            if (p->seek_pending && p->restart_end && !state.eof && state.fw_bytes > 0) {
+                mp_mutex_lock(&p->mtx);
+                uint64_t used = p->delivered_bytes - p->seek_reader_start;
+                mp_mutex_unlock(&p->mtx);
+                if (used > (uint64_t)state.fw_bytes)
+                    p->decoder_bytes = MPMIN(used - state.fw_bytes, ctx->budget.baseline);
             }
+            p->restart_end = 0;
             p->seek_pending = false;
         }
     }
@@ -5271,6 +5283,90 @@ static bool open_spare(struct priv *p, int64_t now)
     return true;
 }
 
+// libcurl picks the actual connection. Estimate the next idle socket
+// in pool order, accounting for queued requests not yet bound to one.
+// A newly opened socket and a long-idle one both start with IW10.
+static uint64_t next_flight(struct priv *p, int64_t now, int64_t rtt, int lanes,
+                            uint64_t *sum)
+{
+    uint64_t first = 0;
+    uint64_t total = 0;
+    int pending = 0;
+    for (struct curl_handle_ref *ref = p->ctx->handles; ref; ref = ref->next)
+        pending += ref->pool == p->pool && !ref->connection_id;
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        const struct curl_socket_info *s = &p->ctx->sockets[n];
+        if (s->fd == CURL_SOCKET_BAD || !s->tcp || !s->connection_id ||
+            (s->connection_id >> 32) != p->pool_id || elsewhere(p, s))
+            continue;
+        bool busy = false;
+        for (struct curl_handle_ref *ref = p->ctx->handles; ref; ref = ref->next)
+            busy |= ref->connection_id == s->connection_id;
+        if (busy)
+            continue;
+        if (pending) {
+            pending--;
+            continue;
+        }
+        uint64_t bytes = mp_curl_flight_bytes(&s->flight, now, rtt);
+        if (!first)
+            first = bytes;
+        total += bytes;
+        if (!--lanes)
+            break;
+    }
+    uint64_t cold = mp_curl_flight_bytes(NULL, now, rtt);
+    if (sum)
+        *sum = total + lanes * cold;
+    return first ? first : cold;
+}
+
+static bool rescue_restart(struct priv *p, struct dynamic_request *spare, int64_t now)
+{
+    if (p->restart_rescued || !p->etag || p->retry.pending ||
+        p->control_phase || (p->primary_ref.http_version != 11 && !p->split_h2) ||
+        p->recover_lane_ns || p->ctx->playback_paused || p->ctx->background_network ||
+        p->lane_limit < p->opts->parallel_requests || p->selected_requests < 2)
+        return false;
+    int64_t rtt = MP_TIME_MS_TO_NS(MPMAX(1, shortest_rtt_ms(p)));
+    uint64_t room = next_flight(p, now, rtt, 1, NULL);
+    // A replacement has to wait for its own response. A server can
+    // take longer to reply than the link takes to deliver a packet.
+    double response = shorter(p->least_ttfb_ms, p->least_ttfb_before_ms);
+    int64_t wait = MPMAX(rtt, MP_TIME_MS_TO_NS(response));
+    struct range_desc *late = NULL;
+    double worst = 0;
+    mp_mutex_lock(&p->mtx);
+    for (int i = 0; i < p->range_count; i++) {
+        struct range_desc *range = &p->ranges[(p->range_head + i) % p->num_ranges];
+        if (range->start >= p->restart_end)
+            break;
+        if (range->complete || !range->request || range->rescued || range->challenger ||
+            range->retry_pending || !range->received)
+            continue;
+        struct curl_handle_ref *ref = &range->request->ref;
+        uint64_t left = range->end - range->start - range->received;
+        if (!left || left > range->received || left > room || ref->blocked)
+            continue;
+        if (now - ref->last_progress_ns < wait)
+            continue;
+        double finish = (double)left * (now - ref->first_byte_ns) / range->received;
+        finish = MPMAX(finish, now - ref->last_progress_ns);
+        if (finish > wait + rtt * ((double)left / room) && finish > worst) {
+            late = range;
+            worst = finish;
+        }
+    }
+    mp_mutex_unlock(&p->mtx);
+    if (!late || !start_range_transfer(spare, late))
+        return false;
+    late->rescued = true;
+    p->restart_rescued = true;
+    p->phase_invalid = true;
+    p->ctx->competing_requests++;
+    return true;
+}
+
 static void fill_dynamic(struct priv *p)
 {
     if (p->lane_limit < p->opts->parallel_requests && p->ctx->warm)
@@ -5428,8 +5524,7 @@ static void fill_dynamic(struct priv *p)
             stream_reorder(p) > 0;
     }
     mp_mutex_unlock(&p->mtx);
-    if (wait_for_head)
-        return;
+
     // Avoid filling the old ring while its replacement needs the link.
     // Finish outstanding ranges and still service actual reader demand.
     if (unread && atomic_load(&p->global->hold_readahead))
@@ -5443,31 +5538,33 @@ static void fill_dynamic(struct priv *p)
         struct dynamic_request *request = &p->requests[n];
         if ((p->primary_ref.pool && n == 0) || request->ref.pool)
             continue;
+        if (p->restart_end && rescue_restart(p, request, now)) {
+            scheduled++;
+            continue;
+        }
+        if (wait_for_head)
+            break;
         uint64_t bytes = p->segment_size;
-        if (p->seek_pending && !p->retry.pending && !p->control_phase &&
-            (p->primary_ref.http_version == 11 || p->split_h2))
+        bool restart = p->restart_end && !p->retry.pending && !p->control_phase &&
+                       (p->primary_ref.http_version == 11 || p->primary_ref.http_version == 20);
+        if (restart && p->selected_requests > 1 && p->next_schedule < p->restart_end) {
+            int64_t rtt = MP_TIME_MS_TO_NS(MPMAX(1, shortest_rtt_ms(p)));
+            uint64_t sum;
+            uint64_t flight = next_flight(p, now, rtt, p->selected_requests - scheduled, &sum);
+            bytes = mp_curl_restart_piece(bytes, p->restart_end - p->next_schedule,
+                                          flight, sum);
+        } else if (p->seek_pending && !p->retry.pending && !p->control_phase &&
+                   (p->primary_ref.http_version == 11 || p->split_h2))
         {
-            // curl takes idle sockets in submission order. Give them the
-            // earliest offsets, then start the cold lanes immediately.
-            // Ordered progress frees space for the following batch before
-            // the decoder restarts. Out-of-order arrivals buy no such time.
+            uint64_t outstanding = p->next_schedule - p->ordered_pos;
+            if (!p->primary_done)
+                outstanding += p->primary_end - p->request_start - p->request_received;
+            uint64_t target = p->restart_end > p->primary_end ? p->restart_end - p->primary_end : 0;
             uint64_t progress = p->ordered_pos - p->primary_end;
             uint64_t prefix = mp_curl_seek_batch(bytes, p->next_schedule - p->primary_end,
-                                                 p->selected_requests, p->seek_target + progress);
-            if (prefix) {
-                bytes = prefix;
-            } else {
-                if (!p->primary_done && p->primary_ref.http_version == 11) {
-                    int sockets = 0;
-                    inspect_tcp_sockets(p, NULL, NULL, &sockets);
-                    if (sockets <= scheduled)
-                        break;
-                }
-                uint64_t outstanding = p->next_schedule - p->ordered_pos;
-                if (!p->primary_done)
-                    outstanding += p->primary_end - p->request_start - p->request_received;
-                bytes = mp_curl_seek_range(bytes, outstanding, p->ctx->capacity, shortest_rtt_ms(p));
-            }
+                                                 p->selected_requests, target + progress);
+            bytes = prefix ? prefix : mp_curl_seek_range(bytes, outstanding, p->ctx->capacity,
+                                                         shortest_rtt_ms(p));
             if (!bytes)
                 break;
         }

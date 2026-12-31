@@ -1146,6 +1146,45 @@ class CurlTransport(unittest.TestCase):
         # A late tail must not idle the lanes that delivered the head.
         self.assertGreater(len(self.opening_requests_during_pause(384 << 10)), 4)
 
+    def test_missing_seek_tail_gets_the_next_free_lane(self):
+        # After the probe the first three ranges are 64 KiB each. Hold
+        # the last 16 KiB of the third while the earlier lanes finish.
+        tail = None
+        options = {"initial_requests": 4, "delivery_bitrate": 6144000,
+                   "cache-pause-initial": "yes", "cache-pause-wait": "1",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "5"}
+        with Origin(size=12 << 20, latency=.01, per_lane=4 << 20,
+                    etag='"v1"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            attempts = []
+
+            def record(path, start):
+                nonlocal tail
+                if start >= 8 << 20 and tail is None:
+                    tail = start + (432 << 10)
+                    origin.pause = (tail, .8)
+                if start == tail and origin.pause_started.is_set() and not origin.pause_window:
+                    attempts.append(len(origin.requests))
+                    origin.pause = None  # only the original request is slow
+
+            def jump(current):
+                deadline = time.monotonic() + 3
+                while not current.get("curl-transport-metrics")["playback-state-updates"]:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                current.command("seek", 13, "absolute+exact")
+
+            origin.reject = record
+            metrics = player.play(origin.url, loaded=jump, timeout=12)["metrics"]
+            self.assertTrue(origin.pause_started.is_set())
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(metrics["retry-attempts"], 0)
+            self.assertEqual(metrics["competing-requests"], 1)
+            self.assertEqual(origin.requests[attempts[0]], (tail, tail + (16 << 10)))
+            self.assertEqual(origin.if_ranges[attempts[0]], '"v1"')
+
     def test_probe_gets_a_short_first_refill(self):
         with Origin(size=6 << 20, latency=.025, per_lane=4 << 20) as origin, \
                 contextlib.closing(Player(LIBRARY, **{"curl-max-request-size": "1MiB",

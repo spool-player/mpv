@@ -48,11 +48,12 @@ struct mp_curl_capabilities {
 void mp_curl_get_capabilities(struct mp_curl_capabilities *capabilities);
 bool mp_curl_valid_origin(const char *origin);
 
-// Playback facts the player supplies to the transport, at most every 250 ms.
+// Playback facts the player supplies to the transport, every 250 ms and at cache transitions.
 // Rates are bits/s of media consumption (already scaled by speed); negative
 // values are unknown.
 struct mp_curl_playback_state {
     double buffer_seconds;
+    double video_fps;
     double cache_wait_seconds; // forward media duration needed before restart
     double retry_buffer_seconds; // shortest reserve among selected demuxers
     int64_t fw_bytes, max_fw_bytes;

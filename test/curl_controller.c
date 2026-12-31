@@ -456,6 +456,44 @@ static void seeks_bound_speculative_bytes(void)
     assert(mp_curl_seek_range(MIB, 1, 20000000, -1) == 0);
 }
 
+static void restart_covers_decoder_and_cache(void)
+{
+    // At 25 fps the decoder has taken three packets when the cache
+    // starts filling. Reaching 0.5 seconds takes thirteen more.
+    uint64_t target = mp_curl_restart_bytes(12000000, .5, 25, 0, 16 * MIB);
+    assert(target >= 16 * 480000 && target >= 9000000);
+    assert(target % (64 * 1024) == 0);
+    uint64_t measured = mp_curl_restart_bytes(12000000, .5, 25, 3 * 480000, 16 * MIB);
+    assert(measured >= 16 * 480000 && measured < target);
+    assert(mp_curl_restart_bytes(12000000, .5, 25, 0, 4 * MIB) == 4 * MIB);
+    assert(!mp_curl_restart_bytes(12000000, 0, 25, 0, 16 * MIB));
+    assert(!mp_curl_restart_bytes(0, .5, 25, 0, 16 * MIB));
+}
+
+static void only_recent_delivery_earns_a_larger_piece(void)
+{
+    struct mp_curl_flight flight = {0};
+    int64_t rtt = SECOND / 10;
+    mp_curl_flight_add(&flight, SECOND, rtt, 160 * 1024);
+    mp_curl_flight_add(&flight, SECOND + rtt / 2, rtt, 96 * 1024);
+    mp_curl_flight_add(&flight, SECOND + rtt, rtt, 16384);
+    uint64_t busy = mp_curl_flight_bytes(&flight, SECOND + rtt, rtt);
+    uint64_t idle = mp_curl_flight_bytes(&flight, SECOND + 4 * rtt, rtt);
+    assert(busy == 256 * 1024 && idle == 14600);
+    // Seven cold lanes have to cover the whole decoder and cache reserve.
+    uint64_t share = mp_curl_restart_piece(4 * MIB, 9 * MIB, idle, 7 * idle);
+    assert(share * 7 >= 9 * MIB && share * 6 < 9 * MIB);
+    uint64_t fast = mp_curl_restart_piece(2 * MIB, 8 * MIB, busy, busy + idle);
+    uint64_t slow = mp_curl_restart_piece(2 * MIB, 8 * MIB, idle, busy + idle);
+    assert(fast > slow && fast <= 2 * MIB && slow <= 512 * 1024);
+    // Where the picture depends on part of one more range, fetch a
+    // whole small piece. It must not wait behind another large transfer.
+    assert(mp_curl_restart_piece(2 * MIB, 230000, busy, busy) == 256 * 1024);
+    assert(mp_curl_restart_piece(64 * 1024, 230000, busy, busy) == 64 * 1024);
+    mp_curl_flight_add(&flight, SECOND + 5 * rtt, rtt, 1000);
+    assert(mp_curl_flight_bytes(&flight, SECOND + 5 * rtt, rtt) == idle);
+}
+
 static void seek_starts_all_lanes_at_the_probe(void)
 {
     // Validated 96 Mbit/s film on a 100 ms path. With no rate estimate,
@@ -923,6 +961,8 @@ int main(void)
     interrupted_trial_must_serve_the_reader();
     seek_leaves_the_old_trial_behind();
     seeks_bound_speculative_bytes();
+    restart_covers_decoder_and_cache();
+    only_recent_delivery_earns_a_larger_piece();
     seek_starts_all_lanes_at_the_probe();
     startup_uses_the_recurring_wait_and_window();
     startup_prefers_a_healthy_single_request();

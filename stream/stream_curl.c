@@ -427,9 +427,9 @@ struct preconnect {
 // One server, one backoff. Keep the deadline until all rejected requests
 // have delivered new bytes, even if other lanes are still succeeding.
 struct server_retry {
-    int64_t resume_ns, deadline_ns;
-    int pending, busy_lanes;
-    bool primary;
+    int64_t resume_ns, deadline_ns, refusal_ns;
+    int pending;
+    bool primary, peer_served;
 };
 
 // One ordered byte range of the parallel queue. Its storage belongs to the
@@ -539,8 +539,8 @@ struct priv {
     int retry_count;           // consecutive failed attempts at request_start
     struct server_retry retry;
     int lane_limit;
-    int64_t recover_lane_ns;
-    int lane_backoff_ms, recover_requests;
+    int64_t recover_lane_ns, last_body_ns;
+    int recover_requests;
     bool response_ok;          // current response matches the requested bytes
     bool reply_ranged;         // current response is a 206 byte range
     bool reply_eof;            // current response marks the end of the file
@@ -624,6 +624,8 @@ struct priv {
 struct origin_state {
     char key[512];
     int64_t id, h2_until, h3_until, used;
+    int connections;
+    int64_t probe_ns;
     bool h2_seen, h3_seen, h3_advertised;
 };
 static int detect_hw_aes(void);
@@ -695,6 +697,33 @@ static int origin_limit(const char *key, int failed)
     int limit = entry->h2_until > now ? 11 : entry->h3_until > now ? 20 : 0;
     mp_mutex_unlock(&origin_lock);
     return limit;
+}
+
+// Share confirmed connection limits, never the number of streams on a
+// multiplexed socket. After a minute allow just one more connection.
+static int origin_connections(struct priv *p, int limit, int64_t now)
+{
+    if (!p->origin[0] || (p->primary_ref.http_version != 11 && !p->split_h2))
+        return 0;
+    int connections = 0;
+    mp_mutex_lock(&origin_lock);
+    for (int n = 0; n < MP_ARRAY_SIZE(origins); n++) {
+        struct origin_state *entry = &origins[n];
+        if (strcmp(entry->key, p->origin))
+            continue;
+        if (limit) {
+            if (!entry->connections || limit < entry->connections)
+                entry->connections = limit;
+            entry->probe_ns = now + MP_TIME_S_TO_NS(60);
+        } else if (entry->connections && now >= entry->probe_ns) {
+            entry->connections++;
+            entry->probe_ns = now + MP_TIME_S_TO_NS(60);
+        }
+        connections = entry->connections;
+        break;
+    }
+    mp_mutex_unlock(&origin_lock);
+    return connections;
 }
 
 static void origin_supported(const char *key, int version)
@@ -956,6 +985,7 @@ static void request_failed(struct priv *p, int error);
 static void update_adaptation(struct priv *p);
 static void clear_warm_requests(struct priv *p);
 static void rescue_stalled_range(struct priv *p, int64_t now);
+static void release_queued_connections(struct priv *p, int64_t now);
 static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
                                 uint64_t *out_rcv_wnd, int *out_tcp_conns);
 #if HAVE_SOCKET_PROBES
@@ -1304,17 +1334,13 @@ static void end_measurement(struct curl_handle_ref *ref, bool succeeded)
     }
 }
 
-static void limit_lanes(struct priv *p, int refusals, int64_t now)
+static void limit_lanes(struct priv *p, int limit, int64_t now)
 {
     if (p->lane_limit == p->opts->parallel_requests)
         p->recover_requests = p->selected_requests;
-    p->lane_limit = p->selected_requests = MPMAX(1, p->selected_requests - refusals);
-    // A burst can reject every in-flight range. Probe promptly after
-    // the burst, but space probes further apart on a sustained limit.
-    if (now > p->recover_lane_ns + MP_TIME_S_TO_NS(30))
-        p->lane_backoff_ms = 0;
-    p->lane_backoff_ms = MPCLAMP(p->lane_backoff_ms * 2, 50, 30000);
-    p->recover_lane_ns = now + MP_TIME_MS_TO_NS(p->lane_backoff_ms);
+    p->lane_limit = MPCLAMP(limit, 1, p->lane_limit);
+    p->selected_requests = MPMIN(p->selected_requests, p->lane_limit);
+    p->recover_lane_ns = now + MP_TIME_S_TO_NS(60);
     if (p->ctx->stream_id == p->stream_id)
         p->ctx->selected_requests = p->selected_requests;
     p->phase_invalid = true;
@@ -1325,6 +1351,14 @@ static void retry_succeeded(struct priv *p, bool *pending)
     if (*pending) {
         *pending = false;
         p->retry.pending--;
+        // A 403 can also mean this link has expired. Only teach other
+        // streams once the rejected bytes arrive on the same link.
+        if (!p->retry.pending && p->retry.refusal_ns) {
+            if (p->retry.peer_served)
+                origin_connections(p, p->lane_limit, mp_time_ns());
+            p->retry.refusal_ns = 0;
+            p->retry.peer_served = false;
+        }
     }
 }
 
@@ -1335,12 +1369,10 @@ static int64_t record_received_bytes(struct curl_handle_ref *ref, size_t bytes)
         refresh_handle(ref);
     if (!ref->first_byte_ns)
         ref->first_byte_ns = now;
-    // A 503 can arrive before the other lanes send their first byte.
-    // Count it as a limit only if a peer delivers data during the backoff.
-    if (ref->p->retry.busy_lanes) {
-        limit_lanes(ref->p, ref->p->retry.busy_lanes, now);
-        ref->p->retry.busy_lanes = 0;
-    }
+    struct priv *p = ref->p;
+    p->last_body_ns = now;
+    if (ref->started_ns <= p->retry.refusal_ns)
+        p->retry.peer_served = true;
     ref->received += bytes;
     if (ref->socket && ref->socket->connection_id == ref->connection_id)
         ref->socket->body_bytes += bytes;
@@ -1385,7 +1417,7 @@ static CURLMcode start_transfer(struct curl_handle_ref *ref)
     ref->requested_h3 = apply_http_policy(p, ref->handle);
     // MAXCONNECTS counts active and idle connections in the whole pool.
     // Leave a shared core alone. This never initiates a speculative GET.
-    if (p->opts->spare_connections >= 0) {
+    if (p->opts->spare_connections >= 0 || p->lane_limit < p->opts->parallel_requests) {
         bool shared = atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) > 1;
         int active = !p->split_h2 && p->primary_ref.http_version >= 20 &&
                      !p->auto_prefer_h1 ? 1 : p->selected_requests;
@@ -1715,8 +1747,10 @@ static void seek_stream(void *arg)
     // outage. The first successful read at the new offset ends it.
     int64_t deadline = mp_curl_seek_deadline(learning_time(p->ctx, mp_time_ns()),
                                              p->retry.deadline_ns, p->retry.pending);
-    p->cancelled_peer = p->requests_before_refusal && p->primary_ref.pool;
-    stop_stream(p, true);
+    p->cancelled_peer = (p->requests_before_refusal || p->lane_limit == 1) && p->learning_active;
+    if (p->lane_limit == 1)
+        clear_warm_requests(p);
+    stop_stream(p, p->lane_limit > 1);
     mp_mutex_lock(&p->mtx);
     p->head = p->tail = p->count = 0;
     p->paused = false;
@@ -2533,7 +2567,6 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 } else {
                     if (p->retry.resume_ns && service_now >= p->retry.resume_ns) {
                         p->retry.resume_ns = 0;
-                        p->retry.busy_lanes = 0;
                         if (p->retry.primary && !p->primary_ref.pool)
                             start_request(p);
                         p->next_service_ns = 0;
@@ -2546,6 +2579,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
             }
             if (p->dynamic_started && service_now >= p->next_service_ns) {
                 p->next_service_ns = service_now + RATE_BUCKET_NS;
+                release_queued_connections(p, service_now);
                 rescue_stalled_range(p, service_now);
                 fill_dynamic(p);
             }
@@ -4864,6 +4898,36 @@ static bool start_range_transfer(struct dynamic_request *request,
 
 // Rescue only the required prefix, once per range. Existing validator and
 // prefix verification rules still govern the suffix; no duplicate is published.
+// Some HTTP/1.1 servers queue new sockets behind an existing keep-alive
+// connection. Return only unanswered ranges to the queue, so that the
+// connection which did deliver can pick them up in order.
+static void release_queued_connections(struct priv *p, int64_t now)
+{
+    if (p->primary_ref.http_version != 11 || p->selected_requests < 2 ||
+        p->ctx->playback_paused || p->retry.pending || p->stream_error)
+        return;
+    int64_t wait = MP_TIME_MS_TO_NS(MPMAX(500, 4 * MPMAX(p->ttfb_ms, p->connect_rtt_ms)));
+    int queued = 0;
+    for (int n = 0; n < p->num_requests; n++) {
+        struct dynamic_request *r = &p->requests[n];
+        struct range_desc *range = r->range;
+        if (!r->ref.pool || !range || range->challenger || r->ref.first_byte_ns ||
+            r->ref.started_ns > p->last_body_ns || now - r->ref.started_ns < wait)
+            continue;
+        detach_transfer(&r->ref, false);
+        r->range = NULL;
+        range->request = NULL;
+        range->retry_pending = true;
+        p->retry.pending++;
+        p->ctx->retry_attempts++;
+        queued++;
+    }
+    if (queued) {
+        limit_lanes(p, p->selected_requests - queued, now);
+        origin_connections(p, p->lane_limit, now);
+    }
+}
+
 static void rescue_stalled_range(struct priv *p, int64_t now)
 {
     if (p->ctx->playback_paused || !p->dynamic_started || p->selected_requests < 2 || p->retry.pending
@@ -5062,6 +5126,8 @@ static void check_dynamic_eof(struct priv *p)
 
 static void fill_dynamic(struct priv *p)
 {
+    if (p->lane_limit < p->opts->parallel_requests && p->ctx->warm)
+        clear_warm_requests(p);
     for (int n = 0; n < p->num_requests; n++) {
         struct dynamic_request *request = &p->requests[n];
         if (request->ref.pool && !request->range)
@@ -5087,9 +5153,12 @@ static void fill_dynamic(struct priv *p)
         reset_phase(p, mp_time_ns());
     }
     int64_t now = mp_time_ns();
-    if (p->lane_limit < p->opts->parallel_requests && now >= p->recover_lane_ns) {
+    if (p->lane_limit < p->opts->parallel_requests && now >= p->recover_lane_ns &&
+        !p->retry.pending && !p->ctx->playback_paused && p->ctx->buffer_seconds >= 8)
+    {
         p->lane_limit++;
-        p->recover_lane_ns = now + MP_TIME_MS_TO_NS(p->lane_backoff_ms);
+        p->recover_lane_ns = now + MP_TIME_S_TO_NS(60);
+        origin_connections(p, 0, now);
         if (p->selected_requests == p->lane_limit - 1 &&
             p->selected_requests < p->recover_requests)
         {
@@ -5394,6 +5463,10 @@ static void start_dynamic(struct priv *p)
     }
     if (p->primary_end >= dynamic_limit(p))
         return;
+    int64_t now = mp_time_ns();
+    int connections = origin_connections(p, 0, now);
+    if (connections && connections < p->lane_limit)
+        limit_lanes(p, connections, now);
     bool h2_prefix_shortfall = false;
     if (!p->opts->fixed_requests && p->http_mode == 0 &&
         p->primary_response_ns &&
@@ -5548,6 +5621,7 @@ static void refresh_link(struct priv *p)
     // refusal says nothing about concurrent requests on the new target.
     if (p->requests_before_refusal) {
         p->dynamic_supported = true;
+        p->lane_limit = p->opts->parallel_requests;
         p->selected_requests = MPMIN(p->requests_before_refusal, p->lane_limit);
         p->requests_before_refusal = 0;
         if (p->ctx->stream_id == p->stream_id)
@@ -5568,21 +5642,36 @@ static void refresh_link(struct priv *p)
 
 // Called after detaching the easy handle. Only the worker owns the timer,
 // so removal and seek cancel it without sleeping or queuing a callback.
-static bool retry_transfer(struct priv *p, CURL *curl, struct range_desc *range, CURLcode code)
+static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range, CURLcode code)
 {
+    struct priv *p = ref->p;
+    CURL *curl = ref->handle;
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    int64_t now = mp_time_ns();
+    bool closed = !status && (code == CURLE_GOT_NOTHING || code == CURLE_RECV_ERROR ||
+                              code == CURLE_SEND_ERROR || code == CURLE_COULDNT_CONNECT);
+    bool served = p->last_body_ns >= ref->started_ns;
+    bool extra = range && p->selected_requests > 1 && (served || p->learning_active) &&
+                 (status == 403 || status == 429 || status == 503 || closed);
+    if (extra) {
+        // Stop adding work immediately. A peer may still be connecting.
+        // Only overlapping body data makes this a lesson for another play.
+        limit_lanes(p, MPMIN(p->learning_active, p->selected_requests - 1), now);
+        p->retry.refusal_ns = now;
+        p->retry.peer_served |= served;
+    }
     // On a one-request server the first GET after cancellation can race
     // the old socket closing. Back off once before treating it as a refusal
     // of the single request. A successful response clears the flag too.
     bool overlap = !range && p->cancelled_peer && expired_link(status);
     if (overlap)
         p->cancelled_peer = false;
-    if (expired_link(status) && !overlap) {
+    if (expired_link(status) && !overlap && !extra) {
         // Some origins refuse concurrent requests even with a valid link.
         // Only the subsequent single request can establish expiry.
         if (range) {
-            p->requests_before_refusal = p->selected_requests;
+            p->requests_before_refusal = MPMAX(p->recover_requests, p->selected_requests);
             p->deferred = fallback_dynamic;
             return true;
         }
@@ -5601,7 +5690,7 @@ static bool retry_transfer(struct priv *p, CURL *curl, struct range_desc *range,
         return true;
     }
     int *attempts = range ? &range->retry_count : &p->retry_count;
-    if (!server_busy(status) && !overlap) {
+    if (!server_busy(status) && !overlap && !extra) {
         if (!is_recoverable_error(code) || *attempts >= p->opts->max_retries)
             return false;
         // A live body cannot resume at a byte offset. A segment open
@@ -5614,12 +5703,6 @@ static bool retry_transfer(struct priv *p, CURL *curl, struct range_desc *range,
         request_failed(p, MPV_ERROR_NETWORK);
         return true;
     }
-    int64_t now = mp_time_ns();
-    if (range && status == 429)
-        limit_lanes(p, 1, now);
-    if (range && status == 503 && p->learning_active)
-        p->retry.busy_lanes++;
-
     int64_t delay = MP_TIME_MS_TO_NS(250 << MPMIN(*attempts, 4));
     curl_off_t after = 0; // libcurl parses both HTTP dates and delta-seconds
     curl_easy_getinfo(curl, CURLINFO_RETRY_AFTER, &after);
@@ -5664,7 +5747,7 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
         if (request->changed || request->ref.home_denied)
             request_failed(p, MPV_ERROR_LOADING_FAILED);
         else if (!aborted && (server_busy(status) || expired_link(status))) {
-            retry_transfer(p, request->curl, range, code);
+            retry_transfer(&request->ref, range, code);
             // The survivor owns the bytes. Back off new work without
             // queuing a third copy or leaving a retry timer stranded.
             retry_succeeded(p, &range->retry_pending);
@@ -5713,7 +5796,7 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
     bool response_rejected = !request->response_ok &&
                              (code == CURLE_OK || code == CURLE_WRITE_ERROR);
     bool downgraded = !aborted && downgrade_http(p, &request->ref, code);
-    if (!aborted && retry_transfer(p, request->curl, range, code))
+    if (!aborted && retry_transfer(&request->ref, range, code))
         return;
     bool recoverable = !aborted && (downgraded ||
         (response_rejected && range->retry_count < p->opts->max_retries));
@@ -5781,7 +5864,7 @@ static void on_done(struct priv *p, CURLcode code)
         return;
     }
     if (!p->probed) {
-        if (!aborted && retry_transfer(p, p->curl, NULL, code))
+        if (!aborted && retry_transfer(&p->primary_ref, NULL, code))
             return;
         // Connection died before any headers arrived.
         if (code != CURLE_OK && !aborted)
@@ -5868,7 +5951,7 @@ static void on_done(struct priv *p, CURLcode code)
     bool response_rejected = !p->response_ok &&
                              (code == CURLE_OK || code == CURLE_WRITE_ERROR);
     bool downgraded = !aborted && downgrade_http(p, &p->primary_ref, code);
-    if (!aborted && retry_transfer(p, p->curl, NULL, code))
+    if (!aborted && retry_transfer(&p->primary_ref, NULL, code))
         return;
     bool recoverable = !aborted && p->seekable && (downgraded ||
         (response_rejected && p->retry_count < p->opts->max_retries));

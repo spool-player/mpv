@@ -330,7 +330,8 @@ class Origin:
                  shared=0, serialized=False, reorder=False, fault=None,
                  cap=0, unknown_size=False, contention=False, etag=None,
                  changed=False, pause=None, fault_after=1, fault_start=None, tls=None,
-                 wav=(2, 48000, 16), handshake_delay=0, head_delay=0, nagle=True):
+                 wav=(2, 48000, 16), handshake_delay=0, head_delay=0, nagle=True,
+                 connection_limit=0, excess=503):
         # A frame counter, never periodic: a duplicated, dropped or reordered
         # range of any alignment changes the PCM, not only its length.
         frames = array.array("I", range(size // 4))
@@ -385,6 +386,11 @@ class Origin:
         self.active = 0
         self.reject = None  # under lock, (path, offset) -> (HTTP status, Retry-After) or None
         self.lock = threading.Lock()
+        self.admitted = set()
+        self.open_connections = 0
+        self.admission = threading.Condition(self.lock)
+        self.excess_connections = 0
+        self.limited = threading.Event()
         self.disk = threading.Lock()
         self.next_shared = 0
         self.allow_headers = None
@@ -401,6 +407,8 @@ class Origin:
             def setup(self):
                 with origin.lock:
                     origin.connections += 1
+                    if connection_limit:
+                        origin.open_connections += 1
                 if origin.handshake_delay:
                     time.sleep(origin.handshake_delay)
                     self.request.do_handshake()
@@ -411,6 +419,12 @@ class Origin:
                     super().handle()
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+                finally:
+                    if connection_limit:
+                        with origin.admission:
+                            origin.admitted.discard(self)
+                            origin.open_connections -= 1
+                            origin.admission.notify_all()
 
             def log_message(self, *_args):
                 pass
@@ -432,6 +446,23 @@ class Origin:
                 self.end_headers()
 
             def do_GET(self):
+                # The server counts live sockets, even between GETs. A
+                # queued socket waits for one to close before it can serve.
+                if connection_limit:
+                    with origin.admission:
+                        if self not in origin.admitted and len(origin.admitted) >= connection_limit:
+                            origin.excess_connections += 1
+                            origin.limited.set()
+                            if excess:
+                                self.close_connection = True
+                                if excess > 0:
+                                    self.send_error(excess)
+                                return
+                            if not origin.admission.wait_for(
+                                    lambda: len(origin.admitted) < connection_limit, timeout=10):
+                                self.close_connection = True
+                                return
+                        origin.admitted.add(self)
                 location = origin.redirects.get(self.path)
                 with origin.lock:
                     origin.authorizations.append(("GET", self.headers.get("Authorization")))
@@ -918,6 +949,52 @@ class CurlTransport(unittest.TestCase):
                 else:
                     self.assertGreaterEqual(times[-1] - times[0], .3)
 
+    def test_refusal_keeps_serving_connections_and_remembers_the_origin(self):
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "curl-spare-connections": "2", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "48000"}
+        for status in (503, 429, 403, -1, 0):
+            for limit in (1, 2):
+                with self.subTest(status=status, limit=limit), \
+                        Origin(size=4 << 20, latency=.02, per_lane=4 << 20, etag='"file"',
+                               connection_limit=limit, excess=status) as origin:
+                    origin.payload = origin.pcm
+                    with contextlib.closing(Player(LIBRARY, **options)) as player:
+                        result = player.play(origin.url, timeout=9)
+                    self.assertTrue(origin.limited.is_set())
+                    self.assertLessEqual(origin.excess_connections, 4)
+                    self.assertEqual(result["metrics"]["selected-requests"], limit)
+                    # Closing the core must not immediately repeat the burst.
+                    with origin.admission:
+                        self.assertTrue(origin.admission.wait_for(lambda: not origin.open_connections,
+                                                                  timeout=3))
+                    refused = origin.excess_connections
+                    with contextlib.closing(Player(LIBRARY, **options)) as player:
+                        result = player.play(origin.url, timeout=9)
+                    self.assertEqual(result["metrics"]["selected-requests"], limit)
+                    self.assertEqual(origin.excess_connections, refused)
+
+    def test_one_connection_ceiling_survives_a_jump(self):
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "curl-spare-connections": "2", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=8 << 20, latency=.02, per_lane=2 << 20, etag='"file"',
+                    connection_limit=1) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+
+            def jump(current):
+                self.assertTrue(origin.limited.wait(3))
+                deadline = time.monotonic() + 3
+                while current.get("curl-transport-metrics")["selected-requests"] != 1:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                current.command("seek", 30, "absolute+exact")
+
+            result = player.play(origin.url, loaded=jump, timeout=12)
+            self.assertTrue(any(start >= 5 << 20 for start, _ in origin.requests))
+            self.assertLessEqual(origin.excess_connections, 4)
+            self.assertEqual(result["metrics"]["selected-requests"], 1)
+
     def test_rate_limit_keeps_two_lanes(self):
         with Origin(size=4 << 20, latency=.02, per_lane=4 << 20) as origin:
             refused = []
@@ -960,13 +1037,12 @@ class CurlTransport(unittest.TestCase):
                 self.assertEqual(result["metrics"]["selected-requests"], 1)
                 self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
 
-    def test_busy_lanes_recover_one_at_a_time(self):
+    def test_busy_lanes_do_not_probe_again_during_a_short_play(self):
         with Origin(size=12 << 20, latency=.04, per_lane=2 << 20) as origin, \
                 contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",
                     "curl-buffer-size": "1MiB"})) as player:
-            # Both refusals belong to the same burst. If the first
-            # reply races ahead of the next request the lane can recover
-            # before the server even sees the second one.
+            # Both refusals belong to the same burst. No fresh probes
+            # should arrive immediately after those ranges recover.
             burst = threading.Condition(origin.lock)
             limited = []
 
@@ -982,8 +1058,7 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(len(limited), 2)
             lanes = [m["selected-requests"] for _, m in result["samples"]]
             first = lanes.index(2)
-            third = lanes.index(3, first)
-            self.assertIn(4, lanes[third:])
+            self.assertEqual(max(lanes[first:]), 2)
 
     def test_pause_does_not_consume_the_outage_limit(self):
         with Origin(size=5 << 20, latency=.005, per_lane=8 << 20) as origin, \

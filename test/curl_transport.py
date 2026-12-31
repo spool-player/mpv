@@ -1132,10 +1132,11 @@ class CurlTransport(unittest.TestCase):
     def test_a_trickling_head_resumes_only_its_validated_suffix(self):
         # An occasional block resets an inactivity timeout. Playback needs
         # the rest of this range while later requests are already complete.
-        for refuse in (False, True):
+        for refuse in (None, 429, 503):
             with self.subTest(refuse=refuse), tempfile.TemporaryDirectory() as directory, \
-                    Origin(size=4 << 20, latency=.005, per_lane=16 << 20, etag='"v1"',
-                           fault="trickle", fault_start=256 << 10) as origin:
+                    Origin(size=(16 if refuse else 4) << 20, latency=.005, per_lane=16 << 20, etag='"v1"',
+                           fault="trickle", fault_after=6 << 20 if refuse else 1,
+                           fault_start=None if refuse else 256 << 10) as origin:
                 attempts = []
 
                 def reject(path, start):
@@ -1144,7 +1145,7 @@ class CurlTransport(unittest.TestCase):
                     if origin.fault_range and origin.fault_range[0] + 16384 <= start < origin.fault_range[1]:
                         attempts.append(len(origin.requests))
                         if refuse:
-                            return 503, None
+                            return refuse, None
 
                 origin.reject = reject
                 output = pathlib.Path(directory) / "actual.pcm"
@@ -1152,15 +1153,20 @@ class CurlTransport(unittest.TestCase):
                            "audio-format": "s16", "curl-max-request-size": "256KiB"}
                 with contextlib.closing(Player(LIBRARY, **options)) as player:
                     player.configure(1, max_requests=4, delivery_bitrate=1536000.)
-                    result = player.play(origin.url)
+                    result = player.play(origin.url, timeout=12)
                 self.assertTrue(output.read_bytes() == origin.pcm)
                 self.assertEqual(len(attempts), 1)
                 first, end = origin.fault_range
-                # At most one batch should collect behind this slow request.
-                ahead = sum(b - a for a, b in origin.requests[:attempts[0]] if a >= end)
-                self.assertLessEqual(ahead, 4 * (256 << 10))
                 self.assertGreater(result["metrics"]["peak-reorder-bytes"], 0)
-                if not refuse:
+                if refuse:
+                    # The WAV probe rewind clears backoff. Refuse well past
+                    # it and require new requests after the survivor finishes.
+                    self.assertGreaterEqual(first, 6 << 20)
+                    self.assertGreater(len(origin.requests), attempts[0])
+                else:
+                    # At most one batch should collect behind the slow probe.
+                    ahead = sum(b - a for a, b in origin.requests[:attempts[0]] if a >= end)
+                    self.assertLessEqual(ahead, 4 * (256 << 10))
                     self.assertEqual(origin.requests[attempts[0]][1], end)
                     self.assertEqual(origin.if_ranges[attempts[0]], '"v1"')
 

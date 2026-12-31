@@ -2509,7 +2509,8 @@ static MP_THREAD_VOID curl_thread(void *arg)
         int64_t next_retry = INT64_MAX;
         release_overdue_preconnects(ctx, service_now);
         for (struct priv *p = ctx->streams; p; p = p->metric_next) {
-            if (p->retry.pending && !ctx->configured.suspend_retries &&
+            if ((p->retry.pending || p->retry.resume_ns) &&
+                !ctx->configured.suspend_retries &&
                 !p->stream_error && !atomic_load(&p->aborted))
             {
                 // Opening is a blocking read too. A speculative range cannot
@@ -5658,8 +5659,12 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
         curl_easy_getinfo(request->curl, CURLINFO_RESPONSE_CODE, &status);
         if (request->changed || request->ref.home_denied)
             request_failed(p, MPV_ERROR_LOADING_FAILED);
-        else if (!aborted && (server_busy(status) || expired_link(status)))
+        else if (!aborted && (server_busy(status) || expired_link(status))) {
             retry_transfer(p, request->curl, range, code);
+            // The survivor owns the bytes. Back off new work without
+            // queuing a third copy or leaving a retry timer stranded.
+            retry_succeeded(p, &range->retry_pending);
+        }
         return;
     }
     // A strong-validator range is published, readable and recyclable once

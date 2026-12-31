@@ -1676,6 +1676,25 @@ class CurlTransport(unittest.TestCase):
             finally:
                 player.close()
 
+    def test_one_request_uses_the_ring_regardless_of_the_ceiling(self):
+        with Origin(size=2 << 20, latency=0, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            player.configure(1, max_requests=8, fixed_requests=1)
+            player.play(origin.url)
+            self.assertEqual(origin.requests[1], (256 << 10, 512 << 10))
+
+    def test_warm_wait_costs_more_bytes_for_a_higher_bitrate(self):
+        for bitrate, grow in [(2000000, False), (96000000, True)]:
+            with self.subTest(bitrate=bitrate), \
+                    Origin(size=4 << 20, latency=.027, per_lane=0) as origin, \
+                    contextlib.closing(Player(LIBRARY, **{"curl-max-request-size": "1MiB"})) as player:
+                player.configure(1, max_requests=1, fixed_requests=1, delivery_bitrate=bitrate)
+                player.play(origin.url)
+                sizes = [end - start for start, end in origin.requests]
+                self.assertEqual(sizes[0], 256 << 10)
+                self.assertEqual(max(sizes) > 256 << 10, grow)
+                self.assertLessEqual(max(sizes), 1 << 20)
+
     def test_saved_larger_range_guides_growth(self):
         with Origin(size=1 << 20, latency=.11, per_lane=0) as origin, \
                 contextlib.closing(Player(LIBRARY)) as player:

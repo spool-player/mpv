@@ -1532,6 +1532,11 @@ static void inherit_preconnect(struct curl_handle_ref *ref)
         ref->started_ns -= until - begun;
 }
 
+static size_t initial_range_size(const struct priv *p, int requests)
+{
+    return MPMIN(p->opts->max_request_size, MPMAX(64 << 10, p->buffer_size / requests));
+}
+
 static void add_stream(void *arg)
 {
     struct priv *p = arg;
@@ -1583,12 +1588,8 @@ static void add_stream(void *arg)
     p->selected_requests = 1;
     if (p->opts->fixed_requests)
         p->selected_requests = MPMIN(p->opts->fixed_requests, p->lane_limit);
-    // One stream never gets one full ring per lane. Shape the queue
-    // against the same per-stream bound after host restrictions apply.
-    // Small enough that a full queue of them fits the baseline budget;
-    // size_ranges() grows them once a long, fast path is measured.
-    p->segment_size = MPMIN(p->opts->max_request_size,
-        MPMIN(512 << 10, MPMAX(64 << 10, p->buffer_size / p->opts->parallel_requests)));
+    // Minimum shape for matching evidence before startup chooses a count.
+    p->segment_size = initial_range_size(p, p->lane_limit);
     p->http_mode = p->opts->http_mode;
     p->pool = ctx->multi;
     p->pool_id = 1;
@@ -4371,17 +4372,18 @@ static double shortest_rtt_ms(const struct priv *p)
     return rtt_ms > 0 ? shorter(rtt_ms, shorter(p->least_ttfb_ms, p->least_ttfb_before_ms)) : 0;
 }
 
-// Size ordinary ranges to the path: each takes a request's round trip, so a
-// range should carry about eight round trips of a lane's measured rate. On a long,
-// fast path a fixed 512 KiB range spends most of its time waiting for the
-// next response. Bounded by the request limit, 16 MiB and half of the raw
-// budget across all lanes; only ever grown, by factors of two or more, so a
-// short path keeps the small ranges its memory budget was shaped for.
+// A long path needs enough bytes for the pipe. Even a nearby server may
+// make the viewer wait for every GET. Cover that wait at playback demand,
+// so a high peak on a low bitrate file does not inflate the queue.
 static void size_ranges(struct priv *p)
 {
     if (p->control_phase || p->transitioning || p->opts->max_request_size <= 0 || p->paused)
         return;
     int lanes = MPCLAMP(p->selected_requests, 1, 16);
+    // Only the requests actually starting share the ring. A ceiling of
+    // eight must not cut a single active lane down to 64 KiB.
+    if (p->next_schedule == p->primary_end)
+        p->segment_size = MPMAX(p->segment_size, initial_range_size(p, lanes));
     double path_rtt_ms = shortest_rtt_ms(p);
     double ttfb_ms = shorter(p->least_ttfb_ms, p->least_ttfb_before_ms);
     ttfb_ms = ttfb_ms > 0 ? ttfb_ms : p->ttfb_ms;
@@ -4391,7 +4393,9 @@ static void size_ranges(struct priv *p)
     // queueing/serialization rather than BDP.
     bool real_high_rtt = path_rtt_ms >= 100.0;
     bool provisional = real_high_rtt || p->slow_origin;
-    if (p->startup && !provisional)
+    bool warm = (p->answers >= 2 || p->least_ttfb_before_ms > 0) &&
+                p->ctx->media_bitrate > 0 && path_rtt_ms > 0 && path_rtt_ms < 35;
+    if (p->startup && !provisional && !warm)
         return;
     // A full link holds back every answer, and by as much the kernel's round trip
     // is above its shortest. The rest is the way, and a server or proxy that has
@@ -4409,18 +4413,18 @@ static void size_ranges(struct priv *p)
         if (!(capacity > 0) && p->ctx->media_bitrate > 0)
             capacity = p->ctx->media_bitrate / 8.0 * 1.75;
     }
-    // Short paths keep the compact ranges the queue and its memory were shaped for.
-    if (!(capacity > 0) || !(rtt >= .1))
+    if (rtt < .1 && warm)
+        capacity = p->ctx->media_bitrate / 8.0;
+    if (!(capacity > 0) || (rtt < .1 && !warm))
         return;
     uint64_t budget = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
-    uint64_t denom_lanes = real_high_rtt ? MPMAX(2, lanes) : (uint64_t)p->opts->parallel_requests;
+    uint64_t denom_lanes = real_high_rtt || warm ? MPMAX(2, lanes) : (uint64_t)p->opts->parallel_requests;
     uint64_t upper = MPMIN(MPMIN((uint64_t)p->opts->max_request_size, 16ULL << 20),
                            budget / (2 * denom_lanes));
     uint64_t lower = MPMAX(p->segment_size, 1);
     if (upper <= lower)
         return;
-    // Without a long path, only until a range takes as long as the wait for it: a
-    // server that shares out little needs no longer queue.
+    // Amortize a recurring wait over four such intervals per lane.
     uint64_t target = (uint64_t)MPCLAMP(capacity / lanes * rtt * (provisional ? 8.0 : 4.0), lower, upper);
     uint64_t size = lower;
     while (size * 2 <= target)

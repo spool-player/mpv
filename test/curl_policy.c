@@ -159,10 +159,14 @@ int main(void)
     assert(mp_curl_linux_window(-1, 131072, 1, 64000, 12000) == -1);
     assert(mp_curl_linux_window(-1, 131072, 1, 64000, 64000) == 64000);
     assert(mp_curl_linux_window(93000, 131072, 1, 64000, 0) == 93000);
-    assert(mp_curl_linux_initial_window(-1, 0, true) == MIB);
-    assert(mp_curl_linux_initial_window(-1, 2 * MIB, true) == 2 * MIB);
-    assert(mp_curl_linux_initial_window(6 * MIB, 0, true) == 3 * MIB);
-    assert(mp_curl_linux_initial_window(-1, 0, false) == 256 * 1024);
+    assert(mp_curl_linux_initial_window(-1, 0, MP_CURL_ANDROID) == MIB);
+    assert(mp_curl_linux_initial_window(-1, 2 * MIB, MP_CURL_ANDROID) == 2 * MIB);
+    assert(mp_curl_linux_initial_window(6 * MIB, 0, MP_CURL_ANDROID) == 3 * MIB);
+    assert(mp_curl_linux_initial_window(-1, 0, MP_CURL_LINUX) == 256 * 1024);
+    assert(mp_curl_linux_initial_window(-1, 0, MP_CURL_WEBOS) == 3 * MIB);
+    assert(mp_curl_linux_initial_window(2 * MIB, 0, MP_CURL_WEBOS) == MIB);
+    assert(mp_curl_linux_initial_window(-1, 128 * 1024, MP_CURL_WEBOS) == 128 * 1024);
+    assert(mp_curl_linux_initial_window(-1, 4 * MIB, MP_CURL_WEBOS) == 4 * MIB);
 
     // A blocked read-ahead thread need not mean playback has stalled.
     assert(mp_curl_read_deadline(SECOND, 90, false) == 0);

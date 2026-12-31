@@ -1619,6 +1619,13 @@ static void add_stream(void *arg)
         request_failed(p, MPV_ERROR_LOADING_FAILED);
         return;
     }
+#if HAVE_STARFISH
+    if (!ctx->streams) {
+        MP_VERBOSE(p, "TCP receive autotuning limit %s, initial payload window %" PRIu64 " bytes\n",
+                   ctx->host_autotune_max > 0 ? "read" : "assumed",
+                   mp_curl_linux_initial_window(ctx->host_autotune_max, 0, MP_CURL_WEBOS));
+    }
+#endif
     if (!ctx->budget.baseline)
         ctx->budget.baseline = p->opts->buffer_size;
     p->buffer_size = MPMAX(2 * CURL_MAX_WRITE_SIZE,
@@ -4523,7 +4530,8 @@ static uint64_t initial_window(const struct priv *p, uint64_t advertised)
     int64_t limit = p->ctx->host_autotune_max;
     uint64_t estimate = 0;
 #if defined(__linux__)
-    return mp_curl_linux_initial_window(limit, advertised, HAVE_ANDROID);
+    return mp_curl_linux_initial_window(limit, advertised, HAVE_STARFISH ? MP_CURL_WEBOS :
+                                        HAVE_ANDROID ? MP_CURL_ANDROID : MP_CURL_LINUX);
 #elif defined(__APPLE__)
     // XNU 12377.121.6 tcp_input.c (autorcvbufmax) and tcp_subr.c (tcp_init).
     // The 2 MiB base can grow on larger devices. A sandbox can hide sysctl.

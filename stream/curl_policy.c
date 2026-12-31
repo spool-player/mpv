@@ -22,13 +22,18 @@ int64_t mp_curl_linux_window(int64_t advertised, int64_t buffer, int64_t scale,
     return cap > 0 && active_bytes >= cap ? cap : -1;
 }
 
-uint64_t mp_curl_linux_initial_window(int64_t autotune, uint64_t observed, bool android)
+uint64_t mp_curl_linux_initial_window(int64_t autotune, uint64_t observed,
+                                      enum mp_curl_linux_platform platform)
 {
-    // AOSP Wifi config_wifi_tcp_buffers sets a 2 MiB receive ceiling.
-    // A device or network override can change it. Assume half for payload
-    // (Linux tcp_win_from_space at scale 1, or TCP_DEFAULT_SCALING_RATIO).
-    if (autotune <= 0 && android)
-        autotune = 2 * MIB;
+    // When the webOS sandbox hides tcp_rmem, prefer socket evidence to
+    // platform defaults. AOSP Wi-Fi config_wifi_tcp_buffers has a 2 MiB
+    // ceiling. One TV on webOS 9.2.1 had 6 MiB. Allow half for payload.
+    if (autotune <= 0) {
+        if (platform == MP_CURL_WEBOS && !observed)
+            autotune = 6 * MIB;
+        if (platform == MP_CURL_ANDROID)
+            autotune = 2 * MIB;
+    }
     uint64_t estimate = autotune > 0 ? (uint64_t)autotune / 2 : 0;
     if (observed > estimate)
         estimate = observed;

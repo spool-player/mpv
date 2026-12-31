@@ -4581,6 +4581,20 @@ static void size_ranges(struct priv *p)
     // Larger ranges can hide request overhead, but cannot fix a slow body.
     // Leave small lanes free to compare counts on a serializing origin.
     double demand = p->ctx->media_bitrate / 8.0;
+    // A validated continuation can feed the reader while it arrives.
+    // With no more connections available, amortize the measured wait
+    // over eight round trips of body data. Keep two batches within the
+    // budget and never ask ahead for more than a second of demand here.
+    if (p->primary_ref.http_version == 11 && p->etag && !p->opts->fixed_requests &&
+        p->lane_limit < p->opts->parallel_requests && p->primary_done &&
+        demand > 0 && p->body_rate > 0)
+    {
+        double wait = MPMAX(path_rtt_ms, ttfb_ms) / 1000;
+        double bytes = MPMIN(demand / lanes, 8 * wait * p->body_rate);
+        uint64_t budget = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
+        uint64_t upper = MPMIN((uint64_t)p->opts->max_request_size, budget / (2 * lanes));
+        p->segment_size = MPMAX(p->segment_size, (size_t)MPCLAMP(bytes, 0, upper));
+    }
     bool warm = (p->answers >= 2 || p->least_ttfb_before_ms > 0) &&
                 demand > 0 && p->body_rate * lanes >= demand &&
                 path_rtt_ms > 0 && path_rtt_ms < 35;

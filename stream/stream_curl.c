@@ -4591,6 +4591,19 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
     }
 }
 
+static void end_control_phase(struct priv *p)
+{
+    if (p->control_phase && p->controller.active_profile.range_bytes)
+        p->segment_size = p->controller.active_profile.range_bytes;
+    p->control_phase = false;
+    if (p->phase_reservation) {
+        mp_curl_budget_release_raw(&p->ctx->budget, p->phase_reservation);
+        p->phase_reservation = 0;
+    }
+    if (p->ctx->experiment_stream == p->stream_id)
+        p->ctx->experiment_stream = 0;
+}
+
 static void update_adaptation(struct priv *p)
 {
     struct curl_ctx *ctx = p->ctx;
@@ -4663,13 +4676,7 @@ static void update_adaptation(struct priv *p)
     if (p->controller.action == MP_CURL_RESTORE ||
         (p->control_phase && !p->controller.experiment)) {
         selected = p->controller.target_requests ? p->controller.target_requests : selected;
-        p->control_phase = false;
-        if (p->phase_reservation) {
-            mp_curl_budget_release_raw(&ctx->budget, p->phase_reservation);
-            p->phase_reservation = 0;
-        }
-        if (ctx->experiment_stream == p->stream_id)
-            ctx->experiment_stream = 0;
+        end_control_phase(p);
     }
     p->urgency = p->controller.urgency;
     if (!p->http_limit)
@@ -4919,6 +4926,7 @@ static void fill_dynamic(struct priv *p)
         select_stream_pool(p);
         // A new pool ends any trial, but evidence stays: what no longer
         // matches the socket shape is already ignored by its profile.
+        end_control_phase(p);
         struct mp_curl_controller fresh = {0};
         memcpy(fresh.counts, p->controller.counts, sizeof(fresh.counts));
         p->controller = fresh;
@@ -5127,13 +5135,7 @@ static void stop_dynamic(struct priv *p)
 {
     p->deferred = NULL;
     end_ring_wait(p);
-    if (p->phase_reservation) {
-        mp_curl_budget_release_raw(&p->ctx->budget, p->phase_reservation);
-        p->phase_reservation = 0;
-    }
-    p->control_phase = false;
-    if (p->ctx->experiment_stream == p->stream_id)
-        p->ctx->experiment_stream = 0;
+    end_control_phase(p);
     // The consumer copies queue bytes without the lock; wait before the
     // storage goes away. Seek and close come from the consumer itself, but
     // a fallback is raised asynchronously on this thread.

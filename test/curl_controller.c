@@ -74,6 +74,33 @@ static int complete(struct mp_curl_controller *c, struct mp_curl_observation *o,
     return mp_curl_controller_decide(c, o);
 }
 
+static void trial_size_lasts_only_if_the_candidate_wins(void)
+{
+    enum { FOREIGN, SEEK, REJECT, ACCEPT };
+    for (int result = FOREIGN; result <= ACCEPT; result++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(2);
+        o.profile.range_bytes = 2 * MIB;
+        start_recovery(&c, &o);
+        uint64_t trial = c.trial_range_bytes;
+        assert(trial < 2 * MIB);
+        assert(complete(&c, &o, 8000000) == 4);
+        if (result == FOREIGN || result == SEEK) {
+            o.foreign = result == FOREIGN;
+            o.seeking = result == SEEK;
+            complete(&c, &o, 8000000);
+        } else {
+            assert(complete(&c, &o, result == REJECT ? 8000000 : 20000000) == 2);
+            complete(&c, &o, 8000000);
+            assert(c.reason == (result == REJECT ? MP_CURL_REASON_REJECTED : MP_CURL_REASON_ACCEPTED));
+        }
+        assert(!c.experiment);
+        assert(c.active_profile.range_bytes == (result == ACCEPT ? trial : 2 * MIB));
+        if (result == REJECT)
+            assert(!c.preferred);
+    }
+}
+
 static void acceptance_and_noise(void)
 {
     // Split HTTP/2 has one connection per lane. The worker bumps its
@@ -571,6 +598,7 @@ int main(void)
 {
     startup_prefers_a_healthy_single_request();
     acceptance_and_noise();
+    trial_size_lasts_only_if_the_candidate_wins();
     constraints_and_invalidations();
     fixed_and_stall();
     playback_cost();

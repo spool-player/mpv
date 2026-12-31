@@ -503,7 +503,8 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
     if (c->action == MP_CURL_CANCEL_SUFFIX)
         return selected;
     if (o->seeking) {
-        c->active_profile = o->profile;
+        if (c->state != MP_CURL_RETIRING)
+            c->active_profile = o->profile;
         int best = mp_curl_controller_best(c, o->max_requests);
         int seek_target = best;
         if (selected > best && !(c->counts[best - 1].playback_samples > 0
@@ -527,7 +528,6 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         retire(c, o->foreign ? MP_CURL_REASON_FOREIGN : MP_CURL_REASON_INCONCLUSIVE);
         return selected;
     }
-    c->active_profile = o->profile;
     if (c->experiment) {
         if (o->phase_start != c->phase_start || o->phase_bytes != c->batch_bytes
             || o->profile.range_bytes != c->trial_range_bytes || !isfinite(o->phase_seconds) || o->phase_seconds <= 0
@@ -591,6 +591,8 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         } else {
             retire(c, accepted ? MP_CURL_REASON_ACCEPTED : MP_CURL_REASON_REJECTED);
             c->target_requests = accepted ? candidate : c->baseline;
+            if (accepted)
+                c->active_profile = c->candidate_profile;
             // Only complete, stable A/B/A observations enter reusable evidence.
             struct mp_curl_observation baseline = *o;
             baseline.capacity = reference;
@@ -600,7 +602,8 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
             trial.profile = c->candidate_profile;
             trial.capacity = c->candidate_capacity;
             record(c, &trial);
-            c->preferred = c->target_requests;
+            // A smaller test batch cannot certify the restored range size.
+            c->preferred = accepted || c->baseline_comparable ? c->target_requests : 0;
             c->preferred_demand = c->trial_demand * 8;
             // Back off the losing count until the path changes or the
             // evidence ages out, including a count we just moved away from.
@@ -616,6 +619,9 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         }
         return c->target_requests;
     }
+    // Trial batches can be much smaller than the ordinary ranges. Keep
+    // the pre-trial shape until a completed comparison chooses another.
+    c->active_profile = o->profile;
     c->action = MP_CURL_HOLD;
     c->target_requests = selected;
     double previous = c->previous_capacity;

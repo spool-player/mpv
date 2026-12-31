@@ -536,6 +536,8 @@ class Origin:
                 try:
                     with guard:
                         time.sleep(origin.latency + (0.1 if origin.reorder and start == 0 else 0))
+                        if inject and origin.fault == "late-headers":
+                            time.sleep(1.9)
                         if inject and origin.fault == "unavailable":
                             # A transient error document has no media validator.
                             self.send_response(503)
@@ -948,6 +950,21 @@ class CurlTransport(unittest.TestCase):
                     self.assertGreaterEqual(times[1] - times[0], .95)
                 else:
                     self.assertGreaterEqual(times[-1] - times[0], .3)
+
+    def test_a_delayed_reply_on_a_serving_connection_keeps_the_count(self):
+        # All sockets have served earlier ranges. Delay one response
+        # as when a segment carrying its headers is retransmitted.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "curl-max-request-size": "256KiB", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=8 << 20, latency=.01, per_lane=4 << 20,
+                    fault="late-headers", fault_after=3 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            result = player.play(origin.url, timeout=12)
+            self.assertTrue(origin.faulted)
+            self.assertEqual(result["metrics"]["selected-requests"], 4)
+            self.assertEqual(result["metrics"]["retry-attempts"], 0)
 
     def test_refusal_keeps_serving_connections_and_remembers_the_origin(self):
         options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",

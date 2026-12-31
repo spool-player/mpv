@@ -461,6 +461,7 @@ struct dynamic_request {
     struct curl_handle_ref ref;
     CURL *curl;
     struct range_desc *range; // range being fetched, NULL when idle
+    uint64_t served_at_start;
     size_t fetch_pos;         // next offset in range this transfer writes
     size_t length; // range size; the descriptor may be recycled
     bool response_ok;
@@ -581,6 +582,7 @@ struct priv {
     bool preconnect_inherited;
     int64_t primary_response_ns;
     int phase_completed;
+    uint64_t served_ranges;
     bool phase_blocked;
     int64_t capacity_samples;
     size_t paused_bytes;
@@ -3666,6 +3668,8 @@ static void publish_range(struct priv *p, struct range_desc *range, int64_t now,
     if (p->etag || finished)
         range->published = range->received;
     range->complete = range->received == range->end - range->start && (p->etag || finished);
+    if (range->complete)
+        p->served_ranges++;
     uint64_t ordered = advance_ordered(p);
     if (ordered && p->control_started_ns && p->control_phase &&
         p->ordered_pos > p->control_start && p->controller.trial_demand > 0)
@@ -4937,6 +4941,7 @@ static bool start_range_transfer(struct dynamic_request *request,
     }
     size_t from = p->etag ? range->received : 0;
     request->range = range;
+    request->served_at_start = p->served_ranges;
     request->fetch_pos = from;
     request->length = range->end - range->start;
     request->response_ok = false;
@@ -4971,8 +4976,6 @@ static bool start_range_transfer(struct dynamic_request *request,
     return true;
 }
 
-// Rescue only the required prefix, once per range. Existing validator and
-// prefix verification rules still govern the suffix; no duplicate is published.
 // Some HTTP/1.1 servers queue new sockets behind an existing keep-alive
 // connection. Return only unanswered ranges to the queue, so that the
 // connection which did deliver can pick them up in order.
@@ -4981,13 +4984,19 @@ static void release_queued_connections(struct priv *p, int64_t now)
     if (p->primary_ref.http_version != 11 || p->selected_requests < 2 ||
         p->ctx->playback_paused || p->retry.pending || p->stream_error)
         return;
-    int64_t wait = MP_TIME_MS_TO_NS(MPMAX(500, 4 * MPMAX(p->ttfb_ms, p->connect_rtt_ms)));
+    int64_t wait = MP_TIME_MS_TO_NS(MPMAX(1500, 6 * MPMAX(p->ttfb_ms, p->connect_rtt_ms)));
     int queued = 0;
     for (int n = 0; n < p->num_requests; n++) {
         struct dynamic_request *r = &p->requests[n];
         struct range_desc *range = r->range;
         if (!r->ref.pool || !range || range->challenger || r->ref.first_byte_ns ||
-            r->ref.started_ns > p->last_body_ns || now - r->ref.started_ns < wait)
+            p->served_ranges - r->served_at_start < 2 || now - r->ref.started_ns < wait)
+            continue;
+        // A delayed reply on an admitted connection is not a server
+        // limit. Only release a new connection while this same stream
+        // completes other ranges. The usual transfer timeout still applies.
+        long opened = 0;
+        if (curl_easy_getinfo(r->ref.handle, CURLINFO_NUM_CONNECTS, &opened) || !opened)
             continue;
         detach_transfer(&r->ref, false);
         r->range = NULL;
@@ -5003,6 +5012,8 @@ static void release_queued_connections(struct priv *p, int64_t now)
     }
 }
 
+// Rescue only the required prefix, once per range. Existing validator and
+// prefix verification rules still govern the suffix. Never publish a duplicate.
 static void rescue_stalled_range(struct priv *p, int64_t now)
 {
     if (p->ctx->playback_paused || !p->dynamic_started || p->selected_requests < 2 || p->retry.pending
@@ -5017,6 +5028,12 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     if (!needed || !head->request || !head->request->ref.pool)
         return;
     struct dynamic_request *request = head->request;
+    // A new HTTP/1.1 connection can be waiting for admission. Leave
+    // unanswered requests to release_queued_connections and curl's
+    // transfer timeout. Reissuing on another new socket loses the
+    // evidence that other ranges finished while this one was waiting.
+    if (p->primary_ref.http_version == 11 && !request->ref.first_byte_ns)
+        return;
     double rates[MP_CURL_MAX_LANES];
     int count = 0;
     for (int n = 0; n < p->opts->parallel_requests; n++) {

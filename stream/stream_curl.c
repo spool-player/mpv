@@ -438,6 +438,7 @@ struct range_desc {
     // Curl thread only.
     size_t received;      // contiguous bytes stored from start
     struct dynamic_request *request; // transfer filling it, NULL if none
+    struct dynamic_request *challenger; // one spare lane fetching the same suffix
     int retry_count;
     bool retry_pending;
     bool rescued;
@@ -3607,6 +3608,15 @@ static size_t dynamic_write_callback(char *ptr, size_t size, size_t nmemb,
     if (request->fetch_pos > range->received) {
         retry_succeeded(p, &range->retry_pending);
         range->received = request->fetch_pos;
+        if (range->challenger && range->received == request->length) {
+            // Publication can immediately recycle this descriptor. Disarm
+            // the loser now and detach it outside the libcurl callback.
+            struct dynamic_request *loser = request == range->request
+                ? range->challenger : range->request;
+            loser->range = NULL;
+            range->request = request;
+            range->challenger = NULL;
+        }
         publish_range(p, range, now, false);
     }
     return bytes;
@@ -4780,7 +4790,11 @@ static bool start_range_transfer(struct dynamic_request *request,
     request->length = range->end - range->start;
     request->response_ok = false;
     request->changed = false;
-    range->request = request;
+    bool racing = range->request && range->request != request;
+    if (racing)
+        range->challenger = request;
+    else
+        range->request = request;
     if (p->control_phase && !p->control_started_ns && range->start >= p->control_start)
         p->control_started_ns = mp_time_ns();
 
@@ -4791,6 +4805,10 @@ static bool start_range_transfer(struct dynamic_request *request,
     CURLMcode result = start_transfer(&request->ref);
     if (result != CURLM_OK) {
         request->range = NULL;
+        if (racing) {
+            range->challenger = NULL;
+            return false;
+        }
         range->request = NULL;
         MP_WARN(p, "could not schedule parallel range: %s\n",
                 curl_multi_strerror(result));
@@ -4812,6 +4830,8 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     mp_mutex_lock(&p->mtx);
     struct range_desc *head = p->range_count ? &p->ranges[p->range_head] : NULL;
     bool needed = head && !head->complete && !head->rescued && p->queue_open;
+    bool overtaken = needed && stream_reorder(p) > 0;
+    uint64_t readable = stream_readable(p);
     mp_mutex_unlock(&p->mtx);
     if (!needed || !head->request || !head->request->ref.pool)
         return;
@@ -4842,6 +4862,35 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     double remaining = head->end - head->start - head->received;
     double replacement = 2 * rtt + p->ttfb_ms / 1000 + remaining / rates[count / 2];
     double quiet = MP_TIME_NS_TO_S(now - request->ref.last_progress_ns);
+    double demand = p->ctx->media_bitrate / 8;
+    if (overtaken && p->etag && demand > 0 && !p->opts->fixed_requests &&
+        !p->control_phase && !p->transitioning && !p->pool_transition &&
+        !p->ctx->background_network && !p->ctx->playback_seeking &&
+        !request->ref.blocked && p->lane_limit == p->opts->parallel_requests &&
+        p->learning_active < p->selected_requests && request->ref.received)
+    {
+        // The published bytes keep feeding playback. Even an occasional
+        // byte resets the inactivity clock, so compare the projected finish
+        // with the time the cache and the rest of the range can buy.
+        double age = MP_TIME_NS_TO_S(now - request->ref.first_byte_ns);
+        double finish = remaining * age / request->ref.received;
+        double deadline = p->ctx->buffer_seconds + (readable + remaining) / demand;
+        if (age >= MPMAX(.5, 2 * rtt) && finish > deadline && finish > 1.5 * replacement) {
+            for (int n = 0; n < p->num_requests; n++) {
+                struct dynamic_request *spare = &p->requests[n];
+                if (spare->ref.pool || (n == 0 && p->primary_ref.pool))
+                    continue;
+                spare->ref.fresh_connection = false;
+                if (start_range_transfer(spare, head)) {
+                    head->rescued = true;
+                    p->phase_invalid = true;
+                    p->last_reason = MP_CURL_REASON_HOL;
+                    p->ctx->retry_attempts++;
+                }
+                return;
+            }
+        }
+    }
     if (quiet < MPMAX(1, replacement))
         return;
     head->rescued = true;
@@ -4971,6 +5020,11 @@ static void check_dynamic_eof(struct priv *p)
 
 static void fill_dynamic(struct priv *p)
 {
+    for (int n = 0; n < p->num_requests; n++) {
+        struct dynamic_request *request = &p->requests[n];
+        if (request->ref.pool && !request->range)
+            detach_transfer(&request->ref, false);
+    }
     if (p->retry.resume_ns || p->stream_error || atomic_load(&p->aborted))
         return;
     if ((int64_t)p->ctx->budget.desired_extra != p->grant_seen)
@@ -5098,7 +5152,15 @@ static void fill_dynamic(struct priv *p)
     mp_mutex_lock(&p->mtx);
     int room = p->num_ranges - p->range_count;
     uint64_t unread = p->ordered_pos - p->queue_pos;
+    // Leave a lane free to help the missing prefix instead of repeatedly
+    // loading later batches while playback is about to run dry.
+    bool wait_for_head = scheduled > 0 && !p->retry.pending && !p->control_phase &&
+        !p->opts->fixed_requests && p->ctx->buffer_seconds < 2 && !unread &&
+        p->next_schedule - p->ordered_pos >= p->segment_size * p->selected_requests &&
+        stream_reorder(p) > 0;
     mp_mutex_unlock(&p->mtx);
+    if (wait_for_head)
+        return;
     // Avoid filling the old ring while its replacement needs the link.
     // Finish outstanding ranges and still service actual reader demand.
     if (unread && atomic_load(&p->global->hold_readahead))
@@ -5546,6 +5608,21 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
     request->range = NULL;
     if (!range)
         return;
+    if (range->challenger && (range->challenger == request || range->request == request)) {
+        // The other transfer still owns the same validated bytes. A failed
+        // race must not discard it or turn one slow request into a protocol
+        // failure. Server refusals still set the normal backoff and ceiling.
+        if (range->request == request)
+            range->request = range->challenger;
+        range->challenger = NULL;
+        long status = 0;
+        curl_easy_getinfo(request->curl, CURLINFO_RESPONSE_CODE, &status);
+        if (request->changed || request->ref.home_denied)
+            request_failed(p, MPV_ERROR_LOADING_FAILED);
+        else if (!aborted && (server_busy(status) || expired_link(status)))
+            retry_transfer(p, request->curl, range, code);
+        return;
+    }
     // A strong-validator range is published, readable and recyclable once
     // its last byte arrives. How its connection then ends cannot change
     // those bytes, and must neither retry nor touch a recycled descriptor.

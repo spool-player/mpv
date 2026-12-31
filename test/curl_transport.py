@@ -536,6 +536,8 @@ class Origin:
                             stop = min(end + 4096, len(payload))
                         deadline = time.monotonic()
                         for offset in range(start, stop, 16384):
+                            if inject and origin.fault == "trickle":
+                                time.sleep(.2)
                             if origin.pause and origin.pause_window is None and \
                                     offset <= origin.pause[0] < offset + 16384:
                                 paused = time.monotonic()
@@ -1126,6 +1128,41 @@ class CurlTransport(unittest.TestCase):
                     if command == "seek":
                         self.assertTrue(any(start >= 9 << 20 for start, _ in origin.requests))
                 self.assertLess(time.monotonic() - t, 2)
+
+    def test_a_trickling_head_resumes_only_its_validated_suffix(self):
+        # An occasional block resets an inactivity timeout. Playback needs
+        # the rest of this range while later requests are already complete.
+        for refuse in (False, True):
+            with self.subTest(refuse=refuse), tempfile.TemporaryDirectory() as directory, \
+                    Origin(size=4 << 20, latency=.005, per_lane=16 << 20, etag='"v1"',
+                           fault="trickle", fault_start=256 << 10) as origin:
+                attempts = []
+
+                def reject(path, start):
+                    # A WAV rewind can move all offsets by the 44-byte header.
+                    # A resumed suffix has already received a whole block.
+                    if origin.fault_range and origin.fault_range[0] + 16384 <= start < origin.fault_range[1]:
+                        attempts.append(len(origin.requests))
+                        if refuse:
+                            return 503, None
+
+                origin.reject = reject
+                output = pathlib.Path(directory) / "actual.pcm"
+                options = {"ao": "pcm", "ao-pcm-file": output, "ao-pcm-waveheader": "no",
+                           "audio-format": "s16", "curl-max-request-size": "256KiB"}
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    player.configure(1, max_requests=4, delivery_bitrate=1536000.)
+                    result = player.play(origin.url)
+                self.assertTrue(output.read_bytes() == origin.pcm)
+                self.assertEqual(len(attempts), 1)
+                first, end = origin.fault_range
+                # At most one batch should collect behind this slow request.
+                ahead = sum(b - a for a, b in origin.requests[:attempts[0]] if a >= end)
+                self.assertLessEqual(ahead, 4 * (256 << 10))
+                self.assertGreater(result["metrics"]["peak-reorder-bytes"], 0)
+                if not refuse:
+                    self.assertEqual(origin.requests[attempts[0]][1], end)
+                    self.assertEqual(origin.if_ranges[attempts[0]], '"v1"')
 
     def test_published_prefix_is_read_before_its_range_completes(self):
         # The first parallel range goes quiet halfway while later ranges are

@@ -4492,6 +4492,25 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
         .http_mode = p->http_mode, .http_version = protocol,
         .range_bytes = p->segment_size, .udp_receive_bytes = protocol == 30 ? p->udp_requested : 0,
     };
+    // Use four complete 250 ms buckets after the first second. Count
+    // only independent lanes that have all been carrying data. A server
+    // serializing requests must not look like a per-connection cap.
+    if (wall >= 1.25 && now - p->startup_ns >= MP_TIME_S_TO_NS(2.25) &&
+        p->learning_active == p->selected_requests && o.profile.connections > 1 &&
+        atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) == 1)
+    {
+        double received = 0;
+        int serving = 0;
+        for (int n = 0; n < p->num_requests; n++) {
+            if (!p->requests[n].ref.pool)
+                continue;
+            int64_t bytes = rate_current(&ctx->lanes[n], now);
+            serving += bytes > 0;
+            received += bytes;
+        }
+        if (serving == p->selected_requests)
+            o.received_per_second = received;
+    }
     inspect_tcp_sockets(p, &o.rtt_ms, NULL, NULL);
     o.rtt_ms = mp_curl_path_rtt_ms(o.rtt_ms, p->connect_rtt_ms, 0);
     if (p->control_phase) {

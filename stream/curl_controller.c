@@ -279,10 +279,14 @@ static bool rejected(const struct mp_curl_count_evidence *e, const struct mp_cur
 // while it can help the reader, without recording a win for the new count.
 static void refill(struct mp_curl_controller *c, const struct mp_curl_observation *o)
 {
+    // One late range can make ordered delivery look slow. Only widen
+    // across a gap when even all the arriving bytes miss the demand.
+    bool measured = o->received_per_second > 0 && o->profile.connections > 1 &&
+        o->received_per_second < o->demand_bps / 8 && c->buffer_slope <= 0;
     bool hungry = o->buffer_seconds < ample_buffer_seconds &&
-        (o->capacity < o->demand_bps / 8 ||
+        (measured || o->capacity < o->demand_bps / 8 ||
          (o->buffer_seconds < 2 && o->capacity < 1.25 * o->demand_bps / 8));
-    if (!hungry || !(o->capacity > 0) ||
+    if (!hungry || (!measured && !(o->capacity > 0)) ||
         !o->consumer_wanted || !o->buffer_valid || o->cache_target_reached || o->eof ||
         o->fixed_requests || o->paused || o->seeking || o->retrying || o->overlap ||
         o->blocked || o->memory_pressure || o->foreign || !o->resources_valid ||
@@ -297,13 +301,23 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
     }
     if (!c->refill_since_ns)
         c->refill_since_ns = o->now_ns;
-    if (o->now_ns - c->refill_since_ns < SECOND || !o->prefix_incomplete || o->reorder_growing)
+    if (!measured && (o->now_ns - c->refill_since_ns < SECOND || !o->prefix_incomplete))
+        return;
+    if (o->reorder_growing && !measured)
         return;
     int maximum = bounded_count(o->max_requests, 16);
     int connections = bounded_count(o->profile.connections, o->requests);
-    int need = mp_curl_connection_count(maximum, o->demand_bps, o->rtt_ms,
-                                        o->ttfb_ms, 0, o->capacity / connections);
-    int target = bounded_count(need, o->requests * 2);
+    int target;
+    if (measured) {
+        // The current lanes are all serving. Skip the intermediate
+        // counts when their sustained rate cannot cover playback.
+        double per_connection = o->received_per_second / connections;
+        target = (int)clamp(ceil(1.25 * o->demand_bps / 8 / per_connection), 1, maximum);
+    } else {
+        int need = mp_curl_connection_count(maximum, o->demand_bps, o->rtt_ms,
+                                            o->ttfb_ms, 0, o->capacity / connections);
+        target = bounded_count(need, o->requests * 2);
+    }
     if (target <= o->requests)
         target = o->requests + 1;
     while (target > o->requests &&

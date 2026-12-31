@@ -2981,6 +2981,17 @@ class CurlTransport(unittest.TestCase):
                 player.close()
             self.assertEqual(output.read_bytes(), origin.pcm)
 
+    def test_sustained_per_connection_limit_refills_in_one_step(self):
+        # 60 Mbit/s of PCM, each connection delivers at most 6 Mbit/s.
+        options = {"delivery_bitrate": 60000000, "curl-parallel-requests": "16",
+                   "curl-http-mode": "http1", "ao-null-untimed": "no",
+                   "demuxer-max-bytes": "32MiB", "demuxer-readahead-secs": "6"}
+        with Origin(size=48 << 20, latency=.02, per_lane=750000, wav=(8, 234375, 32)) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            result = player.play(origin.url, timeout=30)
+            counts = [s["selected-requests"] for t, s in result["samples"] if t < 6]
+            self.assertGreaterEqual(max(counts), 12, sorted(set(counts)))
+
     def test_adapts_per_lane_limit_and_reverts_serialization(self):
         for serialized in (False, True):
             with (

@@ -741,6 +741,57 @@ static void slow_origin_on_near_path(void)
     assert(!c.experiment && c.reason == MP_CURL_REASON_BATCH);
 }
 
+static void refill_uses_the_sustained_lane_rate(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(4);
+    o.max_requests = 16;
+    o.demand_bps = 60000000;
+    o.capacity = 10000000; // The phase still includes a fast start.
+    o.received_per_second = 4 * 750000;
+    o.prefix_incomplete = o.reorder_growing = true;
+    o.buffer_seconds = 1;
+    for (int n = 0; n < 6; n++) {
+        o.now_ns += SECOND / 4;
+        o.ordered_bytes += o.capacity / 4;
+        mp_curl_controller_tick(&c, &o);
+        if (c.target_requests > 4)
+            break;
+    }
+    // ceil(60 * 1.25 / 6), without a trial at each count.
+    assert(c.target_requests == 13 && c.action == MP_CURL_RESTORE);
+}
+
+static void widen_when_even_all_arrivals_cannot_feed_playback(void)
+{
+    // On a lossy line later ranges routinely overtake the head. A gap
+    // alone is not a reason to widen. Even counting all eight sockets,
+    // 38 Mbit/s cannot serve a 96 Mbit/s film.
+    for (int slow = 0; slow <= 1; slow++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(8);
+        o.max_requests = 16;
+        o.demand_bps = 96000000;
+        o.capacity = 4000000;
+        o.received_per_second = slow ? 4750000 : 16000000;
+        o.prefix_incomplete = o.reorder_growing = true;
+        o.buffer_seconds = 1;
+        for (int n = 0; n < 6; n++) {
+            o.now_ns += SECOND / 4;
+            o.ordered_bytes += o.capacity / 4;
+            mp_curl_controller_tick(&c, &o);
+            if (c.target_requests > 8)
+                break;
+        }
+        if (slow) {
+            assert(c.target_requests == 16);
+            assert(c.action == MP_CURL_RESTORE && !c.experiment);
+        } else {
+            assert(c.target_requests <= 8);
+        }
+    }
+}
+
 static void refill_does_not_wait_for_another_batch(void)
 {
     enum { DRAIN, REFUSED, FIXED, FULL, FOREIGN, BLOCKED, SLOW_CPU, GAP, PRELOAD, NO_SPACE };
@@ -787,6 +838,8 @@ static void refill_does_not_wait_for_another_batch(void)
 int main(void)
 {
     refill_does_not_wait_for_another_batch();
+    widen_when_even_all_arrivals_cannot_feed_playback();
+    refill_uses_the_sustained_lane_rate();
     interrupted_trial_must_serve_the_reader();
     seek_leaves_the_old_trial_behind();
     seeks_bound_speculative_bytes();

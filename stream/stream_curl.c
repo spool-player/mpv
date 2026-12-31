@@ -1672,7 +1672,8 @@ static void seek_stream(void *arg)
     struct priv *p = seek->p;
     // Changing the requested byte cancels backoff, not an ongoing
     // outage. The first successful read at the new offset ends it.
-    int64_t deadline = p->retry.pending ? p->retry.deadline_ns : 0;
+    int64_t deadline = mp_curl_seek_deadline(learning_time(p->ctx, mp_time_ns()),
+                                             p->retry.deadline_ns, p->retry.pending);
     stop_stream(p, true);
     mp_mutex_lock(&p->mtx);
     p->head = p->tail = p->count = 0;
@@ -2474,8 +2475,10 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 int64_t clock = learning_time(ctx, service_now);
                 if (!p->retry.deadline_ns && !ctx->playback_paused) {
                     mp_mutex_lock(&p->mtx);
-                    if (!p->probed || (p->consumer_waiting && !stream_readable(p)))
+                    if (!p->probed)
                         p->retry.deadline_ns = clock + MP_TIME_S_TO_NS(15);
+                    else if (p->consumer_waiting && !stream_readable(p))
+                        p->retry.deadline_ns = mp_curl_read_deadline(clock, ctx->buffer_seconds);
                     mp_mutex_unlock(&p->mtx);
                 }
                 if (p->retry.deadline_ns && clock >= p->retry.deadline_ns) {

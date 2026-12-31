@@ -13,7 +13,7 @@
 #endif
 
 // Deadlines use the playback clock, which excludes user pauses.
-int64_t mp_curl_read_deadline(int64_t now, double buffer_seconds);
+int64_t mp_curl_read_deadline(int64_t now, double buffer_seconds, bool paused_for_cache);
 int64_t mp_curl_seek_deadline(int64_t now, int64_t deadline, bool pending);
 
 // All rates below are bits/s except explicitly named byte rates. CPU is a

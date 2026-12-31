@@ -1011,6 +1011,33 @@ class CurlTransport(unittest.TestCase):
             player.configure(1)
             player.play(origin.url, loaded=pause, timeout=26)
 
+    def test_cache_pause_bounds_busy_server_with_media_in_hand(self):
+        # At 192000 bytes/s the first two ranges leave about two seconds
+        # after priming audio. Neither a film nor a live body with no known
+        # end can consume that reserve while waiting for four seconds.
+        for live in (False, True):
+            with self.subTest(live=live), Origin(size=4 << 20, unknown_size=live,
+                    latency=.01, per_lane=1 << 20) as origin, contextlib.closing(Player(LIBRARY, **{
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                        "cache-pause": "yes", "cache-pause-initial": "yes", "cache-pause-wait": "4",
+                        "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "8",
+                        "ao-null-untimed": "no", "curl-fixed-requests": "1"})) as player:
+                busy = threading.Event()
+
+                def reject(path, start):
+                    if start >= 512 << 10:
+                        busy.set()
+                        return 503, None
+
+                def check_wait(p):
+                    self.assertTrue(busy.wait(5))
+                    self.assertTrue(p.get("paused-for-cache"))
+                    self.assertTrue(1 < p.get("demuxer-cache-duration") < 4)
+
+                origin.reject = reject
+                with self.assertRaisesRegex(AssertionError, "reason=4, error=-21"):
+                    player.play(origin.url, loaded=check_wait, timeout=23)
+
     def test_exhausted_server_errors_are_not_eof(self):
         with Origin(size=8 << 20, latency=.004, per_lane=8 << 20) as origin:
             origin.reject = lambda path, start: (503, None) if start >= 6 << 20 else None

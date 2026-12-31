@@ -2481,7 +2481,8 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 } else if (!p->retry.deadline_ns && !ctx->playback_paused) {
                     mp_mutex_lock(&p->mtx);
                     if (!p->probed || (p->consumer_waiting && !stream_readable(p)))
-                        p->retry.deadline_ns = mp_curl_read_deadline(clock, ctx->buffer_seconds);
+                        p->retry.deadline_ns = mp_curl_read_deadline(
+                            clock, ctx->buffer_seconds, ctx->playback_state.paused_for_cache);
                     mp_mutex_unlock(&p->mtx);
                 }
                 if (p->retry.deadline_ns && clock >= p->retry.deadline_ns) {

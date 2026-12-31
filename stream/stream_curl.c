@@ -5376,10 +5376,19 @@ static void fill_dynamic(struct priv *p)
     uint64_t unread = p->ordered_pos - p->queue_pos;
     // Leave a lane free to help the missing prefix instead of repeatedly
     // loading later batches while playback is about to run dry.
-    bool wait_for_head = scheduled > 0 && !p->retry.pending && !p->control_phase &&
-        !p->opts->fixed_requests && p->ctx->buffer_seconds < 2 && !unread &&
-        p->next_schedule - p->ordered_pos >= p->segment_size * p->selected_requests &&
-        stream_reorder(p) > 0;
+    bool wait_for_head = false;
+    if (scheduled && !p->retry.pending && !p->control_phase && !p->opts->fixed_requests) {
+        // The probe is the first lane of the opening batch. Do not give
+        // its socket a whole new batch while the first is still missing.
+        const struct mp_curl_playback_state *state = &p->ctx->playback_state;
+        uint64_t batch = p->segment_size * (p->selected_requests - 1);
+        bool opening = !p->seek_pending && (!state->restart_complete || state->paused_for_cache);
+        wait_for_head = opening && p->next_schedule - p->primary_end >= batch &&
+                        p->ordered_pos - p->primary_end < batch;
+        wait_for_head |= p->ctx->buffer_seconds < 2 && !unread &&
+            p->next_schedule - p->ordered_pos >= p->segment_size * p->selected_requests &&
+            stream_reorder(p) > 0;
+    }
     mp_mutex_unlock(&p->mtx);
     if (wait_for_head)
         return;

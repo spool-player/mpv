@@ -1100,6 +1100,30 @@ class CurlTransport(unittest.TestCase):
             player.configure(1)
             player.play(origin.url, loaded=pause, timeout=26)
 
+    def test_opening_batch_waits_for_the_missing_head(self):
+        options = {"initial_requests": 4, "delivery_bitrate": 6144000,
+                   "cache-pause-initial": "yes", "cache-pause-wait": "1",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "5"}
+        with Origin(size=4 << 20, latency=.01, per_lane=4 << 20,
+                    pause=(256 << 10, .6)) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            early = []
+
+            def record(path, start):
+                if origin.pause_window is None:
+                    early.append(start)
+
+            origin.reject = record
+            player.play(origin.url, timeout=12)
+            self.assertIsNotNone(origin.pause_window)
+            self.assertIn(256 << 10, early)
+            self.assertTrue(any(offset > 256 << 10 for offset in early))
+            # All four lanes may open. The next batch must wait until
+            # the first one can feed the reader.
+            self.assertLessEqual(len(set(early)), 4, early)
+
     def test_ready_cache_wakes_the_player(self):
         # A burst takes the queue across the wait threshold. Observe the
         # pause edges without issuing periodic commands that wake the core.

@@ -268,7 +268,11 @@ class Player:
                         "first-progress-seconds": first_progress,
                         "samples": samples, "positions": positions,
                         "metrics": self.get("curl-transport-metrics")}
-        raise AssertionError("transport did not reach EOF")
+        state = {name: self.get(name) for name in
+                 ("time-pos", "paused-for-cache", "core-idle", "eof-reached", "demuxer-cache-state")}
+        raise AssertionError(f"transport did not reach EOF: {state}, "
+                             f"metrics {samples[-1:]}, ten seconds before "
+                             f"{[s for s in samples if s[0] < samples[-1][0] - 10][-1:] if samples else []}")
 
 
 # Eight channels of 192 kHz 32-bit PCM: about 49 Mbit/s, so the observed
@@ -661,7 +665,9 @@ class CurlTransport(unittest.TestCase):
                 self.assertGreaterEqual(
                     metrics["received-bytes"], metrics["ordered-available-bytes"],
                 )
-                self.assertEqual(metrics["copy-in-bytes"], metrics["ordered-available-bytes"])
+                # What has just been written is published a moment later.
+                self.assertGreaterEqual(metrics["copy-in-bytes"], metrics["ordered-available-bytes"])
+                self.assertLessEqual(metrics["copy-in-bytes"], metrics["received-bytes"])
                 self.assertEqual(metrics["reorder-copy-bytes"], 0)
                 self.assertGreater(metrics["body-callbacks"], 0)
                 self.assertGreater(metrics["worker-iterations"], 0)

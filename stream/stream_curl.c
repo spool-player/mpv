@@ -3839,9 +3839,6 @@ static void probe_http(struct priv *p, struct bstr line)
     if (resp < 200 || (resp >= 300 && resp < 400))
         return;
 
-    if (resp == 404 || resp == 410)
-        atomic_store(&p->global->http_missing, true);
-
     // The first range of an empty file is not satisfiable. Its body is
     // dropped and on_done() ends the stream.
     if (resp == 416 && p->request_start == 0 &&
@@ -5375,6 +5372,10 @@ static bool retry_transfer(struct priv *p, CURL *curl, struct range_desc *range,
         if ((p->redirects || followed) && !p->refreshing) {
             p->deferred = refresh_link;
         } else {
+            // Only a terminal opening refusal proves the replacement is
+            // missing. A range or an expired redirect can still recover.
+            if (!p->probed && !p->nested && (status == 404 || status == 410))
+                atomic_store(&p->global->http_missing, true);
             MP_ERR(p, "HTTP %ld, access denied\n", status);
             request_failed(p, MPV_ERROR_LOADING_FAILED);
         }

@@ -2780,9 +2780,11 @@ Property list
         windows, empty windows and failed CPU queries are unavailable: a shared
         worker cannot precisely attribute CPU to individual streams.
 
-    ``active-requests``, ``peak-active-requests``, ``active-streams``, ``peak-active-streams``, ``started-requests``, ``finished-requests``, ``failed-requests``, ``retry-attempts``
-        Current activity and core-lifetime request counters. Removed/cancelled
-        handles need not produce a request-completion event.
+    ``active-requests``, ``peak-active-requests``, ``active-streams``, ``peak-active-streams``, ``started-requests``, ``finished-requests``, ``failed-requests``, ``retry-attempts``, ``competing-requests``
+        Current activity and core-lifetime request counters. A competing
+        request fetches a validated suffix while the original is still active.
+        Only failures, timeouts and unanswered requests returned to the queue
+        count as retries. Cancelled handles can leave without a completion event.
 
     ``requests-per-stream``, ``selected-requests``, ``range-bytes``, ``ring-bytes``
         Latest stream's maximum lane budget, selected budget, configured maximum

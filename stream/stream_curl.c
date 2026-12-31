@@ -283,7 +283,7 @@ struct curl_ctx {
     uint64_t started_requests;
     uint64_t finished_requests;
     uint64_t failed_requests;
-    uint64_t retry_attempts;
+    uint64_t retry_attempts, competing_requests;
     struct curl_rate traffic;
     int64_t thread_started_ns;
     int64_t thread_cpu_started_ns;
@@ -2869,6 +2869,7 @@ static void read_metrics(void *arg)
         .finished_requests = ctx->finished_requests,
         .failed_requests = ctx->failed_requests,
         .retry_attempts = ctx->retry_attempts,
+        .competing_requests = ctx->competing_requests,
         .received_bytes = ctx->traffic.bytes,
         .average_received_bytes_per_second = elapsed > 0 ? ctx->traffic.bytes / elapsed : 0,
         .peak_received_bytes_per_second = ctx->traffic.peak,
@@ -5065,7 +5066,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
                     head->rescued = true;
                     p->phase_invalid = true;
                     p->last_reason = MP_CURL_REASON_HOL;
-                    p->ctx->retry_attempts++;
+                    p->ctx->competing_requests++;
                 }
                 return;
             }

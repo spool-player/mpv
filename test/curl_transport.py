@@ -1352,6 +1352,9 @@ class CurlTransport(unittest.TestCase):
                     result = player.play(origin.url, timeout=12)
                 self.assertTrue(output.read_bytes() == origin.pcm)
                 self.assertEqual(len(attempts), 1)
+                if not refuse:
+                    self.assertEqual(result["metrics"]["retry-attempts"], 0)
+                    self.assertEqual(result["metrics"]["competing-requests"], 1)
                 first, end = origin.fault_range
                 self.assertGreater(result["metrics"]["peak-reorder-bytes"], 0)
                 if refuse:

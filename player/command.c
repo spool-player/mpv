@@ -1823,6 +1823,7 @@ static int mp_property_curl_transport_metrics(void *ctx,
     node_map_add_int64(result, "finished-requests", metrics.finished_requests);
     node_map_add_int64(result, "failed-requests", metrics.failed_requests);
     node_map_add_int64(result, "retry-attempts", metrics.retry_attempts);
+    node_map_add_int64(result, "competing-requests", metrics.competing_requests);
     node_map_add_int64(result, "received-bytes", metrics.received_bytes);
     node_map_add_int64(result, "ordered-available-bytes", metrics.ordered_available_bytes);
     node_map_add_int64(result, "consumer-delivered-bytes", metrics.consumer_delivered_bytes);

@@ -915,6 +915,7 @@ static void handle_update_cache(struct MPContext *mpctx)
             double speed = opts->playback_speed;
             struct mp_curl_playback_state state = {
                 .buffer_seconds = s.ts_info.duration,
+                .retry_buffer_seconds = s.ts_info.duration,
                 .fw_bytes = s.fw_bytes,
                 .max_fw_bytes = s.max_fw_bytes,
                 .speed = speed,
@@ -932,6 +933,18 @@ static void handle_update_cache(struct MPContext *mpctx)
                 .user_paused = opts->pause,
                 .seeking = s.seeking != MP_NOPTS_VALUE,
             };
+            // An external track can run dry while the main file is full.
+            // Only the retry deadline needs the shortest reserve.
+            for (int n = 0; n < mpctx->num_tracks; n++) {
+                struct track *track = mpctx->tracks[n];
+                if (!track->selected || !track->demuxer || track->demuxer == mpctx->demuxer)
+                    continue;
+                struct demux_reader_state other;
+                demux_get_reader_state(track->demuxer, &other);
+                if (!other.eof)
+                    state.retry_buffer_seconds = MPMIN(state.retry_buffer_seconds,
+                                                       other.ts_info.duration);
+            }
             mp_curl_set_playback_state(mpctx->global, &state);
         }
         mp_set_timeout(mpctx, mpctx->next_curl_update - now);

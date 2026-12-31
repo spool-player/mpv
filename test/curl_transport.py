@@ -1086,6 +1086,36 @@ class CurlTransport(unittest.TestCase):
                     player.play(str(main), timeout=8)
                 self.assertGreater(len(origin.tokens), len(origin.requests))
 
+    def test_full_main_cache_does_not_hide_busy_external_audio(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg is required for the local video track")
+        with Origin(size=16 << 20, latency=.005, per_lane=16 << 20) as origin, \
+                tempfile.TemporaryDirectory() as directory:
+            main = pathlib.Path(directory) / "local.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i",
+                            "testsrc=size=160x90:rate=10:duration=85", "-c:v", "mpeg4",
+                            "-threads", "1", "-g", "10", str(main)], check=True, timeout=15)
+            busy = threading.Event()
+            origin.reject = lambda path, start: (503, None) if busy.is_set() else None
+
+            def jump(player):
+                deadline = time.monotonic() + 5
+                while (player.get("time-pos") or 0) < 1:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.025)
+                busy.set()
+                player.command("seek", 50, "absolute+exact")
+
+            with contextlib.closing(Player(LIBRARY, vid="1", vo="null", **{"ao-null-untimed": "no",
+                    "demuxer-max-bytes": "3MiB", "curl-buffer-size": "512KiB",
+                    "cache": "yes", "demuxer-readahead-secs": "20"})) as player:
+                keep = []
+                tracks = encode([origin.url], keep)
+                player.check(player.lib.mpv_set_property(
+                    player.handle, b"audio-files", 6, ctypes.byref(tracks)), "audio-files")
+                with self.assertRaisesRegex(AssertionError, "reason=4, error=-21"):
+                    player.play(str(main), loaded=jump, timeout=26)
+
     def test_retry_after_cannot_extend_the_outage_deadline(self):
         with Origin(size=4096) as origin, contextlib.closing(Player(LIBRARY)) as player:
             origin.reject = lambda path, start: (503, 60)

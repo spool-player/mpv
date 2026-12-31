@@ -552,6 +552,7 @@ struct priv {
     bool dynamic_started;
     void (*deferred)(struct priv *p); // outside callbacks, before the next dispatch
     bool dynamic_supported;
+    bool parallel_refused, cancelled_peer;
     bool long_request;
     bool slow_origin;
     bool primary_done;
@@ -1674,6 +1675,7 @@ static void seek_stream(void *arg)
     // outage. The first successful read at the new offset ends it.
     int64_t deadline = mp_curl_seek_deadline(learning_time(p->ctx, mp_time_ns()),
                                              p->retry.deadline_ns, p->retry.pending);
+    p->cancelled_peer = p->parallel_refused && p->primary_ref.pool;
     stop_stream(p, true);
     mp_mutex_lock(&p->mtx);
     p->head = p->tail = p->count = 0;
@@ -3998,6 +4000,7 @@ static void validate_http_response(struct priv *p, struct bstr line)
                    " rejected (HTTP %ld)\n",
                 p->request_start, p->primary_end - 1, resp);
     }
+    p->cancelled_peer = false;
     p->response_ok = valid;
     if (valid && resp == 206 && p->dynamic_supported && !p->dynamic_started) {
         // A seek request can be capped below its requested end. Schedule
@@ -5309,6 +5312,10 @@ static void fallback_dynamic(struct priv *p)
     bool resume_primary =
         p->primary_done &&
         !atomic_load_explicit(&p->aborted, memory_order_relaxed);
+    if (resume_primary && p->parallel_refused) {
+        for (int n = 0; n < p->num_requests; n++)
+            p->cancelled_peer |= p->requests[n].ref.pool != NULL;
+    }
     stop_dynamic(p);
     // Unread queue bytes are dropped and fetched again by one request from
     // the first byte the consumer has not taken; the ring holds only bytes
@@ -5360,10 +5367,17 @@ static bool retry_transfer(struct priv *p, CURL *curl, struct range_desc *range,
 {
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    if (expired_link(status)) {
+    // On a one-request server the first GET after cancellation can race
+    // the old socket closing. Back off once before treating it as a refusal
+    // of the single request. A successful response clears the flag too.
+    bool overlap = !range && p->cancelled_peer && expired_link(status);
+    if (overlap)
+        p->cancelled_peer = false;
+    if (expired_link(status) && !overlap) {
         // Some origins refuse concurrent requests even with a valid link.
         // Only the subsequent single request can establish expiry.
         if (range) {
+            p->parallel_refused = true;
             p->deferred = fallback_dynamic;
             return true;
         }
@@ -5382,7 +5396,7 @@ static bool retry_transfer(struct priv *p, CURL *curl, struct range_desc *range,
         return true;
     }
     int *attempts = range ? &range->retry_count : &p->retry_count;
-    if (!server_busy(status)) {
+    if (!server_busy(status) && !overlap) {
         if (!is_recoverable_error(code) || *attempts >= p->opts->max_retries)
             return false;
         // A live body cannot resume at a byte offset. A segment open

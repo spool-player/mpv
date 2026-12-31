@@ -927,15 +927,16 @@ class CurlTransport(unittest.TestCase):
             self.assertGreaterEqual(metrics["consumer-delivered-bytes"], len(origin.payload))
 
     def test_refused_parallel_range_falls_back_before_refresh(self):
-        for redirect in (False, True):
-            with self.subTest(redirect=redirect), Origin(size=4096) as entry, \
+        # WAV probing also seeks while a request is active. A strict server
+        # can still count the cancelled request when that seek reaches it.
+        for redirect, wav in ((False, False), (True, False), (False, True), (True, True)):
+            options = {} if wav else {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+            with self.subTest(redirect=redirect, wav=wav), Origin(size=4096) as entry, \
                     Origin(size=24 * 192000, latency=.01, per_lane=4 << 20) as media, \
-                    contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "2",
-                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                    contextlib.closing(Player(LIBRARY, **options, **{"curl-fixed-requests": "2",
                         "http-header-fields": "X-Fixture-Token: secret"})) as player:
-                # Avoid WAV's probe seek, which starts a separate request
-                # before the server sees cancellation of the old one.
-                media.payload = media.pcm
+                if not wav:
+                    media.payload = media.pcm
                 entry.redirects["/fixture.wav"] = media.url
                 refused = []
 

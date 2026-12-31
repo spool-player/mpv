@@ -53,6 +53,7 @@ bool mp_curl_valid_origin(const char *origin);
 // values are unknown.
 struct mp_curl_playback_state {
     double buffer_seconds;
+    double cache_wait_seconds; // forward media duration needed before restart
     double retry_buffer_seconds; // shortest reserve among selected demuxers
     int64_t fw_bytes, max_fw_bytes;
     double speed;

@@ -506,6 +506,7 @@ struct priv {
     int64_t startup_ns;
     bool seek_probe;
     bool seek_pending;
+    uint64_t seek_ordered_start, seek_target, decoder_bytes;
     bool keep_warm;
     int evidence_http;
     int64_t next_service_ns;
@@ -1785,6 +1786,16 @@ static void seek_stream(void *arg)
     p->spares_opened = 0;
     p->seek_probe = true;
     p->seek_pending = p->ctx->state_updates != 0;
+    p->seek_ordered_start = p->total_ordered;
+    p->seek_target = 0;
+    const struct mp_curl_playback_state *state = &p->ctx->playback_state;
+    if (state->cache_wait_seconds > 0 && state->speed > 0 && p->ctx->media_bitrate > 0) {
+        double reserve = state->cache_wait_seconds * p->ctx->media_bitrate / (8 * state->speed);
+        // The first seek has no decoder history. Leave room for a short
+        // prefix in addition to the packets that stay in the demux cache.
+        uint64_t prefix = p->decoder_bytes ? p->decoder_bytes : 1 << 20;
+        p->seek_target = MPMIN(reserve + prefix, p->ctx->budget.baseline);
+    }
     int best = mp_curl_controller_best(&p->controller, p->lane_limit);
     p->selected_requests = p->long_request ? 1
         : p->opts->fixed_requests ? MPMIN(p->opts->fixed_requests, p->lane_limit) : best;
@@ -3322,9 +3333,17 @@ static void apply_playback_state(struct curl_ctx *ctx)
     ctx->playback_seeking = state.seeking;
     set_playback_paused(ctx, state.user_paused);
     ctx->playback_state = state;
-    if (state.restart_complete && !state.seeking) {
-        for (struct priv *p = ctx->streams; p; p = p->metric_next)
+    if (state.restart_complete && !state.seeking && !state.paused_for_cache) {
+        for (struct priv *p = ctx->streams; p; p = p->metric_next) {
+            // Only learn from this file. Ordered bytes outside the forward
+            // cache include decoder preroll and some transport read-ahead.
+            if (p->seek_pending && p->seek_target && !state.eof && state.fw_bytes > 0) {
+                uint64_t ordered = p->total_ordered - p->seek_ordered_start;
+                if (ordered > (uint64_t)state.fw_bytes)
+                    p->decoder_bytes = MPMIN(ordered - state.fw_bytes, p->ctx->budget.baseline);
+            }
             p->seek_pending = false;
+        }
     }
     ctx->buffer_seconds = MPMAX(0, state.buffer_seconds);
     double observed = MPMAX(0, state.audio_bitrate) + MPMAX(0, state.video_bitrate);
@@ -5381,21 +5400,27 @@ static void fill_dynamic(struct priv *p)
         if (p->seek_pending && !p->retry.pending && !p->control_phase &&
             (p->primary_ref.http_version == 11 || p->split_h2))
         {
-            // curl takes idle HTTP/1.1 connections in request order.
-            // With no idle spare, let the probe finish and reuse it for
-            // the first continuation before starting a cold connection.
-            if (!p->primary_done && p->primary_ref.http_version == 11) {
-                int sockets = 0;
-                inspect_tcp_sockets(p, NULL, NULL, &sockets);
-                if (sockets <= scheduled)
-                    break;
+            // curl takes idle sockets in submission order. Give them the
+            // earliest offsets, then start the cold lanes immediately.
+            // Ordered progress frees space for the following batch before
+            // the decoder restarts. Out-of-order arrivals buy no such time.
+            uint64_t progress = p->ordered_pos - p->primary_end;
+            uint64_t prefix = mp_curl_seek_batch(bytes, p->next_schedule - p->primary_end,
+                                                 p->selected_requests, p->seek_target + progress);
+            if (prefix) {
+                bytes = prefix;
+            } else {
+                if (!p->primary_done && p->primary_ref.http_version == 11) {
+                    int sockets = 0;
+                    inspect_tcp_sockets(p, NULL, NULL, &sockets);
+                    if (sockets <= scheduled)
+                        break;
+                }
+                uint64_t outstanding = p->next_schedule - p->ordered_pos;
+                if (!p->primary_done)
+                    outstanding += p->primary_end - p->request_start - p->request_received;
+                bytes = mp_curl_seek_range(bytes, outstanding, p->ctx->capacity, shortest_rtt_ms(p));
             }
-            // Charge out-of-order bytes too. Until the picture returns
-            // they do not buy time for the next missing piece.
-            uint64_t outstanding = p->next_schedule - p->ordered_pos;
-            if (!p->primary_done)
-                outstanding += p->primary_end - p->request_start - p->request_received;
-            bytes = mp_curl_seek_range(bytes, outstanding, p->ctx->capacity, shortest_rtt_ms(p));
             if (!bytes)
                 break;
         }

@@ -456,6 +456,28 @@ static void seeks_bound_speculative_bytes(void)
     assert(mp_curl_seek_range(MIB, 1, 20000000, -1) == 0);
 }
 
+static void seek_starts_all_lanes_at_the_probe(void)
+{
+    // Validated 96 Mbit/s film on a 100 ms path. With no rate estimate,
+    // the first scheduling pass must still fill all seven free lanes.
+    uint64_t scheduled = 0;
+    for (int lane = 1; lane < 8; lane++) {
+        uint64_t bytes = mp_curl_seek_batch(2 * MIB, scheduled, 8, 7 * MIB);
+        assert(bytes == MIB);
+        scheduled += bytes;
+    }
+    assert(!mp_curl_seek_batch(2 * MIB, scheduled, 8, 7 * MIB));
+    assert(!mp_curl_seek_batch(2 * MIB, scheduled, 8, 7 * MIB + 1));
+    assert(mp_curl_seek_batch(2 * MIB, scheduled, 8, 8 * MIB) == MIB);
+    assert(!mp_curl_seek_batch(2 * MIB, 0, 1, 7 * MIB));
+    assert(!mp_curl_seek_batch(2 * MIB, 0, 8, 0));
+    // A short path still needs the player's cache reserve, even when
+    // a single round trip would carry only 565 kB.
+    assert(mp_curl_seek_batch(MIB / 4, 3 * MIB, 4, 6 * MIB) == MIB / 4);
+    assert(mp_curl_seek_batch(2 * MIB, 3 * MIB, 4, 6 * MIB) == 2 * MIB);
+    assert(mp_curl_seek_batch(2 * MIB, 5 * MIB, 4, 6 * MIB) == MIB);
+}
+
 static void startup_uses_the_recurring_wait_and_window(void)
 {
     struct mp_curl_startup_input in = {
@@ -768,6 +790,7 @@ int main(void)
     interrupted_trial_must_serve_the_reader();
     seek_leaves_the_old_trial_behind();
     seeks_bound_speculative_bytes();
+    seek_starts_all_lanes_at_the_probe();
     startup_uses_the_recurring_wait_and_window();
     startup_prefers_a_healthy_single_request();
     overlap_short_requests_after_a_fast_multiplexed_prefix();

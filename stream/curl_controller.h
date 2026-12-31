@@ -134,6 +134,9 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
 int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl_observation *o);
 int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum);
 double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb_ms);
+// The player needs this prefix for the next picture. Start it in offset
+// order as soon as the seek probe validates the new position.
+uint64_t mp_curl_seek_batch(uint64_t size, uint64_t scheduled, int lanes, uint64_t target);
 // Limit speculative requests during a seek. The next missing range can
 // always start when there is no work in flight.
 uint64_t mp_curl_seek_range(uint64_t size, uint64_t outstanding, double rate, double rtt_ms);

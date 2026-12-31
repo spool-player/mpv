@@ -919,6 +919,8 @@ static void handle_update_cache(struct MPContext *mpctx)
             double speed = opts->playback_speed;
             struct mp_curl_playback_state state = {
                 .buffer_seconds = s.ts_info.duration,
+                .cache_wait_seconds = opts->cache_pause && opts->cache_pause_initial
+                    ? opts->cache_pause_wait : 0,
                 .retry_buffer_seconds = s.ts_info.duration,
                 .fw_bytes = s.fw_bytes,
                 .max_fw_bytes = s.max_fw_bytes,

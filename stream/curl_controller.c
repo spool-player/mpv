@@ -90,6 +90,21 @@ double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb
     return isfinite(ttfb_ms) && ttfb_ms > 0 ? fmin(ttfb_ms, 500) : 0;
 }
 
+uint64_t mp_curl_seek_batch(uint64_t size, uint64_t scheduled, int lanes, uint64_t target)
+{
+    if (lanes < 2 || scheduled >= target || target - scheduled < 64 * 1024 ||
+        target / lanes < 64 * 1024)
+        return 0;
+    // The probe occupies one lane. Give the others a short first range
+    // each before returning to the normal size behind that prefix.
+    uint64_t front = target / (lanes - 1);
+    if (front > MIB)
+        front = MIB;
+    if (front < size && scheduled < front * (lanes - 1))
+        size = front;
+    return size < target - scheduled ? size : target - scheduled;
+}
+
 uint64_t mp_curl_seek_range(uint64_t size, uint64_t outstanding, double rate, double rtt_ms)
 {
     if (!outstanding)

@@ -244,6 +244,53 @@ static bool current_epoch(struct mp_curl_controller *c, const struct mp_curl_obs
     return true;
 }
 
+static bool rejected(const struct mp_curl_count_evidence *e, const struct mp_curl_observation *o);
+
+// A full comparison can take longer than the remaining cache. Add work
+// while it can help the reader, without recording a win for the new count.
+static void refill(struct mp_curl_controller *c, const struct mp_curl_observation *o)
+{
+    bool hungry = o->buffer_seconds < ample_buffer_seconds &&
+        (o->capacity < o->demand_bps / 8 ||
+         (o->buffer_seconds < 2 && o->capacity < 1.25 * o->demand_bps / 8));
+    if (!hungry || !(o->capacity > 0) ||
+        !o->consumer_wanted || !o->buffer_valid || o->cache_target_reached || o->eof ||
+        o->fixed_requests || o->paused || o->seeking || o->retrying || o->overlap ||
+        o->blocked || o->memory_pressure || o->foreign || !o->resources_valid ||
+        !o->network_wait_available || o->network_wait_ratio < .5 || o->storage_ratio >= .05 ||
+        (o->worker_cpu_available && o->worker_cpu >= .7) ||
+        o->requests < 1 || o->requests >= o->max_requests || o->max_requests > 16 ||
+        !o->profile.range_bytes ||
+        c->state != MP_CURL_OBSERVE || c->experiment || c->action == MP_CURL_CANCEL_SUFFIX)
+    {
+        c->refill_since_ns = 0;
+        return;
+    }
+    if (!c->refill_since_ns)
+        c->refill_since_ns = o->now_ns;
+    if (o->now_ns - c->refill_since_ns < SECOND || !o->prefix_incomplete || o->reorder_growing)
+        return;
+    int maximum = bounded_count(o->max_requests, 16);
+    int connections = bounded_count(o->profile.connections, o->requests);
+    int need = mp_curl_connection_count(maximum, o->demand_bps, o->rtt_ms,
+                                        o->ttfb_ms, 0, o->capacity / connections);
+    int target = bounded_count(need, o->requests * 2);
+    if (target <= o->requests)
+        target = o->requests + 1;
+    while (target > o->requests &&
+           (target - o->requests > o->free_descriptors ||
+            (uint64_t)(target - o->requests) > o->free_raw_bytes / o->profile.range_bytes ||
+            rejected(&c->counts[target - 1], o)))
+        target--;
+    if (target <= o->requests)
+        return;
+    c->refill_since_ns = 0;
+    c->refill_ns = o->now_ns;
+    c->action = MP_CURL_RESTORE;
+    c->reason = MP_CURL_REASON_DEMAND;
+    c->target_requests = target;
+}
+
 void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_observation *o)
 {
     if (!current_epoch(c, o) || o->now_ns < c->last_now_ns)
@@ -365,6 +412,7 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
         // must not continuously cancel a freshly reissued suffix.
         c->prefix_progress_ns = o->now_ns;
     }
+    refill(c, o);
 }
 
 static bool rejected(const struct mp_curl_count_evidence *e, const struct mp_curl_observation *o)
@@ -529,6 +577,8 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
     }
     c->last_decision_ns = o->now_ns;
     mp_curl_controller_tick(c, o);
+    if (c->refill_ns && c->refill_ns == o->now_ns)
+        return c->target_requests;
     if (c->action == MP_CURL_CANCEL_SUFFIX)
         return selected;
     if (o->seeking) {

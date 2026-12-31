@@ -4328,6 +4328,7 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
         .demand_bps = ctx->media_bitrate, .buffer_seconds = ctx->buffer_seconds,
         .buffer_valid = ctx->state_updates && isfinite(ctx->playback_state.buffer_seconds) && ctx->playback_state.buffer_seconds >= 0,
         .paused = ctx->playback_paused, .seeking = ctx->playback_seeking,
+        .retrying = p->retry.pending > 0,
         .underrun = ctx->playback_state.underrun, .eof = ctx->playback_state.eof,
         .foreign = ctx->background_network, .explore = p->opts->explore,
         .worker_cpu = ctx->worker_cpu, .worker_cpu_available = ctx->worker_cpu_available,
@@ -4338,7 +4339,8 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
         .ordered_bytes = p->total_ordered, .next_offset = p->next_schedule,
         .playable_progress = ctx->buffer_seconds > 0,
         .rtt_ms = -1, .ttfb_ms = p->ttfb_ms, .slow_origin = p->slow_origin,
-        .resources_valid = !ctx->experiment_stream || ctx->experiment_stream == p->stream_id,
+        .resources_valid = !p->transitioning && !p->pool_transition &&
+            (!ctx->experiment_stream || ctx->experiment_stream == p->stream_id),
         .free_raw_bytes = mp_curl_budget_raw_available(&ctx->budget),
         .range_limit = p->opts->max_request_size,
         .batch_cap = ctx->budget.baseline <= (4 << 20) ? 8 << 20 : 32 << 20,
@@ -4681,11 +4683,12 @@ static void update_adaptation(struct priv *p)
         reset_phase(p, now);
     struct mp_curl_observation o = stream_observation(p, now);
     mp_curl_controller_tick(&p->controller, &o);
+    bool refill = p->controller.refill_ns == now;
     bool complete = p->control_phase && p->control_started_ns && p->ordered_pos >= p->control_end;
     bool ordinary = !p->control_phase && !p->startup && !p->transitioning &&
         p->phase_active_ns >= MP_TIME_S_TO_NS(1.5) && p->phase_completed >= p->selected_requests * 2;
     int selected = p->selected_requests;
-    if (complete || ordinary) {
+    if (!refill && (complete || ordinary)) {
         if (ctx->stream_id == p->stream_id && !o.blocked && !o.foreign) {
             // QUIC can keep making progress yet miss the playback deadline
             // by a wide margin. Drain once, then try TCP for this stream.
@@ -4756,7 +4759,11 @@ static void update_adaptation(struct priv *p)
         MP_INFO(p, "streaming requests: %d -> %d (reason %d)\n",
                 p->selected_requests, selected, p->last_reason);
         p->selected_requests = selected;
-        if (!start) {
+        if (refill) {
+            // No trial owns these bytes. Keep the existing transfers going
+            // and let the new slots join them on this same worker tick.
+            reset_phase(p, now);
+        } else if (!start) {
             p->generation++;
             p->transitioning = p->learning_active;
             reset_phase(p, now);

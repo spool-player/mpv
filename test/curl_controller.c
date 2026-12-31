@@ -672,8 +672,52 @@ static void slow_origin_on_near_path(void)
     assert(!c.experiment && c.reason == MP_CURL_REASON_BATCH);
 }
 
+static void refill_does_not_wait_for_another_batch(void)
+{
+    enum { DRAIN, REFUSED, FIXED, FULL, FOREIGN, BLOCKED, SLOW_CPU, GAP, PRELOAD, NO_SPACE };
+    for (int kind = DRAIN; kind <= NO_SPACE; kind++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(2);
+        o.max_requests = kind == REFUSED ? 2 : 8;
+        o.fixed_requests = kind == FIXED ? 2 : 0;
+        o.cache_target_reached = kind == FULL;
+        o.foreign = kind == FOREIGN;
+        o.blocked = kind == BLOCKED;
+        o.worker_cpu_available = kind == SLOW_CPU;
+        o.worker_cpu = .95;
+        o.reorder_growing = kind == GAP;
+        o.free_raw_bytes = kind == NO_SPACE ? 0 : 64 * MIB;
+        o.prefix_incomplete = true;
+        o.demand_bps = 96000000;
+        o.capacity = kind == PRELOAD ? 12100000 : 6000000;
+        o.ordered_ratio = 8 * o.capacity / o.demand_bps;
+        o.buffer_seconds = kind == PRELOAD ? 1 : 6;
+        for (int n = 0; n < 7; n++) {
+            o.now_ns += SECOND / 4;
+            o.buffer_seconds += (o.ordered_ratio - 1) / 4;
+            o.ordered_bytes += o.capacity / 4;
+            mp_curl_controller_tick(&c, &o);
+            if (c.target_requests > 2)
+                break;
+        }
+        if (kind == DRAIN || kind == PRELOAD) {
+            assert(c.target_requests >= 4 && c.target_requests <= 8);
+            assert(c.action == MP_CURL_RESTORE && !c.experiment);
+            int selected = c.target_requests;
+            o.requests = selected;
+            o.now_ns += SECOND / 4;
+            mp_curl_controller_tick(&c, &o);
+            assert(c.target_requests == selected);
+        } else {
+            assert(c.target_requests <= 2);
+        }
+    }
+}
+
+
 int main(void)
 {
+    refill_does_not_wait_for_another_batch();
     startup_uses_the_recurring_wait_and_window();
     startup_prefers_a_healthy_single_request();
     overlap_short_requests_after_a_fast_multiplexed_prefix();

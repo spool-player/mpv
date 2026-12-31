@@ -218,6 +218,57 @@ static void fixed_and_stall(void)
     assert(c.prefix_progress_ns == o.now_ns && c.action == MP_CURL_HOLD);
 }
 
+static void playback_cost(void)
+{
+    // A serial server delivers the same ordered prefix with or without
+    // concurrent requests. Sub-millisecond scatter in an uncovered phase
+    // must not veto the lower count for the next ten minutes.
+    struct mp_curl_controller serial = { 0 };
+    struct mp_curl_observation slow = observation(4);
+    slow.capacity = 793681;
+    slow.buffer_seconds = 0;
+    slow.ordered_ratio = slow.capacity / 10000000;
+    mp_curl_controller_decide(&serial, &slow);
+    assert(serial.experiment && serial.candidate == 2);
+    complete(&serial, &slow, 793681);
+    complete(&serial, &slow, 793413);
+    assert(complete(&serial, &slow, 793535) == 2);
+
+    // The last bytes arrive faster, but the first needed bytes would
+    // already have stopped playback. Both phases clear sustained demand.
+    struct mp_curl_controller late = { 0 };
+    struct mp_curl_observation short_buffer = observation(1);
+    short_buffer.buffer_seconds = .02;
+    mp_curl_controller_decide(&late, &short_buffer);
+    assert(late.experiment && late.candidate == 2);
+    complete(&late, &short_buffer, 12000000);
+    short_buffer.prefix_lag_seconds = .08;
+    complete(&late, &short_buffer, 20000000);
+    short_buffer.prefix_lag_seconds = 0;
+    assert(complete(&late, &short_buffer, 12000000) == 1);
+
+    // Both can feed the viewer. Do not buy a higher peak at the cost of
+    // another connection, or keep that connection just for the peak.
+    for (int n = 1; n <= 2; n++) {
+        struct mp_curl_controller c = { 0 };
+        struct mp_curl_observation o = observation(n);
+        o.buffer_seconds = 20;
+        o.capacity = n == 1 ? 14000000 : 24000000;
+        o.ordered_ratio = o.capacity / 10000000;
+        o.cache_target_reached = true;
+        o.explore = true;
+        mp_curl_controller_decide(&c, &o);
+        o.now_ns += 9 * SECOND;
+        mp_curl_controller_decide(&c, &o);
+        assert(c.experiment && c.candidate == 3 - n);
+        double baseline = o.capacity;
+        complete(&c, &o, baseline);
+        complete(&c, &o, n == 1 ? 24000000 : 14000000);
+        assert(complete(&c, &o, baseline) == 1);
+        assert(mp_curl_controller_best(&c, 2) == 1);
+    }
+}
+
 static void hysteresis(void)
 {
     struct mp_curl_controller c = { 0 };
@@ -257,6 +308,13 @@ static void hysteresis(void)
     c.state = MP_CURL_OBSERVE;
     c.action = MP_CURL_HOLD;
     c.last_trial_ns = 0;
+    // A single poor trial must not veto a count for an entire film. The
+    // aggregate delivery rate can be unchanged when a server limit lifts.
+    struct mp_curl_controller later = c;
+    struct mp_curl_observation steady = o;
+    steady.now_ns += 600 * SECOND;
+    mp_curl_controller_decide(&later, &steady);
+    assert(later.experiment && later.candidate == 1);
     o.capacity = 32000000;
     o.ordered_ratio = 3.2;
     o.now_ns += 31 * SECOND;
@@ -515,6 +573,7 @@ int main(void)
     acceptance_and_noise();
     constraints_and_invalidations();
     fixed_and_stall();
+    playback_cost();
     hysteresis();
     disturbed_exploration_runs_again();
     ample_buffer_may_shrink_during_a_trial();
@@ -526,7 +585,10 @@ int main(void)
     const double remote[4] = { 8000000, 16000000, 24000000, 30000000 };
     simulated_link(lan, 80000000, 1);
     simulated_link(capped, 80000000, 2);
-    simulated_link(remote, 160000000, 4);
+    // Three lanes deliver 192 Mbit/s. A fourth buys only peak speed at
+    // 160 Mbit/s, but is needed for a 208 Mbit/s film on the same server.
+    simulated_link(remote, 160000000, 3);
+    simulated_link(remote, 208000000, 4);
     puts("curl controller policy and A/B/A simulator passed");
     return 0;
 }

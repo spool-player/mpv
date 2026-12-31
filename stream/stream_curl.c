@@ -479,6 +479,7 @@ struct priv {
     int64_t phase_wall_ns, phase_poll_ns, phase_hol_ns, phase_ring_ns;
     uint64_t control_start, control_end;
     int64_t control_started_ns;
+    double control_lag;
     bool control_phase, phase_invalid;
     int phase_http;
     int64_t next_controller_ns;
@@ -3541,6 +3542,17 @@ static void publish_range(struct priv *p, struct range_desc *range, int64_t now,
         range->published = range->received;
     range->complete = range->received == range->end - range->start && (p->etag || finished);
     uint64_t ordered = advance_ordered(p);
+    if (ordered && p->control_started_ns && p->control_phase &&
+        p->ordered_pos > p->control_start && p->controller.trial_demand > 0)
+    {
+        // Immediately before this publication only the preceding prefix
+        // could feed playback. A late leading range can release a whole
+        // queue at once and look fast in the final average.
+        uint64_t before = MPMAX(p->ordered_pos - ordered, p->control_start);
+        double media = (before - p->control_start) / p->controller.trial_demand;
+        double elapsed = MP_TIME_NS_TO_S(now - p->control_started_ns);
+        p->control_lag = MPMAX(p->control_lag, elapsed - media);
+    }
     p->ctx->ordered_bytes += ordered;
     p->total_ordered += ordered;
     p->ctx->reorder_bytes += (int64_t)stream_reorder(p) - old_reorder;
@@ -4318,6 +4330,7 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
     o.rtt_ms = mp_curl_path_rtt_ms(o.rtt_ms, p->connect_rtt_ms, 0);
     if (p->control_phase) {
         o.phase_start = p->control_start;
+        o.prefix_lag_seconds = p->control_lag;
         o.phase_bytes = p->ordered_pos > p->control_start
             ? MPMIN(p->ordered_pos, p->control_end) - p->control_start : 0;
         // Capacity over the time requests were actually transferring: a
@@ -4639,6 +4652,7 @@ static void update_adaptation(struct priv *p)
             p->control_start = p->controller.phase_start;
             p->control_end = p->controller.phase_end;
             p->control_started_ns = 0;
+            p->control_lag = 0;
             p->segment_size = p->controller.trial_range_bytes;
             selected = p->controller.target_requests;
             p->generation++;

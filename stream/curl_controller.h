@@ -88,8 +88,10 @@ struct mp_curl_controller {
     int required_descriptors;
     double baseline_capacity, candidate_capacity, urgency, runway_seconds;
     double buffer_slope, last_buffer_seconds, trial_buffer_seconds;
-    double previous_capacity, phase_buffer_seconds, candidate_buffer_gain;
-    double baseline_buffer_slope, candidate_buffer_slope;
+    double previous_capacity, phase_buffer_seconds, trial_demand;
+    double baseline_cost, candidate_cost;
+    int preferred;
+    double preferred_demand;
     bool buffer_seen, experiment, consuming, recovery_adoption, trial_clock, baseline_comparable;
     struct mp_curl_profile active_profile, candidate_profile;
 };
@@ -98,7 +100,7 @@ struct mp_curl_observation {
     int requests, max_requests, fixed_requests;
     double capacity, ordered_ratio, demand_bps, buffer_seconds;
     double hol_ratio, worker_cpu, network_wait_ratio, storage_ratio;
-    double phase_seconds, rtt_ms, ttfb_ms;
+    double phase_seconds, prefix_lag_seconds, rtt_ms, ttfb_ms;
     bool slow_origin;
     bool worker_cpu_available, network_wait_available;
     bool foreign, blocked, paused, explore, seeking, eof, retrying, overlap;

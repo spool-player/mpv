@@ -54,6 +54,11 @@ static double confidence(const struct mp_curl_count_evidence *e, int64_t now)
 int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum)
 {
     maximum = bounded_count(maximum, 16);
+    if (c->preferred > 0 && c->preferred <= maximum) {
+        const struct mp_curl_count_evidence *e = &c->counts[c->preferred - 1];
+        if (confidence(e, c->last_now_ns) >= .125 && compatible_evidence(e, &c->active_profile))
+            return c->preferred;
+    }
     double best = 0;
     bool actual = false;
     for (int n = 0; n < maximum; n++) {
@@ -236,6 +241,9 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
         c->prefix_progress_ns = o->now_ns;
     }
     c->last_now_ns = o->now_ns;
+    if (c->preferred && (o->underrun || o->demand_bps < c->preferred_demand * .67 ||
+                         o->demand_bps > c->preferred_demand * 1.5))
+        c->preferred = 0;
     c->runway_seconds = INFINITY;
     c->urgency = 0;
     bool buffer = o->buffer_valid && isfinite(o->buffer_seconds) && o->buffer_seconds >= 0;
@@ -336,7 +344,7 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
 
 static bool rejected(const struct mp_curl_count_evidence *e, const struct mp_curl_observation *o)
 {
-    return e->rejected_ns
+    return e->rejected_ns && o->now_ns - e->rejected_ns < 600 * SECOND
         && (o->now_ns - e->rejected_ns < 30 * SECOND
             || (o->capacity > e->rejected_capacity * .67 && o->capacity < e->rejected_capacity * 1.5));
 }
@@ -460,6 +468,27 @@ static void phase(struct mp_curl_controller *c, int state, int requests)
     c->phase_end = c->phase_start + c->batch_bytes;
 }
 
+// Replay each equal-byte phase against the same starting reserve. The
+// largest hole in the ordered prefix and an observed buffer drain describe
+// the same shortfall. Count it once, including any sustained deficit over
+// the next eight seconds of playback. Charge only work visible to this worker.
+static double playback_cost(const struct mp_curl_controller *c, const struct mp_curl_observation *o)
+{
+    double media = c->trial_demand > 0 ? o->phase_bytes / c->trial_demand : 0;
+    double lag = o->prefix_lag_seconds;
+    if (o->buffer_valid && o->consumer_wanted)
+        lag = fmax(lag, c->phase_buffer_seconds - o->buffer_seconds);
+    if (media > 0)
+        lag = fmax(lag, ample_buffer_seconds * (1 - media / o->phase_seconds));
+    double wait = fmax(0, lag - c->trial_buffer_seconds);
+    double cpu = o->worker_cpu_available ? clamp(o->worker_cpu, 0, 1) : 0;
+    double memory = o->requests * (double)o->profile.range_bytes / MIB;
+    double sockets = fmax(0, o->profile.connections - 1);
+    double gets = (double)o->phase_bytes / c->trial_range_bytes;
+    return (wait > 0 ? 3 + 2 * wait : 0) + .0002 * gets
+        + o->phase_seconds * (.02 * cpu + .0001 * memory + .001 * sockets);
+}
+
 int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl_observation *o)
 {
     int selected = bounded_count(o->requests, o->max_requests);
@@ -507,10 +536,11 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
             return c->target_requests;
         }
         double capacity = o->phase_bytes / o->phase_seconds;
+        double cost = playback_cost(c, o);
+        c->phase_buffer_seconds = o->buffer_seconds;
         if (c->state == MP_CURL_BASELINE_BEFORE) {
             c->baseline_capacity = capacity;
-            c->baseline_buffer_slope = (o->buffer_seconds - c->phase_buffer_seconds) / o->phase_seconds;
-            c->phase_buffer_seconds = o->buffer_seconds;
+            c->baseline_cost = cost;
             c->phase_start = c->phase_end;
             phase(c, MP_CURL_CANDIDATE, c->candidate);
             return c->candidate;
@@ -518,9 +548,7 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         if (c->state == MP_CURL_CANDIDATE) {
             c->candidate_capacity = capacity;
             c->candidate_profile = o->profile;
-            c->candidate_buffer_gain = o->buffer_seconds - c->phase_buffer_seconds;
-            c->candidate_buffer_slope = c->candidate_buffer_gain / o->phase_seconds;
-            c->phase_buffer_seconds = o->buffer_seconds;
+            c->candidate_cost = cost;
             c->phase_start = c->phase_end;
             phase(c, MP_CURL_BASELINE_AFTER, c->baseline);
             return c->baseline;
@@ -539,30 +567,21 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         double spread = reference > 0 ? fabs(c->baseline_capacity - capacity) / reference : INFINITY;
         if (!c->baseline_comparable)
             spread = reference > 0 ? 0 : INFINITY;
-        double margin = fmax(.15, 2 * spread);
         bool fewer = c->candidate < c->baseline;
-        bool adequate = o->demand_bps > 0 && c->candidate_capacity >= demand_headroom * o->demand_bps / 8;
-        double after_slope = (o->buffer_seconds - c->phase_buffer_seconds) / o->phase_seconds;
-        // When even the best path cannot yet satisfy demand, a measured
-        // reduction of the buffer deficit is useful recovery. Do not reject
-        // every upward step just because several steps are needed to catch up.
-        bool deficit_improved = c->candidate_capacity > reference * (1 + margin)
-            && c->candidate_buffer_slope > (c->baseline_buffer_slope + after_slope) / 2 + .01;
-        // Fewer requests at no loss of capacity cannot have cost the consumer
-        // anything, whatever an already empty buffer did meanwhile.
-        bool recovered = !c->consuming || !o->consumer_wanted || c->trial_buffer_seconds >= 8
-            || c->candidate_buffer_gain > 0 || deficit_improved
-            || (fewer && c->candidate_capacity >= reference * .95);
-        // Fewer requests are cheaper for both ends. They are kept when they
-        // still carry the media with headroom, or, short of that, when they
-        // lose no more than noise without dropping below playback demand.
-        double demand = o->demand_bps / 8;
-        bool crosses_demand = fewer && reference >= demand && c->candidate_capacity < demand;
-        bool accepted = spread <= .15 && recovered && !crosses_demand
-            && (c->candidate_capacity >= reference * (1 + margin)
-                || (fewer && (adequate || c->candidate_capacity >= reference * .95)));
+        double baseline = c->baseline_comparable ? (c->baseline_cost + cost) / 2 : cost;
+        double noise = c->baseline_comparable ? fabs(c->baseline_cost - cost) : 0;
+        // When neither keeps up, the buffer is sampled only every 250 ms.
+        // Do not multiply scheduling jitter into a decisive stop difference.
+        if (baseline >= 3 && c->candidate_cost >= 3)
+            noise = fmax(noise, .25);
+        bool sustainable = c->candidate_capacity >= c->trial_demand;
+        bool rescue = reference < c->trial_demand && sustainable && c->candidate_cost < 3;
+        // Never trade sustained playback for a cheaper phase. Within
+        // measurement noise prefer the smaller request count.
+        bool accepted = rescue || ((sustainable || reference < c->trial_demand) &&
+            (c->candidate_cost < baseline - noise || (fewer && c->candidate_cost <= baseline + noise)));
         int candidate = c->candidate;
-        if (spread > .15) {
+        if (spread > .15 || (c->baseline_comparable && (c->baseline_cost >= 3) != (cost >= 3))) {
             bool starves = starves_consumer(c);
             retire(c, MP_CURL_REASON_INCONCLUSIVE);
             if (starves) {
@@ -581,8 +600,10 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
             trial.profile = c->candidate_profile;
             trial.capacity = c->candidate_capacity;
             record(c, &trial);
-            // The count that lost is not tried again until the path changes:
-            // a rejected candidate, or the count a downshift moved away from.
+            c->preferred = c->target_requests;
+            c->preferred_demand = c->trial_demand * 8;
+            // Back off the losing count until the path changes or the
+            // evidence ages out, including a count we just moved away from.
             // A downshift also rules out the counts it skipped.
             int first = accepted ? (fewer ? candidate + 1 : 0) : candidate;
             int last = accepted ? (fewer ? c->baseline : 0) : candidate;
@@ -686,7 +707,7 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
     c->phase_start = o->next_offset;
     c->trial_buffer_seconds = o->buffer_seconds;
     c->phase_buffer_seconds = o->buffer_seconds;
-    c->candidate_buffer_gain = 0;
+    c->trial_demand = isfinite(o->demand_bps) ? fmax(0, o->demand_bps / 8) : 0;
     // Twice the expected time of three batches. A trial while playback waits
     // already has nothing buffered to protect, so a slow path gets longer.
     // The ranges already in flight ahead of the trial count as well: its

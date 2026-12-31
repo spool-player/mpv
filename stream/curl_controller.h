@@ -119,6 +119,7 @@ struct mp_curl_startup_input {
     double rtt_ms;
     double ttfb_ms;
     uint64_t receive_window_bytes;
+    uint64_t multiplex_range_bytes;
     int64_t now_ns;
     int64_t startup_age_ns;
     int64_t prefix_wait_ns;

@@ -497,6 +497,30 @@ static void simulated_link(const double rates[4], double demand, int expected)
     assert(last_changes <= 2);
 }
 
+static void overlap_short_requests_after_a_fast_multiplexed_prefix(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_startup_input in = {
+        .max_requests = 8, .demand_bps = 96000000, .rtt_ms = 1, .ttfb_ms = 7,
+        .startup_age_ns = SECOND / 50,
+    };
+    assert(mp_curl_controller_startup_requests(&c, &in) == 1);
+    in.multiplex_range_bytes = 256 << 10;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 4);
+    in.max_requests = 2;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 2);
+    in.fixed_requests = 1;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 1);
+    in.fixed_requests = 0;
+    in.max_requests = 8;
+    in.demand_bps = 2000000;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 1);
+    in.demand_bps = 12000000;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 2);
+    in.rtt_ms = 35;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 1);
+}
+
 static void startup_prefers_a_healthy_single_request(void)
 {
     struct mp_curl_controller c = { 0 };
@@ -628,6 +652,7 @@ static void slow_origin_on_near_path(void)
 int main(void)
 {
     startup_prefers_a_healthy_single_request();
+    overlap_short_requests_after_a_fast_multiplexed_prefix();
     saved_winner_is_only_a_first_guess();
     acceptance_and_noise();
     trial_size_lasts_only_if_the_candidate_wins();

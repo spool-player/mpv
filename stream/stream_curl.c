@@ -4982,6 +4982,15 @@ static void fill_dynamic(struct priv *p)
         double measured_rtt_ms = mp_curl_path_rtt_ms(tcp_rtt_ms, p->connect_rtt_ms, 0);
         double eff_rtt_ms = mp_curl_path_rtt_ms(measured_rtt_ms, 0, p->ttfb_ms);
         uint64_t est_wnd = rcv_wnd > 0 ? rcv_wnd : (eff_rtt_ms >= 50 ? (256ULL << 10) : 0);
+        const struct curl_handle_ref *probe = &p->primary_ref;
+        int64_t wait = probe->first_byte_ns - probe->started_ns;
+        int64_t body = probe->last_progress_ns - probe->first_byte_ns;
+        // Overlap only after a useful response whose wait exceeded its
+        // payload time. H2 can do this on the already established socket.
+        bool overlap = p->primary_done && probe->http_version == 20 && !probe->blocked &&
+                       measured_rtt_ms > 0 && measured_rtt_ms < 35 && wait > 0 &&
+                       body >= 0 && body < wait && probe->received &&
+                       probe->received >= p->ctx->media_bitrate / 8.0 * MP_TIME_NS_TO_S(body);
         struct mp_curl_startup_input sin = {
             .max_requests = p->lane_limit,
             .fixed_requests = p->opts->fixed_requests,
@@ -4989,12 +4998,16 @@ static void fill_dynamic(struct priv *p)
             .rtt_ms = measured_rtt_ms,
             .ttfb_ms = p->ttfb_ms,
             .receive_window_bytes = est_wnd,
+            .multiplex_range_bytes = overlap ? probe->received : 0,
             .now_ns = now,
             .startup_age_ns = now - p->startup_ns,
             .prefix_wait_ns = now - progress_ns,
             .seeking = p->ctx->playback_seeking,
         };
         p->selected_requests = mp_curl_controller_startup_requests(&p->controller, &sin);
+        if (overlap && p->next_schedule == p->primary_end && p->selected_requests > 1 &&
+            !p->controller.preferred && p->ctx->media_bitrate > 0)
+            p->segment_size = MPMAX(p->segment_size, initial_range_size(p, 1));
         p->urgency = 1;
         if (p->ctx->stream_id == p->stream_id)
             p->ctx->selected_requests = p->selected_requests;

@@ -169,6 +169,13 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
     }
 
     int desired = best;
+    // A fast multiplexed prefix has already paid for the connection. Cover
+    // the rest of the half-second startup target without waiting for timers.
+    if (rtt_ms > 0 && rtt_ms < 35 && in->multiplex_range_bytes) {
+        double suffixes = ceil(demand_bps / 16 / in->multiplex_range_bytes) - 1;
+        if (desired < 4 && suffixes > desired)
+            desired = (int)fmin(4, suffixes);
+    }
     if (physics > desired)
         desired = physics;
     if (ladder > desired)

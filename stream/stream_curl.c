@@ -553,6 +553,7 @@ struct priv {
     bool dynamic_started;
     void (*deferred)(struct priv *p); // outside callbacks, before the next dispatch
     bool dynamic_supported;
+    bool parallel_refused, cancelled_peer;
     bool long_request;
     bool slow_origin;
     bool checked_history;
@@ -1680,7 +1681,9 @@ static void seek_stream(void *arg)
     struct priv *p = seek->p;
     // Changing the requested byte cancels backoff, not an ongoing
     // outage. The first successful read at the new offset ends it.
-    int64_t deadline = p->retry.pending ? p->retry.deadline_ns : 0;
+    int64_t deadline = mp_curl_seek_deadline(learning_time(p->ctx, mp_time_ns()),
+                                             p->retry.deadline_ns, p->retry.pending);
+    p->cancelled_peer = p->parallel_refused && p->primary_ref.pool;
     stop_stream(p, true);
     mp_mutex_lock(&p->mtx);
     p->head = p->tail = p->count = 0;
@@ -2479,11 +2482,14 @@ static MP_THREAD_VOID curl_thread(void *arg)
             {
                 // Opening is a blocking read too. A speculative range cannot
                 // spend the viewer's budget while earlier bytes still play.
-                int64_t clock = learning_time(ctx, service_now);
-                if (!p->retry.deadline_ns && !ctx->playback_paused) {
+                bool opening = !p->probed && !p->nested;
+                int64_t clock = opening ? service_now : learning_time(ctx, service_now);
+                if (opening && !p->retry.deadline_ns) {
+                    p->retry.deadline_ns = clock + MP_TIME_S_TO_NS(5);
+                } else if (!p->retry.deadline_ns && !ctx->playback_paused) {
                     mp_mutex_lock(&p->mtx);
                     if (!p->probed || (p->consumer_waiting && !stream_readable(p)))
-                        p->retry.deadline_ns = clock + MP_TIME_S_TO_NS(15);
+                        p->retry.deadline_ns = mp_curl_read_deadline(clock, ctx->buffer_seconds);
                     mp_mutex_unlock(&p->mtx);
                 }
                 if (p->retry.deadline_ns && clock >= p->retry.deadline_ns) {
@@ -2497,7 +2503,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
                             start_request(p);
                         p->next_service_ns = 0;
                     }
-                    if (p->retry.deadline_ns && !ctx->playback_paused)
+                    if (p->retry.deadline_ns && (opening || !ctx->playback_paused))
                         next_retry = MPMIN(next_retry, service_now + (p->retry.deadline_ns - clock));
                     if (p->retry.resume_ns)
                         next_retry = MPMIN(next_retry, p->retry.resume_ns);
@@ -3846,6 +3852,9 @@ static void finalize_probe(struct priv *p)
                p->content_size, p->seekable, ctype ? ctype : "-");
     }
 
+    // Opening uses wall time. Reads use the pause-adjusted playback clock.
+    if (!p->nested)
+        p->retry.deadline_ns = 0;
     mp_mutex_lock(&p->mtx);
     p->probed = true;
     mp_cond_broadcast(&p->cond);
@@ -3874,9 +3883,6 @@ static void probe_http(struct priv *p, struct bstr line)
     curl_easy_getinfo(p->curl, CURLINFO_RESPONSE_CODE, &resp);
     if (resp < 200 || (resp >= 300 && resp < 400))
         return;
-
-    if (resp == 404 || resp == 410)
-        atomic_store(&p->global->http_missing, true);
 
     // The first range of an empty file is not satisfiable. Its body is
     // dropped and on_done() ends the stream.
@@ -4037,6 +4043,7 @@ static void validate_http_response(struct priv *p, struct bstr line)
                    " rejected (HTTP %ld)\n",
                 p->request_start, p->primary_end - 1, resp);
     }
+    p->cancelled_peer = false;
     p->response_ok = valid;
     if (valid && resp == 206 && p->dynamic_supported && !p->dynamic_started) {
         // A seek request can be capped below its requested end. Schedule
@@ -4178,6 +4185,7 @@ static bool is_recoverable_error(CURLcode code)
     case CURLE_GOT_NOTHING:
     case CURLE_COULDNT_CONNECT:
     case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_SSL_CONNECT_ERROR:
     case CURLE_HTTP2:
     case CURLE_HTTP2_STREAM:
     case CURLE_HTTP3:
@@ -5371,6 +5379,10 @@ static void fallback_dynamic(struct priv *p)
     bool resume_primary =
         p->primary_done &&
         !atomic_load_explicit(&p->aborted, memory_order_relaxed);
+    if (resume_primary && p->parallel_refused) {
+        for (int n = 0; n < p->num_requests; n++)
+            p->cancelled_peer |= p->requests[n].ref.pool != NULL;
+    }
     stop_dynamic(p);
     // Unread queue bytes are dropped and fetched again by one request from
     // the first byte the consumer has not taken; the ring holds only bytes
@@ -5422,19 +5434,36 @@ static bool retry_transfer(struct priv *p, CURL *curl, struct range_desc *range,
 {
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    if (expired_link(status)) {
+    // On a one-request server the first GET after cancellation can race
+    // the old socket closing. Back off once before treating it as a refusal
+    // of the single request. A successful response clears the flag too.
+    bool overlap = !range && p->cancelled_peer && expired_link(status);
+    if (overlap)
+        p->cancelled_peer = false;
+    if (expired_link(status) && !overlap) {
+        // Some origins refuse concurrent requests even with a valid link.
+        // Only the subsequent single request can establish expiry.
+        if (range) {
+            p->parallel_refused = true;
+            p->deferred = fallback_dynamic;
+            return true;
+        }
         long followed = 0;
         curl_easy_getinfo(curl, CURLINFO_REDIRECT_COUNT, &followed);
         if ((p->redirects || followed) && !p->refreshing) {
             p->deferred = refresh_link;
         } else {
+            // Only a terminal opening refusal proves the replacement is
+            // missing. A range or an expired redirect can still recover.
+            if (!p->probed && !p->nested && (status == 404 || status == 410))
+                atomic_store(&p->global->http_missing, true);
             MP_ERR(p, "HTTP %ld, access denied\n", status);
             request_failed(p, MPV_ERROR_LOADING_FAILED);
         }
         return true;
     }
     int *attempts = range ? &range->retry_count : &p->retry_count;
-    if (!server_busy(status)) {
+    if (!server_busy(status) && !overlap) {
         if (!is_recoverable_error(code) || *attempts >= p->opts->max_retries)
             return false;
         // A live body cannot resume at a byte offset. A segment open
@@ -5458,8 +5487,10 @@ static bool retry_transfer(struct priv *p, CURL *curl, struct range_desc *range,
     curl_easy_getinfo(curl, CURLINFO_RETRY_AFTER, &after);
     if (!p->retry.pending)
         p->retry.deadline_ns = 0;
-    int64_t left = p->retry.deadline_ns ? p->retry.deadline_ns - learning_time(p->ctx, now)
-                                        : MP_TIME_S_TO_NS(15);
+    bool opening = !p->probed && !p->nested;
+    int64_t clock = opening ? now : learning_time(p->ctx, now);
+    int64_t left = p->retry.deadline_ns ? p->retry.deadline_ns - clock
+                                        : MP_TIME_S_TO_NS(opening ? 5 : 15);
     if (after > 0)
         delay = MP_TIME_S_TO_NS(after > MP_TIME_NS_TO_S(left) ? MPMIN(4, after) : after);
     bool *pending = range ? &range->retry_pending : &p->retry.primary;
@@ -6084,6 +6115,24 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     mp_assert(p->scheme);
     p->content_size = -1;
     p->icy = mp_icy_new(p);
+    if (args->special_arg) {
+        const struct curl_open_args *oa = args->special_arg;
+        // Every nested open (including crypto+http) starts a new primary
+        // request. Scope its credentials to the URL the caller supplied,
+        // never the effective URL of a redirected playlist. Keep the
+        // stripped options for retries, link refreshes and range handles.
+        char origin[512];
+        const char *root = oa->reader->filename;
+        if (!root || !canonical_origin(root, origin, sizeof(origin)) ||
+            strcmp(origin, p->origin))
+        {
+            p->net_opts = talloc_dup(p, p->net_opts);
+            p->net_opts->http_header_fields = NULL;
+            p->net_opts->referrer = NULL;
+            p->net_opts->tls_cert_file = p->net_opts->tls_key_file = NULL;
+            p->net_opts->cookies_enabled = false;
+        }
+    }
     // Opening a cookie file can itself use stream I/O. Keep it off the
     // worker that would have to serve that I/O.
     const char *file = p->net_opts->cookies_file;

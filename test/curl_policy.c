@@ -143,6 +143,14 @@ static void h3_adoption(void)
 
 int main(void)
 {
+    // A blocked read-ahead thread need not mean playback has stalled.
+    assert(mp_curl_read_deadline(SECOND, 90) == 0);
+    assert(mp_curl_read_deadline(SECOND, .25) == 16 * SECOND);
+    assert(mp_curl_seek_deadline(SECOND, 2 * SECOND, true) == 2 * SECOND);
+    assert(mp_curl_seek_deadline(SECOND, 2 * SECOND, false) == 0);
+    assert(mp_curl_seek_deadline(SECOND, SECOND, true) == 0);
+    assert(mp_curl_seek_deadline(SECOND, SECOND - 1, true) == 0);
+
     // A near HTTPS origin can take 226 ms to answer without being TCP-bound.
     assert(mp_curl_slow_response_on_near_path(1, 226));
     assert(!mp_curl_use_multiple_tcp_connections(4, 1, 65000000, 256 << 10, false));

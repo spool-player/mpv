@@ -139,6 +139,14 @@ def run(args):
         until(lambda: player.get("demuxer-cache-state")["fw-bytes"] > 10 << 20, "larger promoted cache")
         a, b = b, a
 
+        for status in (404, 410):
+            b.reject = lambda path, start: (status, None)
+            player.command("prepare-file", b.url, 10)
+            until(lambda: player.get("prepared-state")["failed"], f"HTTP {status}")
+            player.command("discard-prepared")
+            assert player.get("path") == a.url
+        b.reject = None
+
         player.command("prepare-file", "/missing/quality-fixture", 10)
         until(lambda: player.get("prepared-state")["failed"], "open failure")
         player.command("discard-prepared")

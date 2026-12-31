@@ -387,6 +387,7 @@ class Origin:
         self.lock = threading.Lock()
         self.disk = threading.Lock()
         self.next_shared = 0
+        self.playlists = {}
         self.requests: list[tuple[int, int]] = []
         self.if_ranges: list[str | None] = []
         self.faulted = False
@@ -444,6 +445,14 @@ class Origin:
                     self.send_header("Location", location)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
+                    return
+                if self.path in origin.playlists:
+                    data = origin.playlists[self.path]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
                     return
                 match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
                 start = int(match[1]) if match else 0
@@ -917,6 +926,32 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(metrics["selected-requests"], 2)
             self.assertGreaterEqual(metrics["consumer-delivered-bytes"], len(origin.payload))
 
+    def test_refused_parallel_range_falls_back_before_refresh(self):
+        # WAV probing also seeks while a request is active. A strict server
+        # can still count the cancelled request when that seek reaches it.
+        for redirect, wav in ((False, False), (True, False), (False, True), (True, True)):
+            options = {} if wav else {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+            with self.subTest(redirect=redirect, wav=wav), Origin(size=4096) as entry, \
+                    Origin(size=24 * 192000, latency=.01, per_lane=4 << 20) as media, \
+                    contextlib.closing(Player(LIBRARY, **options, **{"curl-fixed-requests": "2",
+                        "http-header-fields": "X-Fixture-Token: secret"})) as player:
+                if not wav:
+                    media.payload = media.pcm
+                entry.redirects["/fixture.wav"] = media.url
+                refused = []
+
+                def reject(path, start):
+                    if media.active:
+                        refused.append(start)
+                        return 403, None
+
+                media.reject = reject
+                result = player.play(entry.url if redirect else media.url, timeout=15)
+                self.assertTrue(refused)
+                self.assertEqual(len(entry.tokens), int(redirect))
+                self.assertEqual(result["metrics"]["selected-requests"], 1)
+                self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
+
     def test_busy_lanes_recover_one_at_a_time(self):
         with Origin(size=12 << 20, latency=.04, per_lane=2 << 20) as origin, \
                 contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",
@@ -1022,8 +1057,9 @@ class CurlTransport(unittest.TestCase):
             started = time.monotonic()
             with self.assertRaisesRegex(AssertionError, "before file-loaded: error=-21"):
                 player.play(origin.url, timeout=20)
-            self.assertGreaterEqual(time.monotonic() - started, 14.9)
-            self.assertEqual(len(origin.tokens), 4)
+            self.assertGreaterEqual(time.monotonic() - started, 4.9)
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertEqual(len(origin.tokens), 2)
 
     def test_seek_stop_and_quit_interrupt_retry_after(self):
         for command in ("seek", "stop", "quit"):
@@ -1929,6 +1965,21 @@ class CurlTransport(unittest.TestCase):
                 playing.close()
                 parked.close()
 
+    def test_broken_handshake_is_network_but_bad_certificate_is_not(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            make_certificate(tls)
+            # Plain HTTP on a TLS port fails the handshake before a certificate.
+            for certificate in (False, True):
+                with self.subTest(certificate=certificate), \
+                        Origin(size=4096, tls=tls if certificate else None) as origin, \
+                        contextlib.closing(Player(LIBRARY, **{"tls-verify": "yes"})) as player:
+                    error = -13 if certificate else -21
+                    with self.assertRaisesRegex(AssertionError, f"before file-loaded: error={error}"):
+                        player.play(origin.url.replace("http:", "https:"), timeout=8)
+
     def test_cores_share_tls_sessions(self):
         # Every playback starts a new core. A second core must resume the
         # first core's TLS session instead of a full handshake, while each
@@ -2058,6 +2109,30 @@ class CurlTransport(unittest.TestCase):
             finally:
                 player.close()
         self.assertEqual(set(entry.tokens), {("redirect", "secret"), ("media", "secret")})
+
+    def test_nested_hls_credentials_belong_to_the_original_origin(self):
+        for redirect in (False, True):
+            with self.subTest(redirect=redirect), Origin(size=4096) as entry, \
+                    Origin(size=4096) as media, contextlib.closing(Player(LIBRARY, **{
+                        "http-header-fields": "X-Fixture-Token: secret",
+                        "referrer": entry.url})) as player:
+                root = "/master.m3u8"
+                url = entry.url.replace("/fixture.wav", root)
+                if redirect:
+                    entry.redirects[root] = media.url.replace("/fixture.wav", root)
+                server = media if redirect else entry
+                server.playlists[root] = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nlist.m3u8\n"
+                server.playlists["/list.m3u8"] = (b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
+                    b"#EXTINF:1,\npart.aac\n#EXT-X-ENDLIST\n")
+                # One second of silent AAC-LC in ADTS frames.
+                server.payload = bytes.fromhex("fff14c8001bffc211004608c1c") * 47
+                player.play(url, timeout=8)
+                self.assertTrue(server.requests)
+                self.assertGreaterEqual(len(server.tokens), 3)
+                self.assertEqual(set(server.tokens), {("media", None if redirect else "secret")})
+                self.assertEqual(set(server.referrers), {None if redirect else entry.url})
+                if redirect:
+                    self.assertEqual(entry.tokens, [("redirect", "secret")])
 
     def test_expired_redirect_refreshes_without_credentials(self):
         for status in (401, 403, 404, 410):

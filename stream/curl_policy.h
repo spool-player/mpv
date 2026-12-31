@@ -12,6 +12,10 @@
 #define MP_CURL_RMEM_FACTOR 1ULL
 #endif
 
+// Deadlines use the playback clock, which excludes user pauses.
+int64_t mp_curl_read_deadline(int64_t now, double buffer_seconds);
+int64_t mp_curl_seek_deadline(int64_t now, int64_t deadline, bool pending);
+
 // All rates below are bits/s except explicitly named byte rates. CPU is a
 // fraction of one worker core. No function opens sockets or changes policy.
 struct mp_curl_policy_decision {

@@ -5,6 +5,17 @@
 #define MIB UINT64_C(1048576)
 #define SECOND INT64_C(1000000000)
 
+int64_t mp_curl_read_deadline(int64_t now, double buffer_seconds)
+{
+    // Start only in the last second of playable media.
+    return buffer_seconds <= 1 ? now + 15 * SECOND : 0;
+}
+
+int64_t mp_curl_seek_deadline(int64_t now, int64_t deadline, bool pending)
+{
+    return pending && deadline > now ? deadline : 0;
+}
+
 static bool positive(double value)
 {
     return isfinite(value) && value > 0;

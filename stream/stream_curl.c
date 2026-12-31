@@ -555,6 +555,7 @@ struct priv {
     bool dynamic_supported;
     bool long_request;
     bool slow_origin;
+    bool checked_history;
     bool primary_done;
     int selected_requests;
     int64_t stream_id;
@@ -2876,6 +2877,10 @@ static void read_metrics(void *arg)
             metrics->samples[metrics->num_samples++] = (struct mp_curl_sample){
                 .requests = n + 1, .http_version = e->profile.http_version,
                 .range_bytes = e->profile.range_bytes, .ordered_bps = e->capacity,
+                .demand_bps = e->demand_bps,
+                .winner = p->controller.preferred == n + 1 && e->demand_bps > 0 &&
+                          e->capacity >= e->demand_bps / 8 && !p->opts->fixed_requests &&
+                          (e->profile.http_version == 11 || e->profile.connections == 1),
                 .ttfb_ms = p->ttfb_ms, .updated_ms = e->updated_ms,
                 .source = 2, .samples = e->playback_samples,
             };
@@ -3768,28 +3773,48 @@ static void restore_samples(struct priv *p)
 {
     const struct mp_curl_control *policy = &p->ctx->configured;
     int version = p->primary_ref.http_version;
-    if (!policy->num_samples || !matches_primary_origin(p) || version == 30)
+    if (p->checked_history || !policy->num_samples || !matches_primary_origin(p) || version == 30)
         return;
+    // A seek must not resurrect a hint contradicted by this playback.
+    p->checked_history = true;
     p->controller.active_profile = (struct mp_curl_profile){
         .http_version = version, .http_mode = p->http_mode,
         .connections = 1, .range_bytes = p->segment_size,
     };
     int64_t wall_ms = (int64_t)time(NULL) * 1000;
+    int64_t newest = 0;
+    double demand = p->ctx->media_bitrate;
     for (int n = 0; n < policy->num_samples; n++) {
         const struct mp_curl_sample *sample = &policy->samples[n];
         if (sample->requests < 1 || sample->requests > policy->max_requests
-            || sample->updated_ms > wall_ms + 60000 || wall_ms - sample->updated_ms > INT64_C(2592000000)
+            || sample->updated_ms > wall_ms + 5000 || wall_ms - sample->updated_ms > INT64_C(604800000)
             || (sample->http_version && sample->http_version != version)
             || sample->range_bytes > p->opts->max_request_size)
             continue;
-        // size_ranges can grow to a saved profile. Keep the original size
-        // so the controller compares lane counts only once they match.
+        if (sample->source == 2) {
+            if (!sample->winner || sample->updated_ms <= newest || demand <= 0 ||
+                demand < sample->demand_bps * .67 || demand > sample->demand_bps * 1.5 ||
+                sample->ordered_bps < demand / 8 || p->opts->fixed_requests)
+                continue;
+            uint64_t budget = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
+            if (sample->range_bytes > budget / (2 * sample->requests))
+                continue;
+            newest = sample->updated_ms;
+            if (p->controller.preferred)
+                p->controller.counts[p->controller.preferred - 1] = (struct mp_curl_count_evidence){0};
+            p->controller.preferred = sample->requests;
+            p->controller.preferred_demand = sample->demand_bps;
+            p->controller.active_profile.range_bytes = p->segment_size = sample->range_bytes;
+        }
         struct mp_curl_count_evidence *e = &p->controller.counts[sample->requests - 1];
         if (e->source > sample->source || (e->source == sample->source && e->updated_ms >= sample->updated_ms))
             continue;
         e->capacity = sample->ordered_bps;
         e->samples = 1;
-        e->sampled_ns = mp_time_ns() - MP_TIME_MS_TO_NS(wall_ms - sample->updated_ms);
+        // A prior is a single initial guess. Only an actual completed
+        // observation can increase playback_samples or refresh the store.
+        e->sampled_ns = mp_time_ns();
+        e->demand_bps = sample->demand_bps;
         e->updated_ms = sample->updated_ms;
         e->source = sample->source;
         e->profile = p->controller.active_profile;

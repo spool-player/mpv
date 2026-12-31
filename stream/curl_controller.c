@@ -110,6 +110,13 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
         int64_t sample_now = in->now_ns > 0 ? in->now_ns : c->last_now_ns;
         double grace_ns = clamp(fmax(4 * pace_ms, in->ttfb_ms + 2 * pace_ms),
                                 250, 1000) * (SECOND / 1000);
+        if (c->preferred > 0 && c->preferred <= maximum && in->prefix_wait_ns < grace_ns &&
+            demand_bps >= c->preferred_demand * .67 && demand_bps <= c->preferred_demand * 1.5)
+        {
+            const struct mp_curl_count_evidence *winner = &c->counts[c->preferred - 1];
+            if (confidence(winner, sample_now) >= .125 && compatible_evidence(winner, &c->active_profile))
+                return c->preferred;
+        }
         if (in->prefix_wait_ns < grace_ns
             && confidence(single, sample_now) >= .125
             && compatible_evidence(single, &c->active_profile)
@@ -242,8 +249,12 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
     }
     c->last_now_ns = o->now_ns;
     if (c->preferred && (o->underrun || o->demand_bps < c->preferred_demand * .67 ||
-                         o->demand_bps > c->preferred_demand * 1.5))
+                         o->demand_bps > c->preferred_demand * 1.5)) {
+        struct mp_curl_count_evidence *e = &c->counts[c->preferred - 1];
+        if (!e->playback_samples)
+            *e = (struct mp_curl_count_evidence){0};
         c->preferred = 0;
+    }
     c->runway_seconds = INFINITY;
     c->urgency = 0;
     bool buffer = o->buffer_valid && isfinite(o->buffer_seconds) && o->buffer_seconds >= 0;
@@ -352,10 +363,14 @@ static bool rejected(const struct mp_curl_count_evidence *e, const struct mp_cur
 static void record(struct mp_curl_controller *c, const struct mp_curl_observation *o)
 {
     struct mp_curl_count_evidence *e = &c->counts[o->requests - 1];
+    if (c->preferred == o->requests &&
+        (!same_shape(&e->profile, &o->profile) || o->capacity < o->demand_bps / 8))
+        c->preferred = 0;
     if (!same_shape(&e->profile, &o->profile))
         memset(e, 0, sizeof(*e));
     e->capacity = e->playback_samples ? e->capacity * .75 + o->capacity * .25 : o->capacity;
     e->sampled_ns = o->now_ns;
+    e->demand_bps = o->demand_bps;
     e->updated_ms = o->wall_ms;
     e->source = 2;
     e->profile = o->profile;

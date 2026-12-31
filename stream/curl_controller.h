@@ -62,7 +62,7 @@ struct mp_curl_profile {
     uint64_t range_bytes, udp_receive_bytes;
 };
 struct mp_curl_count_evidence {
-    double capacity;
+    double capacity, demand_bps;
     int64_t sampled_ns, rejected_ns, updated_ms;
     double rejected_capacity;
     unsigned samples, playback_samples;

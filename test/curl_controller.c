@@ -533,6 +533,37 @@ static void startup_prefers_a_healthy_single_request(void)
     assert(mp_curl_controller_startup_requests(&c, &base) == 4);
 }
 
+static void saved_winner_is_only_a_first_guess(void)
+{
+    struct mp_curl_observation o = observation(2);
+    struct mp_curl_controller c = {
+        .preferred = 2,
+        .preferred_demand = o.demand_bps,
+        .active_profile = o.profile,
+    };
+    c.counts[1] = (struct mp_curl_count_evidence){
+        .samples = 1, .profile = o.profile, .capacity = 12000000,
+        .demand_bps = o.demand_bps, .source = 2,
+    };
+    struct mp_curl_startup_input in = {
+        .max_requests = 4, .demand_bps = o.demand_bps, .startup_age_ns = SECOND,
+    };
+    assert(mp_curl_controller_startup_requests(&c, &in) == 2);
+    struct mp_curl_controller missed = c;
+    o.underrun = true;
+    mp_curl_controller_tick(&missed, &o);
+    assert(!missed.preferred && mp_curl_controller_best(&missed, 4) == 1);
+    o.underrun = false;
+    o.foreign = true;
+    mp_curl_controller_decide(&c, &o);
+    assert(c.preferred == 2);
+    o.foreign = false;
+    o.now_ns += SECOND;
+    mp_curl_controller_decide(&c, &o);
+    assert(!c.preferred && c.counts[1].capacity == o.capacity);
+    assert(mp_curl_controller_startup_requests(&c, &in) == 4);
+}
+
 static void trial_range_amortizes_high_rtt_demand(void)
 {
     struct mp_curl_controller c = { 0 };
@@ -597,6 +628,7 @@ static void slow_origin_on_near_path(void)
 int main(void)
 {
     startup_prefers_a_healthy_single_request();
+    saved_winner_is_only_a_first_guess();
     acceptance_and_noise();
     trial_size_lasts_only_if_the_candidate_wins();
     constraints_and_invalidations();

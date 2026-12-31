@@ -122,8 +122,8 @@ struct mp_curl_protocol_metrics {
 
 #define MP_CURL_MAX_SAMPLES 64
 struct mp_curl_sample {
-    int requests, http_version, source;
-    int64_t range_bytes, ordered_bps, updated_ms, samples;
+    int requests, http_version, source, winner;
+    int64_t range_bytes, ordered_bps, updated_ms, samples, demand_bps;
     double ttfb_ms;
 };
 

@@ -1665,6 +1665,7 @@ class CurlTransport(unittest.TestCase):
         with Origin(size=1 << 20, latency=.025, per_lane=2 << 20) as origin:
             player = Player(LIBRARY)
             sample = {"requests": 1, "http-version": 11, "range-bytes": 64 << 10,
+                      "demand-bps": 1536000, "winner": 1,
                       "ordered-bytes-per-second": 2000000, "ttfb-ms": 25.0,
                       "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3}
             try:
@@ -1682,6 +1683,23 @@ class CurlTransport(unittest.TestCase):
             player.configure(1, max_requests=8, fixed_requests=1)
             player.play(origin.url)
             self.assertEqual(origin.requests[1], (256 << 10, 512 << 10))
+
+    def test_only_a_recent_winner_for_this_demand_can_seed_the_count(self):
+        day = 86400000
+        for age, demand, winner, use in [(6, 2000000, 1, True), (8, 2000000, 1, False),
+                                         (0, 96000000, 1, False), (0, 2000000, 0, False)]:
+            with self.subTest(age=age, demand=demand, winner=winner), \
+                    Origin(size=1 << 20, latency=.025, per_lane=2 << 20) as origin, \
+                    contextlib.closing(Player(LIBRARY)) as player:
+                sample = {"requests": 1, "http-version": 11, "range-bytes": 256 << 10,
+                          "ordered-bytes-per-second": 400000, "ttfb-ms": 25.0,
+                          "updated-at-ms": int(time.time() * 1000) - age * day,
+                          "source": 2, "samples": 3, "demand-bps": demand, "winner": winner}
+                player.configure(1, max_requests=4, delivery_bitrate=2000000.,
+                                 primary_origin=origin.url.rsplit("/", 1)[0],
+                                 transport_samples=[sample])
+                result = player.play(origin.url)
+                self.assertEqual(result["metrics"]["peak-active-requests"] == 1, use)
 
     def test_warm_wait_costs_more_bytes_for_a_higher_bitrate(self):
         for bitrate, grow in [(2000000, False), (96000000, True)]:

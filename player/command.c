@@ -2007,6 +2007,8 @@ static int mp_property_curl_transport_metrics(void *ctx,
         node_map_add_int64(entry, "http-version", sample->http_version);
         node_map_add_int64(entry, "range-bytes", sample->range_bytes);
         node_map_add_int64(entry, "ordered-bytes-per-second", sample->ordered_bps);
+        node_map_add_int64(entry, "demand-bps", sample->demand_bps);
+        node_map_add_int64(entry, "winner", sample->winner);
         node_map_add_double(entry, "ttfb-ms", sample->ttfb_ms);
         node_map_add_int64(entry, "updated-at-ms", sample->updated_ms);
         node_map_add_int64(entry, "source", sample->source);
@@ -2146,6 +2148,10 @@ static bool curl_sample_field(struct mpv_node *node, const char *key,
         sample->range_bytes = value;
     else if (!strcmp(key, "ordered-bytes-per-second") && value > 0)
         sample->ordered_bps = value;
+    else if (!strcmp(key, "demand-bps") && value <= INT64_C(1000000000000))
+        sample->demand_bps = value;
+    else if (!strcmp(key, "winner") && value <= 1)
+        sample->winner = value;
     else if (!strcmp(key, "updated-at-ms"))
         sample->updated_ms = value;
     else if (!strcmp(key, "source") && value >= 1 && value <= 2)
@@ -2235,6 +2241,7 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
             }
             if (!c->samples[n].requests || !c->samples[n].ordered_bps ||
                 !c->samples[n].samples || !c->samples[n].source ||
+                (c->samples[n].winner && (c->samples[n].source != 2 || !c->samples[n].demand_bps)) ||
                 (c->samples[n].source == 2 && (!c->samples[n].range_bytes || !c->samples[n].http_version)))
                 return false;
         }

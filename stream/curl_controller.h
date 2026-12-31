@@ -101,7 +101,7 @@ struct mp_curl_observation {
     double capacity, ordered_ratio, demand_bps, buffer_seconds;
     double hol_ratio, worker_cpu, network_wait_ratio, storage_ratio;
     double phase_seconds, prefix_lag_seconds, rtt_ms, ttfb_ms;
-    bool slow_origin;
+    bool slow_origin, reader_starved;
     bool worker_cpu_available, network_wait_available;
     bool foreign, blocked, paused, explore, seeking, eof, retrying, overlap;
     bool memory_pressure, underrun, buffer_valid, cache_target_reached;

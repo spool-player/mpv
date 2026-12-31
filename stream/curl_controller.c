@@ -246,10 +246,11 @@ static bool current_epoch(struct mp_curl_controller *c, const struct mp_curl_obs
     if (c->profile_generation && o->profile_generation != c->profile_generation) {
         struct mp_curl_profile expected = c->active_profile;
         expected.range_bytes = c->trial_range_bytes;
-        // A new transfer shape ends the experiment, not what was learned:
-        // evidence is matched against the shape whenever it is used.
-        if (!c->experiment || !same_shape(&expected, &o->profile)) {
-            retire(c, MP_CURL_REASON_INCONCLUSIVE);
+        // A seek drops the old byte interval even when the new requests
+        // have exactly the same shape. Keep the evidence across both.
+        bool moved = c->experiment && c->phase_start != o->phase_start;
+        if (moved || !c->experiment || !same_shape(&expected, &o->profile)) {
+            retire(c, moved ? MP_CURL_REASON_STARTUP : MP_CURL_REASON_INCONCLUSIVE);
             c->stable_since_ns = 0;
         }
     }
@@ -386,7 +387,11 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
             c->stable_since_ns = o->now_ns;
     } else
         c->stable_since_ns = 0;
-    if (o->paused || o->seeking || o->retrying || o->overlap || o->memory_pressure || o->foreign || o->blocked) {
+    if (c->experiment && o->reader_starved) {
+        // A comparison must not leave the reader waiting for a deadline
+        // with no transfer left to advance the prefix.
+        retire(c, MP_CURL_REASON_DEMAND);
+    } else if (o->paused || o->seeking || o->retrying || o->overlap || o->memory_pressure || o->foreign || o->blocked) {
         retire(c,
             o->memory_pressure ? MP_CURL_REASON_MEMORY
                 : o->foreign   ? MP_CURL_REASON_FOREIGN
@@ -616,7 +621,7 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         return o->fixed_requests ? bounded_count(o->fixed_requests, o->max_requests) : target;
     }
     if (o->paused || o->seeking || o->blocked || o->foreign || o->retrying || o->overlap || o->memory_pressure
-        || o->phase_short || !isfinite(o->capacity) || o->capacity <= 0) {
+        || o->reader_starved || o->phase_short || !isfinite(o->capacity) || o->capacity <= 0) {
         retire(c, o->foreign ? MP_CURL_REASON_FOREIGN : MP_CURL_REASON_INCONCLUSIVE);
         return selected;
     }

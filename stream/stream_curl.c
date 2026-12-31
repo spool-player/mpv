@@ -4435,6 +4435,7 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
     o.hol_ratio = MP_TIME_NS_TO_S(p->hol_ns - p->phase_hol_ns) / wall;
     o.free_descriptors = p->num_ranges - p->range_count;
     o.consumer_progress = p->delivered_bytes > p->phase_consumer_start;
+    o.reader_starved = p->consumer_waiting && !p->learning_active && !stream_readable(p);
     o.consumer_wanted = p->consumer_waiting || (!ctx->playback_state.idle && !ctx->playback_state.eof);
     o.prefix_incomplete = p->range_count && !p->ranges[p->range_head].complete;
     o.reorder_growing = stream_reorder(p) > 0;

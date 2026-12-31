@@ -409,6 +409,39 @@ static void ample_buffer_may_shrink_during_a_trial(void)
     }
 }
 
+static void interrupted_trial_must_serve_the_reader(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(1);
+    start_recovery(&c, &o);
+    // An admission change removed the last transfer. The waiting
+    // reader must not have to wait for the trial deadline too.
+    o.max_requests = 1;
+    o.reader_starved = true;
+    o.consumer_progress = false;
+    o.now_ns++;
+    mp_curl_controller_tick(&c, &o);
+    assert(!c.experiment && c.action == MP_CURL_RESTORE);
+    assert(!c.last_trial.ended_ns && !c.counts[1].rejected_ns);
+}
+
+static void seek_leaves_the_old_trial_behind(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(1);
+    start_recovery(&c, &o);
+    // A seek can reach the worker before the player reports seeking.
+    // The first tick must free the waiting reader even on the same path.
+    o.profile_generation++;
+    o.profile.range_bytes = c.trial_range_bytes;
+    o.next_offset = c.phase_end + MIB;
+    o.consumer_progress = false;
+    o.now_ns++;
+    mp_curl_controller_tick(&c, &o);
+    assert(!c.experiment && c.action == MP_CURL_RESTORE);
+    assert(!c.last_trial.ended_ns && !c.counts[1].rejected_ns);
+}
+
 static void seeks_bound_speculative_bytes(void)
 {
     // A 27 ms path delivering 20 MB/s carries 540000 bytes per RTT.
@@ -732,6 +765,8 @@ static void refill_does_not_wait_for_another_batch(void)
 int main(void)
 {
     refill_does_not_wait_for_another_batch();
+    interrupted_trial_must_serve_the_reader();
+    seek_leaves_the_old_trial_behind();
     seeks_bound_speculative_bytes();
     startup_uses_the_recurring_wait_and_window();
     startup_prefers_a_healthy_single_request();

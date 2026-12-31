@@ -542,6 +542,8 @@ struct priv {
     struct server_retry retry;
     int lane_limit;
     int64_t recover_lane_ns, last_body_ns;
+    int64_t next_spare_ns;
+    int spares_opened;
     int recover_requests;
     bool response_ok;          // current response matches the requested bytes
     bool reply_ranged;         // current response is a 206 byte range
@@ -1780,6 +1782,7 @@ static void seek_stream(void *arg)
     // Keep rejection and capacity evidence across seek.
     p->startup = !p->long_request && !p->opts->fixed_requests && p->opts->max_request_size > 0;
     p->startup_ns = mp_time_ns();
+    p->spares_opened = 0;
     p->seek_probe = true;
     p->seek_pending = p->ctx->state_updates != 0;
     int best = mp_curl_controller_best(&p->controller, p->lane_limit);
@@ -3294,6 +3297,7 @@ static void set_control(void *arg)
         ctx->stale_controls++;
         call->ok = false;
     } else {
+        ctx->configured.app_hidden = c->app_hidden;
         ctx->configured.suspend_retries = c->suspend_retries;
         ctx->budget.desired_extra = c->joint_extra_grant;
         set_background_network(ctx, c->background_network);
@@ -5170,6 +5174,47 @@ static void check_dynamic_eof(struct priv *p)
         end_ring_wait(p);
 }
 
+// Let a normal refill open a new connection, leaving its old socket
+// idle for the next seek. No extra range, no delay to the first picture.
+static bool open_spare(struct priv *p, int64_t now)
+{
+    struct curl_ctx *ctx = p->ctx;
+    const struct mp_curl_playback_state *state = &ctx->playback_state;
+    int target = MPMIN(spare_connections(p), p->lane_limit - p->selected_requests);
+    if (target <= 0 || p->recover_lane_ns || now < p->next_spare_ns ||
+        p->primary_ref.http_version != 11 || p->startup || p->seek_pending ||
+        p->control_phase || !state->restart_complete || state->seeking ||
+        state->user_paused || state->paused_for_cache || state->underrun || state->eof ||
+        ctx->configured.app_hidden || ctx->configured.suspend_retries ||
+        ctx->background_network || atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) != 1)
+        return false;
+
+    double rtt = shortest_rtt_ms(p);
+    if (ctx->buffer_seconds < MPMAX(1, 4 * rtt / 1000))
+        return false;
+    if (p->opts->spare_connections < 0) {
+        if (rtt < 10 || p->selected_requests < 2)
+            return false;
+        target = 1;
+    }
+    int sockets = 0;
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        const struct curl_socket_info *s = &ctx->sockets[n];
+        if (s->fd != CURL_SOCKET_BAD && s->tcp && !elsewhere(p, s) &&
+            (s->connection_id >> 32) == p->pool_id && s->http_version == 11)
+            sockets++;
+    }
+    if (sockets < p->selected_requests || sockets >= p->selected_requests + target)
+        return false;
+
+    // Rapidly closed keep-alives must not cause a handshake on every GET.
+    p->spares_opened++;
+    int failures = MPCLAMP(p->spares_opened - target, 0, 6);
+    p->next_spare_ns = now + (p->spares_opened < target ? MP_TIME_MS_TO_NS(100)
+                                                       : MP_TIME_S_TO_NS(1 << failures));
+    return true;
+}
+
 static void fill_dynamic(struct priv *p)
 {
     if (p->lane_limit < p->opts->parallel_requests && p->ctx->warm)
@@ -5361,6 +5406,8 @@ static void fill_dynamic(struct priv *p)
             break;
         }
         end_ring_wait(p);
+        if (scheduled + 1 == p->selected_requests && open_spare(p, now))
+            request->ref.fresh_connection = true;
         if (!start_range_transfer(request, range))
             break;
         scheduled++;

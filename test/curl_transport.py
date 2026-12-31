@@ -2201,6 +2201,56 @@ class CurlTransport(unittest.TestCase):
             self.assertGreater(len(origin.resumed), handshakes)
             self.assertTrue(origin.resumed[handshakes])
 
+    def test_first_request_after_a_jump_uses_the_spare(self):
+        options = {"curl-spare-connections": "1", "curl-fixed-requests": "4",
+                   "curl-parallel-requests": "8", "curl-http-mode": "http1",
+                   "ao-null-untimed": "no", "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                   "demuxer-max-bytes": "8MiB", "demuxer-readahead-secs": "35"}
+        with Origin(size=12 << 20, latency=.02, per_lane=768 << 10) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            busy = set()
+            target = 10 << 20
+            jumped = False
+            connections = []
+
+            def hold(path, start):
+                nonlocal jumped
+                # Hold all four lanes before headers. None can finish its
+                # old body in time to serve the first new request.
+                if start >= target:
+                    jumped = True
+                    origin.admission.notify_all()
+                elif start >= 3 << 20:
+                    busy.add(start)
+                    origin.admission.notify_all()
+                    origin.admission.wait_for(lambda: jumped, timeout=8)
+
+            def jump(current):
+                with origin.admission:
+                    self.assertTrue(origin.admission.wait_for(lambda: len(busy) >= 4, timeout=6))
+                    connections.append(origin.connections)
+                current.command("seek", 63, "absolute+exact")
+
+            origin.reject = hold
+            player.play(origin.url, loaded=jump, timeout=15)
+            first = next(i for i, (start, _) in enumerate(origin.requests) if start >= target)
+            self.assertTrue(origin.peers[first] in origin.peers[:first])
+            self.assertEqual(connections, [5])
+            self.assertFalse(origin.heads)
+
+    def test_background_audio_opens_no_spare(self):
+        with Origin(size=4 << 20, latency=.02, per_lane=2 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-spare-connections": "1",
+                    "curl-fixed-requests": "2", "curl-parallel-requests": "4",
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+            origin.payload = origin.pcm
+            player.configure(1, fixed_requests=2, max_requests=4)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "app-hidden": True}), 0)
+            player.play(origin.url, timeout=10)
+            self.assertEqual(origin.connections, 2)
+
     def test_spare_connection_reuse_expires(self):
         # The second load may use the first connection. Once that connection
         # has been idle for longer than the limit, the third must not use it.

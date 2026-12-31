@@ -6123,8 +6123,10 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     Count restrictions do not disable safety, range or protocol measurements.
 
 ``--curl-spare-connections=<-1-4>``
-    Keep room for this many additional connections when the number of active
-    requests falls (default -1 uses the core's normal connection cache).
+    With HTTP/1.1, use ordinary media requests to leave this many connections
+    idle for seeks once playback has enough buffered. The default (-1) lets
+    curl retain idle connections and opens at most one extra on a parallel
+    stream with measurable setup cost. Zero disables spares.
     The limit applies to a single stream's pool, up to the request ceiling.
     It also bounds how many short HTTP/1.1 tails may finish across a seek.
     No extra request is sent to keep a connection alive.

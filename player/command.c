@@ -2192,6 +2192,8 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
             return false;
         if (!strcmp(key, "background-network"))
             c->background_network = node->u.flag;
+        else if (!strcmp(key, "app-hidden"))
+            c->app_hidden = node->u.flag;
         else if (!strcmp(key, "suspend-retries"))
             c->suspend_retries = node->u.flag;
         else

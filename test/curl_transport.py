@@ -387,6 +387,7 @@ class Origin:
         self.lock = threading.Lock()
         self.disk = threading.Lock()
         self.next_shared = 0
+        self.playlists = {}
         self.requests: list[tuple[int, int]] = []
         self.if_ranges: list[str | None] = []
         self.faulted = False
@@ -444,6 +445,14 @@ class Origin:
                     self.send_header("Location", location)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
+                    return
+                if self.path in origin.playlists:
+                    data = origin.playlists[self.path]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
                     return
                 match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
                 start = int(match[1]) if match else 0
@@ -2058,6 +2067,30 @@ class CurlTransport(unittest.TestCase):
             finally:
                 player.close()
         self.assertEqual(set(entry.tokens), {("redirect", "secret"), ("media", "secret")})
+
+    def test_nested_hls_credentials_belong_to_the_original_origin(self):
+        for redirect in (False, True):
+            with self.subTest(redirect=redirect), Origin(size=4096) as entry, \
+                    Origin(size=4096) as media, contextlib.closing(Player(LIBRARY, **{
+                        "http-header-fields": "X-Fixture-Token: secret",
+                        "referrer": entry.url})) as player:
+                root = "/master.m3u8"
+                url = entry.url.replace("/fixture.wav", root)
+                if redirect:
+                    entry.redirects[root] = media.url.replace("/fixture.wav", root)
+                server = media if redirect else entry
+                server.playlists[root] = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nlist.m3u8\n"
+                server.playlists["/list.m3u8"] = (b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
+                    b"#EXTINF:1,\npart.aac\n#EXT-X-ENDLIST\n")
+                # One second of silent AAC-LC in ADTS frames.
+                server.payload = bytes.fromhex("fff14c8001bffc211004608c1c") * 47
+                player.play(url, timeout=8)
+                self.assertTrue(server.requests)
+                self.assertGreaterEqual(len(server.tokens), 3)
+                self.assertEqual(set(server.tokens), {("media", None if redirect else "secret")})
+                self.assertEqual(set(server.referrers), {None if redirect else entry.url})
+                if redirect:
+                    self.assertEqual(entry.tokens, [("redirect", "secret")])
 
     def test_expired_redirect_refreshes_without_credentials(self):
         for status in (401, 403, 404, 410):

@@ -6034,6 +6034,24 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     mp_assert(p->scheme);
     p->content_size = -1;
     p->icy = mp_icy_new(p);
+    if (args->special_arg) {
+        const struct curl_open_args *oa = args->special_arg;
+        // Every nested open (including crypto+http) starts a new primary
+        // request. Scope its credentials to the URL the caller supplied,
+        // never the effective URL of a redirected playlist. Keep the
+        // stripped options for retries, link refreshes and range handles.
+        char origin[512];
+        const char *root = oa->reader->filename;
+        if (!root || !canonical_origin(root, origin, sizeof(origin)) ||
+            strcmp(origin, p->origin))
+        {
+            p->net_opts = talloc_dup(p, p->net_opts);
+            p->net_opts->http_header_fields = NULL;
+            p->net_opts->referrer = NULL;
+            p->net_opts->tls_cert_file = p->net_opts->tls_key_file = NULL;
+            p->net_opts->cookies_enabled = false;
+        }
+    }
     // Opening a cookie file can itself use stream I/O. Keep it off the
     // worker that would have to serve that I/O.
     const char *file = p->net_opts->cookies_file;

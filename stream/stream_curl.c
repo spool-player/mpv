@@ -430,7 +430,7 @@ struct preconnect {
 struct server_retry {
     int64_t resume_ns, deadline_ns, refusal_ns;
     int pending;
-    bool primary, peer_served;
+    bool primary, peer_served, must_wait;
 };
 
 // One ordered byte range of the parallel queue. Its storage belongs to the
@@ -2569,8 +2569,14 @@ static MP_THREAD_VOID curl_thread(void *arg)
                     MP_ERR(p, "Network retry deadline exceeded\n");
                     request_failed(p, MPV_ERROR_NETWORK);
                 } else {
-                    if (p->retry.resume_ns && service_now >= p->retry.resume_ns) {
+                    // A batch of refused connections can leave one socket
+                    // delivering normally. Reuse it as soon as it is free.
+                    // A retry of the same hole or Retry-After always waits.
+                    bool survivor = p->retry.peer_served && p->lane_limit == 1 &&
+                                    p->retry.pending && !p->retry.must_wait;
+                    if (p->retry.resume_ns && (service_now >= p->retry.resume_ns || survivor)) {
                         p->retry.resume_ns = 0;
+                        p->retry.must_wait = false;
                         if (p->retry.primary && !p->primary_ref.pool)
                             start_request(p);
                         p->next_service_ns = 0;
@@ -5748,6 +5754,7 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
                                         : MP_TIME_S_TO_NS(opening ? 5 : 15);
     if (after > 0)
         delay = MP_TIME_S_TO_NS(after > MP_TIME_NS_TO_S(left) ? MPMIN(4, after) : after);
+    p->retry.must_wait |= !extra || after > 0 || *attempts > 0;
     bool *pending = range ? &range->retry_pending : &p->retry.primary;
     if (!*pending) {
         *pending = true;

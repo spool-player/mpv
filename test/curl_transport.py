@@ -1100,13 +1100,13 @@ class CurlTransport(unittest.TestCase):
             player.configure(1)
             player.play(origin.url, loaded=pause, timeout=26)
 
-    def test_opening_batch_waits_for_the_missing_head(self):
+    def opening_requests_during_pause(self, offset):
         options = {"initial_requests": 4, "delivery_bitrate": 6144000,
                    "cache-pause-initial": "yes", "cache-pause-wait": "1",
                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
                    "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "5"}
         with Origin(size=4 << 20, latency=.01, per_lane=4 << 20,
-                    pause=(256 << 10, .6)) as origin, \
+                    pause=(offset, .6)) as origin, \
                 contextlib.closing(Player(LIBRARY, **options)) as player:
             origin.payload = origin.pcm
             early = []
@@ -1120,9 +1120,30 @@ class CurlTransport(unittest.TestCase):
             self.assertIsNotNone(origin.pause_window)
             self.assertIn(256 << 10, early)
             self.assertTrue(any(offset > 256 << 10 for offset in early))
-            # All four lanes may open. The next batch must wait until
-            # the first one can feed the reader.
-            self.assertLessEqual(len(set(early)), 4, early)
+            return set(early)
+
+    def test_opening_batch_waits_for_the_missing_head(self):
+        self.assertLessEqual(len(self.opening_requests_during_pause(256 << 10)), 4)
+
+    def test_opening_refills_after_the_first_range(self):
+        # A late tail must not idle the lanes that delivered the head.
+        self.assertGreater(len(self.opening_requests_during_pause(384 << 10)), 4)
+
+    def test_probe_gets_a_short_first_refill(self):
+        with Origin(size=6 << 20, latency=.025, per_lane=4 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-max-request-size": "1MiB",
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+            origin.payload = origin.pcm
+            sample = {"requests": 4, "http-version": 11, "range-bytes": 512 << 10,
+                      "ordered-bytes-per-second": 4000000, "ttfb-ms": 25.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3,
+                      "demand-bps": 2000000, "winner": 1}
+            player.configure(1, max_requests=4, delivery_bitrate=2000000.,
+                             primary_origin=origin.url.rsplit("/", 1)[0], transport_samples=[sample])
+            player.play(origin.url)
+            ranges = sorted(set(origin.requests))
+            self.assertEqual(ranges[1][1] - ranges[1][0], 512 << 10, ranges[:9])
+            self.assertLessEqual(ranges[4][1] - ranges[4][0], 256 << 10)
 
     def test_ready_cache_wakes_the_player(self):
         # A burst takes the queue across the wait threshold. Observe the

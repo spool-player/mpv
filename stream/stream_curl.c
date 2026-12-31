@@ -5378,13 +5378,14 @@ static void fill_dynamic(struct priv *p)
     // loading later batches while playback is about to run dry.
     bool wait_for_head = false;
     if (scheduled && !p->retry.pending && !p->control_phase && !p->opts->fixed_requests) {
-        // The probe is the first lane of the opening batch. Do not give
-        // its socket a whole new batch while the first is still missing.
+        // The probe is the first lane of the opening batch. Protect the
+        // first missing range, then let free lanes build the reserve
+        // before the player restarts.
         const struct mp_curl_playback_state *state = &p->ctx->playback_state;
         uint64_t batch = p->segment_size * (p->selected_requests - 1);
         bool opening = !p->seek_pending && (!state->restart_complete || state->paused_for_cache);
         wait_for_head = opening && p->next_schedule - p->primary_end >= batch &&
-                        p->ordered_pos - p->primary_end < batch;
+                        p->ordered_pos - p->primary_end < MPMIN(batch, p->segment_size);
         wait_for_head |= p->ctx->buffer_seconds < 2 && !unread &&
             p->next_schedule - p->ordered_pos >= p->segment_size * p->selected_requests &&
             stream_reorder(p) > 0;
@@ -5433,6 +5434,12 @@ static void fill_dynamic(struct priv *p)
             if (!bytes)
                 break;
         }
+        // The idle probe socket can be the first one curl reuses.
+        // Give it a short head before the rest of the next batch.
+        if (!p->seek_pending && !p->control_phase && !p->opts->fixed_requests &&
+            p->selected_requests > 1 && p->primary_ref.http_version == 11 &&
+            p->next_schedule - p->primary_end == bytes * (p->selected_requests - 1))
+            bytes = MPMIN(bytes, 256 << 10);
         struct range_desc *range = queue_next_range(p, bytes);
         if (!range) {
             if (!p->retry.pending && p->next_schedule < dynamic_limit(p))

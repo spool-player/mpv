@@ -560,6 +560,7 @@ struct priv {
     size_t segment_size;
     double ttfb_ms;
     double least_ttfb_ms, least_ttfb_before_ms; // on `path`, in 64 answers each
+    double body_rate; // bytes/s after the first byte
     int answers; // in the newer ones
     int64_t path, connection; // of the newest connection
     double connect_rtt_ms;
@@ -1026,8 +1027,10 @@ static void follow_path(struct priv *p, const struct curl_socket_info *socket)
 {
     if (!socket->path || socket->generation <= p->connection)
         return;
-    if (p->path && socket->path != p->path)
+    if (p->path && socket->path != p->path) {
         p->least_ttfb_ms = p->least_ttfb_before_ms = p->answers = 0;
+        p->body_rate = 0;
+    }
     p->path = socket->path;
     p->connection = socket->generation;
 }
@@ -1274,6 +1277,8 @@ static void end_measurement(struct curl_handle_ref *ref, bool succeeded)
                     p->answers = 1;
                 }
                 p->least_ttfb_ms = shorter(p->least_ttfb_ms, latency);
+                double body = MP_TIME_NS_TO_S(ref->last_progress_ns - ref->first_byte_ns);
+                p->body_rate = ref->received / MPMAX(body, 1e-6);
             }
             if (ctx->stream_id == p->stream_id)
                 ctx->ttfb_ms = p->ttfb_ms;
@@ -4382,7 +4387,7 @@ static void size_ranges(struct priv *p)
     int lanes = MPCLAMP(p->selected_requests, 1, 16);
     // Only the requests actually starting share the ring. A ceiling of
     // eight must not cut a single active lane down to 64 KiB.
-    if (p->next_schedule == p->primary_end)
+    if (p->next_schedule == p->primary_end && (lanes > 1 || p->primary_done))
         p->segment_size = MPMAX(p->segment_size, initial_range_size(p, lanes));
     double path_rtt_ms = shortest_rtt_ms(p);
     double ttfb_ms = shorter(p->least_ttfb_ms, p->least_ttfb_before_ms);
@@ -4393,8 +4398,12 @@ static void size_ranges(struct priv *p)
     // queueing/serialization rather than BDP.
     bool real_high_rtt = path_rtt_ms >= 100.0;
     bool provisional = real_high_rtt || p->slow_origin;
+    // Larger ranges can hide request overhead, but cannot fix a slow body.
+    // Leave small lanes free to compare counts on a serializing origin.
+    double demand = p->ctx->media_bitrate / 8.0;
     bool warm = (p->answers >= 2 || p->least_ttfb_before_ms > 0) &&
-                p->ctx->media_bitrate > 0 && path_rtt_ms > 0 && path_rtt_ms < 35;
+                demand > 0 && p->body_rate * lanes >= demand &&
+                path_rtt_ms > 0 && path_rtt_ms < 35;
     if (p->startup && !provisional && !warm)
         return;
     // A full link holds back every answer, and by as much the kernel's round trip
@@ -4414,7 +4423,7 @@ static void size_ranges(struct priv *p)
             capacity = p->ctx->media_bitrate / 8.0 * 1.75;
     }
     if (rtt < .1 && warm)
-        capacity = p->ctx->media_bitrate / 8.0;
+        capacity = demand;
     if (!(capacity > 0) || (rtt < .1 && !warm))
         return;
     uint64_t budget = p->ctx->budget.baseline + p->ctx->budget.desired_extra;

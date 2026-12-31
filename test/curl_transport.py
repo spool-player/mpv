@@ -1100,6 +1100,40 @@ class CurlTransport(unittest.TestCase):
             player.configure(1)
             player.play(origin.url, loaded=pause, timeout=26)
 
+    def test_ready_cache_wakes_the_player(self):
+        # A burst takes the queue across the wait threshold. Observe the
+        # pause edges without issuing periodic commands that wake the core.
+        delays = []
+        options = {"cache-pause-initial": "yes", "cache-pause-wait": "1.2",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                   "demuxer-max-bytes": "2MiB", "demuxer-readahead-secs": "8",
+                   "curl-max-request-size": "0", "ao-null-untimed": "no"}
+        for hold in (.27, .3, .32, .34, .36, .42, .46):
+            with Origin(size=4 << 20, pause=(128 << 10, hold), per_lane=2 << 20) as origin, \
+                    contextlib.closing(Player(LIBRARY, **options)) as player:
+                origin.payload = origin.pcm
+                observe = player.lib.mpv_observe_property
+                observe.argtypes = (ctypes.c_void_p, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_int)
+                player.check(observe(player.handle, 1, b"paused-for-cache", 3), "observe")
+                player.command("loadfile", origin.url)
+                paused = False
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    event = player.lib.mpv_wait_event(player.handle, .5).contents
+                    if event.id != 22 or event.userdata != 1:
+                        continue
+                    if player.get("paused-for-cache"):
+                        paused = True
+                    elif paused:
+                        self.assertIsNotNone(origin.pause_window)
+                        delays.append(time.monotonic() - origin.pause_window[1])
+                        break
+                else:
+                    self.fail("missing cache pause or resume")
+        # Allow sporadic scheduling delays. A core waiting for its regular
+        # 200 ms tick misses this margin across multiple staggered bursts.
+        self.assertLess(sorted(delays)[-2], .1, delays)
+
     def test_cache_pause_bounds_busy_server_with_media_in_hand(self):
         # At 192000 bytes/s the first two ranges leave about two seconds
         # after priming audio. Neither a film nor a live body with no known

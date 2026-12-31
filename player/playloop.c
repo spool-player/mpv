@@ -308,8 +308,11 @@ void reset_playback_state(struct MPContext *mpctx)
     }
 
     // May need unpause first
-    if (mpctx->paused_for_cache)
+    if (mpctx->paused_for_cache) {
+        if (mpctx->demuxer)
+            demux_set_cache_wakeup(mpctx->demuxer, 0);
         update_internal_pause_state(mpctx);
+    }
 
     mpctx->hrseek_active = false;
     mpctx->hrseek_lastframe = false;
@@ -857,6 +860,7 @@ static void handle_update_cache(struct MPContext *mpctx)
 
     if (mpctx->paused_for_cache != need_wait) {
         mpctx->paused_for_cache = need_wait;
+        demux_set_cache_wakeup(mpctx->demuxer, need_wait ? opts->cache_pause_wait : 0);
         update_internal_pause_state(mpctx);
         force_update = true;
         if (mpctx->paused_for_cache)

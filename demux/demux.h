@@ -371,6 +371,8 @@ int demux_seek(struct demuxer *demuxer, double rel_seek_secs, int flags);
 void demux_set_ts_offset(struct demuxer *demuxer, double offset);
 
 void demux_get_bitrate_stats(struct demuxer *demuxer, double *rates);
+// Wake once when the forward cache reaches seconds. Zero cancels.
+void demux_set_cache_wakeup(struct demuxer *demuxer, double seconds);
 void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *r);
 
 void demux_block_reading(struct demuxer *demuxer, bool block);

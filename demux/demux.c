@@ -191,6 +191,7 @@ struct demux_internal {
     bool shutdown_async;
     void (*wakeup_cb)(void *ctx);
     void *wakeup_cb_ctx;
+    double wakeup_duration; // one-shot notification while paused for cache
 
     struct sh_stream **streams;
     int num_streams;
@@ -486,6 +487,7 @@ static void demuxer_sort_chapters(demuxer_t *demuxer);
 static MP_THREAD_VOID demux_thread(void *pctx);
 static void update_cache(struct demux_internal *in);
 static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp);
+static void check_cache_wakeup(struct demux_internal *in);
 static struct demux_packet *advance_reader_head(struct demux_stream *ds);
 static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
                        bool clear_back_state);
@@ -2369,6 +2371,8 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
     back_demux_see_packets(ds);
 
     wakeup_ds(ds);
+    if (in->wakeup_duration > 0)
+        check_cache_wakeup(in);
 }
 
 static void mark_stream_eof(struct demux_stream *ds)
@@ -2543,6 +2547,7 @@ static bool read_packet(struct demux_internal *in)
         if (eof) {
             for (int n = 0; n < in->num_streams; n++)
                 mark_stream_eof(in->streams[n]->ds);
+            in->wakeup_duration = 0;
             // If we had EOF previously, then don't wakeup (avoids wakeup loop)
             if (!in->eof) {
                 if (in->wakeup_cb)
@@ -5125,31 +5130,14 @@ void demux_get_bitrate_stats(struct demuxer *demuxer, double *rates)
     mp_mutex_unlock(&in->lock);
 }
 
-void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *r)
+// The wakeup and the player must agree about which selected stream
+// limits the forward duration. Called with the demuxer locked.
+static void get_buffering(struct demux_internal *in, struct demux_reader_state *r)
 {
-    struct demux_internal *in = demuxer->in;
-    mp_assert(demuxer == in->d_user);
-
-    mp_mutex_lock(&in->lock);
-
-    *r = (struct demux_reader_state){
-        .eof = in->eof,
-        .read_error = in->eof ? in->read_error : 0,
-        .ts_info = {
-            .reader = MP_NOPTS_VALUE,
-            .end = MP_NOPTS_VALUE,
-            .duration = -1,
-        },
-        .prepare_bytes = in->prepare_bytes,
-        .prepare_rate = in->prepare_bytes / MPMAX(0.001, in->last_packet_time - in->first_packet_time),
-        .total_bytes = in->total_bytes,
-        .max_fw_bytes = in->max_bytes,
-        .seeking = in->seeking_in_progress,
-        .low_level_seeks = in->low_level_seeks,
-        .ts_last = in->demux_ts,
-        .bytes_per_second = in->bytes_per_second,
-        .byte_level_seeks = in->byte_level_seeks,
-        .file_cache_bytes = in->cache ? demux_cache_get_size(in->cache) : -1,
+    r->ts_info = (struct demux_ctrl_ts_info){
+        .reader = MP_NOPTS_VALUE,
+        .end = MP_NOPTS_VALUE,
+        .duration = -1,
     };
     bool any_packets = false;
     for (int n = 0; n < STREAM_TYPE_COUNT; n++) {
@@ -5201,6 +5189,52 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
         ots->duration = ots->end - ots->reader;
     if (in->seeking || !any_packets)
         ots->duration = 0;
+}
+
+static void check_cache_wakeup(struct demux_internal *in)
+{
+    struct demux_reader_state r = {.eof = in->eof};
+    get_buffering(in, &r);
+    if (r.idle || r.ts_info.duration >= in->wakeup_duration) {
+        in->wakeup_duration = 0;
+        if (in->wakeup_cb)
+            in->wakeup_cb(in->wakeup_cb_ctx);
+    }
+}
+
+void demux_set_cache_wakeup(struct demuxer *demuxer, double seconds)
+{
+    struct demux_internal *in = demuxer->in;
+    mp_mutex_lock(&in->lock);
+    in->wakeup_duration = seconds;
+    // A packet may have arrived since the player read the cache state.
+    if (seconds > 0)
+        check_cache_wakeup(in);
+    mp_mutex_unlock(&in->lock);
+}
+
+void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *r)
+{
+    struct demux_internal *in = demuxer->in;
+    mp_assert(demuxer == in->d_user);
+
+    mp_mutex_lock(&in->lock);
+
+    *r = (struct demux_reader_state){
+        .eof = in->eof,
+        .read_error = in->eof ? in->read_error : 0,
+        .prepare_bytes = in->prepare_bytes,
+        .prepare_rate = in->prepare_bytes / MPMAX(0.001, in->last_packet_time - in->first_packet_time),
+        .total_bytes = in->total_bytes,
+        .max_fw_bytes = in->max_bytes,
+        .seeking = in->seeking_in_progress,
+        .low_level_seeks = in->low_level_seeks,
+        .ts_last = in->demux_ts,
+        .bytes_per_second = in->bytes_per_second,
+        .byte_level_seeks = in->byte_level_seeks,
+        .file_cache_bytes = in->cache ? demux_cache_get_size(in->cache) : -1,
+    };
+    get_buffering(in, r);
     for (int n = 0; n < MPMIN(in->num_ranges, MAX_SEEK_RANGES); n++) {
         struct demux_cached_range *range = in->ranges[n];
         if (range->seek_start != MP_NOPTS_VALUE) {

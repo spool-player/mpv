@@ -29,7 +29,7 @@ def until(predicate, description):
 class Film(Origin):
     def __init__(self):
         super().__init__(size=16 << 20, latency=0.003, per_lane=16 << 20)
-        self.connections = set()
+        self.open_connections = set()
         self.events = []
         origin = self
 
@@ -41,7 +41,7 @@ class Film(Origin):
             def setup(self):
                 super().setup()
                 with origin.lock:
-                    origin.connections.add(self.client_address)
+                    origin.open_connections.add(self.client_address)
                     origin.events.append(("open", time.monotonic()))
 
             def finish(self):
@@ -49,7 +49,7 @@ class Film(Origin):
                     super().finish()
                 finally:
                     with origin.lock:
-                        origin.connections.remove(self.client_address)
+                        origin.open_connections.remove(self.client_address)
                         origin.events.append(("close", time.monotonic()))
 
         self.server.RequestHandlerClass = Handler
@@ -126,7 +126,7 @@ def run(args):
             print(f"preparation RSS growth {growth / 1024**2:.2f} MiB")
             assert growth < 16 * 1024**2
             player.command("discard-prepared")
-            until(lambda: not b.connections, "discard closing the new origin")
+            until(lambda: not b.open_connections, "discard closing the new origin")
             return
 
         # The demuxer must follow live core settings after promotion.
@@ -151,9 +151,9 @@ def run(args):
             player.set("pause", "yes" if paused else "no")
             if i % 3 == 0:
                 player.command("prepare-file", b.url, 10)
-                until(lambda: b.connections, "opening discarded origin")
+                until(lambda: b.open_connections, "opening discarded origin")
                 player.command("discard-prepared")
-                until(lambda: not b.connections, "closing discarded origin")
+                until(lambda: not b.open_connections, "closing discarded origin")
                 assert player.get("prepared-state") is None
             until(lambda: not player.get("seeking") and
                   (player.get("demuxer-cache-duration") or 0) >= 3, "playing reserve")
@@ -167,11 +167,11 @@ def run(args):
                   abs((player.get("time-pos") or 0) - target) < 0.5, "handoff at target")
             assert player.get("pause") == paused
             assert player.get("demuxer-cache-state")["debug-low-level-seeks"] <= 1
-            until(lambda: not a.connections, "previous origin closed")
+            until(lambda: not a.open_connections, "previous origin closed")
             assert a.events[-1][0] == "close"
             a, b = b, a
         player.command("stop")
-        until(lambda: not a.connections and not b.connections, "last origin closed")
+        until(lambda: not a.open_connections and not b.open_connections, "last origin closed")
         print("20 changes, all connections closed")
 
 

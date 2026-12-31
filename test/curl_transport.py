@@ -2403,7 +2403,10 @@ class CurlTransport(unittest.TestCase):
             with (
                 self.subTest(serialized=serialized),
                 Origin(
-                    size=24 << 20,
+                    # On a serial origin 24 MiB runs long enough for a new
+                    # exploration to be in flight at EOF. Measure the first
+                    # downshift before that unrelated trial starts.
+                    size=(12 if serialized else 24) << 20,
                     latency=0.08,
                     per_lane=1 << 20,
                     serialized=serialized,

@@ -14,12 +14,23 @@ unshare -rmn bash -ec '
     shift
     exec "$@"
 ' bash "$tmp" python3 -c '
-import socket, sys, time
+import contextlib, socket, sys, time
 from curl_transport import Origin, Player
 
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns:
     dns.bind(("127.0.0.9", 53))
     dns.settimeout(3)
+    # Terminate fresh cores while their resolver threads are still pending.
+    # Use distinct names so a late query cannot satisfy the next iteration.
+    for attempt in range(10):
+        name = f"lookup-{attempt}-silent"
+        with contextlib.closing(Player(sys.argv[1])) as player:
+            player.command("loadfile", f"http://{name}.example/fixture.wav")
+            while name.encode() not in dns.recv(1024):
+                pass
+            start = time.monotonic()
+        assert time.monotonic() - start < 3, attempt
+
     for mode in ("auto", "http1"):
         player = Player(sys.argv[1], **{"curl-http-mode": mode})
         try:

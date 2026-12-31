@@ -504,6 +504,7 @@ struct priv {
     double urgency;
     int64_t startup_ns;
     bool seek_probe;
+    bool seek_pending;
     bool keep_warm;
     int evidence_http;
     int64_t next_service_ns;
@@ -1772,6 +1773,7 @@ static void seek_stream(void *arg)
     p->startup = !p->long_request && !p->opts->fixed_requests && p->opts->max_request_size > 0;
     p->startup_ns = mp_time_ns();
     p->seek_probe = true;
+    p->seek_pending = p->ctx->state_updates != 0;
     int best = mp_curl_controller_best(&p->controller, p->lane_limit);
     p->selected_requests = p->long_request ? 1
         : p->opts->fixed_requests ? MPMIN(p->opts->fixed_requests, p->lane_limit) : best;
@@ -3301,6 +3303,10 @@ static void apply_playback_state(struct curl_ctx *ctx)
     ctx->playback_seeking = state.seeking;
     set_playback_paused(ctx, state.user_paused);
     ctx->playback_state = state;
+    if (state.restart_complete && !state.seeking) {
+        for (struct priv *p = ctx->streams; p; p = p->metric_next)
+            p->seek_pending = false;
+    }
     ctx->buffer_seconds = MPMAX(0, state.buffer_seconds);
     double observed = MPMAX(0, state.audio_bitrate) + MPMAX(0, state.video_bitrate);
     int64_t now = mp_time_ns();
@@ -5014,7 +5020,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
 
 // Queue the next range at next_schedule, or return NULL when every queue
 // entry still holds unread bytes.
-static struct range_desc *queue_next_range(struct priv *p)
+static struct range_desc *queue_next_range(struct priv *p, uint64_t bytes)
 {
     // Retry in queue order. A 429 can leave more holes than active lanes.
     if (p->retry.pending) {
@@ -5035,11 +5041,6 @@ static struct range_desc *queue_next_range(struct priv *p)
         limit = MPMIN(limit, p->control_end);
     if (p->next_schedule >= limit)
         return NULL;
-
-    // Full preallocated segments amortize range/header/TLS bookkeeping.
-    // Shrinking ranges as throughput falls compounds slow-client overhead
-    // and changes the workload in the middle of concurrency comparisons.
-    uint64_t bytes = p->segment_size;
 
     mp_mutex_lock(&p->mtx);
     struct range_desc *range = NULL;
@@ -5289,7 +5290,29 @@ static void fill_dynamic(struct priv *p)
         struct dynamic_request *request = &p->requests[n];
         if ((p->primary_ref.pool && n == 0) || request->ref.pool)
             continue;
-        struct range_desc *range = queue_next_range(p);
+        uint64_t bytes = p->segment_size;
+        if (p->seek_pending && !p->retry.pending && !p->control_phase &&
+            (p->primary_ref.http_version == 11 || p->split_h2))
+        {
+            // curl takes idle HTTP/1.1 connections in request order.
+            // With no idle spare, let the probe finish and reuse it for
+            // the first continuation before starting a cold connection.
+            if (!p->primary_done && p->primary_ref.http_version == 11) {
+                int sockets = 0;
+                inspect_tcp_sockets(p, NULL, NULL, &sockets);
+                if (sockets <= scheduled)
+                    break;
+            }
+            // Charge out-of-order bytes too. Until the picture returns
+            // they do not buy time for the next missing piece.
+            uint64_t outstanding = p->next_schedule - p->ordered_pos;
+            if (!p->primary_done)
+                outstanding += p->primary_end - p->request_start - p->request_received;
+            bytes = mp_curl_seek_range(bytes, outstanding, p->ctx->capacity, shortest_rtt_ms(p));
+            if (!bytes)
+                break;
+        }
+        struct range_desc *range = queue_next_range(p, bytes);
         if (!range) {
             if (!p->retry.pending && p->next_schedule < dynamic_limit(p))
                 begin_ring_wait(p, mp_time_ns());

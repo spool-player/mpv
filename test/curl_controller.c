@@ -409,6 +409,20 @@ static void ample_buffer_may_shrink_during_a_trial(void)
     }
 }
 
+static void seeks_bound_speculative_bytes(void)
+{
+    // A 27 ms path delivering 20 MB/s carries 540000 bytes per RTT.
+    // Once the first 256 KiB are spoken for, only the balance can
+    // start in parallel, no matter how large the player's ring is.
+    assert(mp_curl_seek_range(2 * MIB, 256 * 1024, 20000000, 27) == 540000 - 256 * 1024);
+    assert(mp_curl_seek_range(2 * MIB, 540000, 20000000, 27) == 0);
+    assert(mp_curl_seek_range(2 * MIB, 539999, 20000000, 27) == 0);
+    assert(mp_curl_seek_range(2 * MIB, 0, 20000000, 27) == 2 * MIB);
+    assert(mp_curl_seek_range(MIB, 1, 20000000, 100) == MIB);
+    assert(mp_curl_seek_range(MIB, 1, 0, 27) == 0);
+    assert(mp_curl_seek_range(MIB, 1, 20000000, -1) == 0);
+}
+
 static void startup_uses_the_recurring_wait_and_window(void)
 {
     struct mp_curl_startup_input in = {
@@ -718,6 +732,7 @@ static void refill_does_not_wait_for_another_batch(void)
 int main(void)
 {
     refill_does_not_wait_for_another_batch();
+    seeks_bound_speculative_bytes();
     startup_uses_the_recurring_wait_and_window();
     startup_prefers_a_healthy_single_request();
     overlap_short_requests_after_a_fast_multiplexed_prefix();

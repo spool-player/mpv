@@ -90,6 +90,19 @@ double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb
     return isfinite(ttfb_ms) && ttfb_ms > 0 ? fmin(ttfb_ms, 500) : 0;
 }
 
+uint64_t mp_curl_seek_range(uint64_t size, uint64_t outstanding, double rate, double rtt_ms)
+{
+    if (!outstanding)
+        return size;
+    if (!(rate > 0) || !(rtt_ms > 0))
+        return 0;
+    double room = rate * rtt_ms / 1000 - outstanding;
+    // Do not turn every body callback into another tiny GET.
+    if (room < 64 * 1024)
+        return 0;
+    return room < size ? (uint64_t)room : size;
+}
+
 int mp_curl_connection_count(int maximum, double demand_bps, double rtt_ms,
                              double response_ms, uint64_t window, double bytes_per_second)
 {

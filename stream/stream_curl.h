@@ -57,7 +57,7 @@ struct mp_curl_playback_state {
     int64_t fw_bytes, max_fw_bytes;
     double speed;
     double audio_bitrate, video_bitrate;
-    bool idle, underrun, eof, paused_for_cache, user_paused, seeking;
+    bool idle, underrun, eof, paused_for_cache, user_paused, seeking, restart_complete;
 };
 
 // Never blocks on the transport; the latest state wins.

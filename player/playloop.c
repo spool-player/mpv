@@ -932,6 +932,7 @@ static void handle_update_cache(struct MPContext *mpctx)
                 .paused_for_cache = mpctx->paused_for_cache,
                 .user_paused = opts->pause,
                 .seeking = s.seeking != MP_NOPTS_VALUE,
+                .restart_complete = mpctx->restart_complete,
             };
             // An external track can run dry while the main file is full.
             // Only the retry deadline needs the shortest reserve.

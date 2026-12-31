@@ -115,6 +115,7 @@ struct curl_opts {
     int64_t read_size;
     int64_t max_request_size;
     int parallel_requests;
+    int spare_connections, spare_seconds;
     int fixed_requests, http_mode;
     bool explore;
 
@@ -146,6 +147,8 @@ const struct m_sub_options curl_conf = {
             M_RANGE(0, M_MAX_MEM_BYTES)},
         {"parallel-requests", OPT_INT(parallel_requests), M_RANGE(1, 16)},
         {"fixed-requests", OPT_INT(fixed_requests), M_RANGE(0, 16)},
+        {"spare-connections", OPT_INT(spare_connections), M_RANGE(-1, 4)},
+        {"spare-seconds", OPT_INT(spare_seconds), M_RANGE(0, 300)},
         {"explore", OPT_BOOL(explore)},
         {"http-mode", OPT_CHOICE(http_mode, {"auto", 0}, {"tcp", 1}, {"http1", 2}, {"prefer-h3", 3})},
         {0}
@@ -162,6 +165,7 @@ const struct m_sub_options curl_conf = {
         .read_size = 256 << 10,
         .max_request_size = 16 << 20,
         .parallel_requests = 4,
+        .spare_connections = -1,
         .explore = true,
     },
     .size = sizeof(struct curl_opts),
@@ -1354,6 +1358,23 @@ static int64_t record_received_bytes(struct curl_handle_ref *ref, size_t bytes)
 
 static CURL *setup_curl(struct curl_handle_ref *ref);
 
+static int warm_requests(struct priv *p)
+{
+    int count = 0;
+    for (struct warm_request *w = p->ctx->warm; w; w = w->next)
+        count += w->ref.p == p;
+    return count;
+}
+
+static int spare_connections(struct priv *p)
+{
+    if (p->requests_before_refusal || p->lane_limit < p->opts->parallel_requests ||
+        p->retry.pending || p->retry.resume_ns)
+        return 0;
+    int spares = p->opts->spare_connections;
+    return MPMIN(spares < 0 ? p->lane_limit : spares, p->lane_limit - 1);
+}
+
 // All media transfers, including suffix retries, seeks and redirected opens,
 // enter the multi here. The attached pool is the only active flag.
 static CURLMcode start_transfer(struct curl_handle_ref *ref)
@@ -1362,6 +1383,15 @@ static CURLMcode start_transfer(struct curl_handle_ref *ref)
     struct curl_ctx *ctx = p->ctx;
     mp_assert(!ref->pool);
     ref->requested_h3 = apply_http_policy(p, ref->handle);
+    // MAXCONNECTS counts active and idle connections in the whole pool.
+    // Leave a shared core alone. This never initiates a speculative GET.
+    if (p->opts->spare_connections >= 0) {
+        bool shared = atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) > 1;
+        int active = !p->split_h2 && p->primary_ref.http_version >= 20 &&
+                     !p->auto_prefer_h1 ? 1 : p->selected_requests;
+        long limit = MPMIN(active + spare_connections(p), p->lane_limit);
+        curl_multi_setopt(p->pool, CURLMOPT_MAXCONNECTS, shared ? 64L : MPMAX(1L, limit));
+    }
     curl_easy_setopt(ref->handle, CURLOPT_FRESH_CONNECT, (long)ref->fresh_connection);
     ref->fresh_connection = false;
     CURLMcode result = curl_multi_add_handle(p->pool, ref->handle);
@@ -4874,7 +4904,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
         !p->control_phase && !p->transitioning && !p->pool_transition &&
         !p->ctx->background_network && !p->ctx->playback_seeking &&
         !request->ref.blocked && p->lane_limit == p->opts->parallel_requests &&
-        p->learning_active < p->selected_requests && request->ref.received)
+        p->learning_active + warm_requests(p) < p->selected_requests && request->ref.received)
     {
         // The published bytes keep feeding playback. Even an occasional
         // byte resets the inactivity clock, so compare the projected finish
@@ -5145,6 +5175,7 @@ static void fill_dynamic(struct priv *p)
     if (p->transitioning || p->pool_transition)
         return;
     int scheduled = p->primary_ref.pool != NULL;
+    scheduled += warm_requests(p);
     for (int n = 0; n < p->num_requests; n++) {
         struct dynamic_request *request = &p->requests[n];
         if (request->ref.pool && request->ref.generation != p->generation)
@@ -5220,7 +5251,8 @@ static bool retain_warm_request(struct dynamic_request *request)
 {
     struct priv *p = request->ref.p;
     if (!p->keep_warm || !request->ref.pool || request->ref.http_version != 11 ||
-        !request->range || request->ref.blocked || p->ctx->playback_paused)
+        !request->range || request->ref.blocked || p->ctx->playback_paused ||
+        warm_requests(p) >= spare_connections(p))
         return false;
     double rtt = -1;
 #if HAVE_SOCKET_PROBES
@@ -5936,6 +5968,8 @@ static CURL *setup_curl(struct curl_handle_ref *ref)
     if (p->ctx->share)
         curl_easy_setopt(c, CURLOPT_SHARE, p->ctx->share);
     curl_easy_setopt(c, CURLOPT_PRIVATE, ref);
+    if (p->opts->spare_seconds > 0)
+        curl_easy_setopt(c, CURLOPT_MAXAGE_CONN, (long)p->opts->spare_seconds);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, primary ? write_callback : dynamic_write_callback);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, primary ? (void *)p : (void *)ref);
     curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, primary ? header_callback : dynamic_header_callback);

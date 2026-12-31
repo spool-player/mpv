@@ -2078,6 +2078,21 @@ class CurlTransport(unittest.TestCase):
             self.assertGreater(len(origin.resumed), handshakes)
             self.assertTrue(origin.resumed[handshakes])
 
+    def test_spare_connection_reuse_expires(self):
+        # The second load may use the first connection. Once that connection
+        # has been idle for longer than the limit, the third must not use it.
+        options = {"curl-spare-connections": "1", "curl-spare-seconds": "1",
+                   "curl-fixed-requests": "1", "curl-parallel-requests": "1"}
+        with Origin(size=128 << 10, latency=0, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            player.play(origin.url)
+            player.play(origin.url)
+            self.assertEqual(len(set(origin.peers)), 1)
+            time.sleep(2.2)
+            player.play(origin.url)
+            self.assertEqual(len(set(origin.peers)), 2)
+            self.assertFalse(origin.heads)
+
     def test_a_preconnect_carries_the_first_request(self):
         # The app knows the server before it knows the file. The connection it
         # asks for then must be the one the load's first request goes out on,

@@ -2472,12 +2472,13 @@ static MP_THREAD_VOID curl_thread(void *arg)
             {
                 // Opening is a blocking read too. A speculative range cannot
                 // spend the viewer's budget while earlier bytes still play.
-                int64_t clock = learning_time(ctx, service_now);
-                if (!p->retry.deadline_ns && !ctx->playback_paused) {
+                bool opening = !p->probed && !p->nested;
+                int64_t clock = opening ? service_now : learning_time(ctx, service_now);
+                if (opening && !p->retry.deadline_ns) {
+                    p->retry.deadline_ns = clock + MP_TIME_S_TO_NS(5);
+                } else if (!p->retry.deadline_ns && !ctx->playback_paused) {
                     mp_mutex_lock(&p->mtx);
-                    if (!p->probed)
-                        p->retry.deadline_ns = clock + MP_TIME_S_TO_NS(15);
-                    else if (p->consumer_waiting && !stream_readable(p))
+                    if (!p->probed || (p->consumer_waiting && !stream_readable(p)))
                         p->retry.deadline_ns = mp_curl_read_deadline(clock, ctx->buffer_seconds);
                     mp_mutex_unlock(&p->mtx);
                 }
@@ -2492,7 +2493,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
                             start_request(p);
                         p->next_service_ns = 0;
                     }
-                    if (p->retry.deadline_ns && !ctx->playback_paused)
+                    if (p->retry.deadline_ns && (opening || !ctx->playback_paused))
                         next_retry = MPMIN(next_retry, service_now + (p->retry.deadline_ns - clock));
                     if (p->retry.resume_ns)
                         next_retry = MPMIN(next_retry, p->retry.resume_ns);
@@ -3806,6 +3807,9 @@ static void finalize_probe(struct priv *p)
                p->content_size, p->seekable, ctype ? ctype : "-");
     }
 
+    // Opening uses wall time. Reads use the pause-adjusted playback clock.
+    if (!p->nested)
+        p->retry.deadline_ns = 0;
     mp_mutex_lock(&p->mtx);
     p->probed = true;
     mp_cond_broadcast(&p->cond);
@@ -5401,8 +5405,10 @@ static bool retry_transfer(struct priv *p, CURL *curl, struct range_desc *range,
     curl_easy_getinfo(curl, CURLINFO_RETRY_AFTER, &after);
     if (!p->retry.pending)
         p->retry.deadline_ns = 0;
-    int64_t left = p->retry.deadline_ns ? p->retry.deadline_ns - learning_time(p->ctx, now)
-                                        : MP_TIME_S_TO_NS(15);
+    bool opening = !p->probed && !p->nested;
+    int64_t clock = opening ? now : learning_time(p->ctx, now);
+    int64_t left = p->retry.deadline_ns ? p->retry.deadline_ns - clock
+                                        : MP_TIME_S_TO_NS(opening ? 5 : 15);
     if (after > 0)
         delay = MP_TIME_S_TO_NS(after > MP_TIME_NS_TO_S(left) ? MPMIN(4, after) : after);
     bool *pending = range ? &range->retry_pending : &p->retry.primary;

@@ -1043,8 +1043,9 @@ class CurlTransport(unittest.TestCase):
             started = time.monotonic()
             with self.assertRaisesRegex(AssertionError, "before file-loaded: error=-21"):
                 player.play(origin.url, timeout=20)
-            self.assertGreaterEqual(time.monotonic() - started, 14.9)
-            self.assertEqual(len(origin.tokens), 4)
+            self.assertGreaterEqual(time.monotonic() - started, 4.9)
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertEqual(len(origin.tokens), 2)
 
     def test_seek_stop_and_quit_interrupt_retry_after(self):
         for command in ("seek", "stop", "quit"):

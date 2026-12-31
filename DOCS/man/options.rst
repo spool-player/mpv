@@ -6073,8 +6073,9 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     Dropped connections back off from 250 ms to 4 seconds. HTTP 429 and 5xx
     responses also retry the initial request and ignore the attempt count.
     They honor Retry-After, limiting a wait to 4 seconds if it would exceed
-    the remaining budget. Retries stop after 15 seconds of waiting for data,
-    excluding user pauses. A parallel range refused with 429, or with 503
+    the remaining budget. Retries stop after 5 seconds while opening. During
+    playback, the 15-second limit starts when at most one second remains
+    buffered and excludes user pauses. A parallel range refused with 429, or with 503
     while other lanes receive data, lowers the concurrency limit. It rises
     one lane at a time, with longer waits on repeated refusals (up to
     30 seconds). For HLS, a missing file or one failed segment is skipped.

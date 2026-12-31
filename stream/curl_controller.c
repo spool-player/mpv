@@ -821,14 +821,14 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
     // Compare independent, busy lanes only with room for a trial.
     // A measured deficit can still refill directly above. A serial
     // origin supplies no per-connection rate and keeps its own test.
-    bool independent = c->refill_floor || o->received_per_second > 0;
+    bool independent = c->refill_ns || o->received_per_second > 0;
     if (independent && !o->cache_target_reached &&
         (!o->buffer_valid || o->buffer_seconds < ample_buffer_seconds / 3))
         return selected;
     bool recovery = c->urgency >= recovery_urgency || (c->negative_since_ns && o->now_ns - c->negative_since_ns >= SECOND)
         || (c->deficit_since_ns && o->now_ns - c->deficit_since_ns >= SECOND);
     int best = mp_curl_controller_best(c, o->max_requests);
-    if (recovery && best != selected && (!independent || best > selected) &&
+    if (recovery && best > selected &&
         c->counts[best - 1].playback_samples
         && c->counts[best - 1].capacity > o->capacity / .9) {
         c->target_requests = best;

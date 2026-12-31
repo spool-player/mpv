@@ -762,6 +762,23 @@ static void refill_uses_the_sustained_lane_rate(void)
     assert(c.target_requests == 13 && c.action == MP_CURL_RESTORE);
 }
 
+static void recovery_cannot_restore_a_smaller_burst_count(void)
+{
+    // Eight delivered 57 Mbit/s earlier. At 13 only eleven lanes
+    // are busy, so there is no fresh rate for all thirteen.
+    struct mp_curl_observation o = observation(13);
+    o.max_requests = 16;
+    o.capacity = 47000000 / 8;
+    o.demand_bps = 60000000;
+    o.buffer_seconds = .6;
+    struct mp_curl_controller c = {.refill_ns = o.now_ns - SECOND / 2};
+    c.counts[7] = (struct mp_curl_count_evidence){
+        .samples = 1, .playback_samples = 1, .capacity = 57000000 / 8, .profile = o.profile,
+    };
+    assert(mp_curl_controller_decide(&c, &o) == 13);
+    assert(!c.experiment);
+}
+
 static void independent_lanes_need_a_reserve_before_a_trial(void)
 {
     struct mp_curl_controller c = {0};
@@ -902,6 +919,7 @@ int main(void)
     refill_uses_the_sustained_lane_rate();
     early_burst_cannot_undo_a_measured_refill();
     independent_lanes_need_a_reserve_before_a_trial();
+    recovery_cannot_restore_a_smaller_burst_count();
     interrupted_trial_must_serve_the_reader();
     seek_leaves_the_old_trial_behind();
     seeks_bound_speculative_bytes();

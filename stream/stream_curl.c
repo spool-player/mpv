@@ -4539,7 +4539,10 @@ static void size_ranges(struct priv *p)
     int lanes = MPCLAMP(p->selected_requests, 1, 16);
     // Only the requests actually starting share the ring. A ceiling of
     // eight must not cut a single active lane down to 64 KiB.
-    if (p->next_schedule == p->primary_end && (lanes > 1 || p->primary_done))
+    // A refused batch leaves the surviving connections with a larger
+    // share too. Keep the holes intact and resize the following ranges.
+    if ((p->next_schedule == p->primary_end && (lanes > 1 || p->primary_done)) ||
+        (p->retry.pending && p->lane_limit < p->opts->parallel_requests))
         p->segment_size = MPMAX(p->segment_size, initial_range_size(p, lanes));
     double path_rtt_ms = shortest_rtt_ms(p);
     double ttfb_ms = shorter(p->least_ttfb_ms, p->least_ttfb_before_ms);

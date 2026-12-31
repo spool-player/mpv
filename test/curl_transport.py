@@ -974,6 +974,18 @@ class CurlTransport(unittest.TestCase):
                     self.assertEqual(result["metrics"]["selected-requests"], limit)
                     self.assertEqual(origin.excess_connections, refused)
 
+    def test_surviving_connection_gets_the_full_ring(self):
+        with Origin(size=4 << 20, latency=.02, per_lane=4 << 20,
+                    connection_limit=1, excess=503) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                    "demuxer-rawaudio-rate": "48000"})) as player:
+            origin.payload = origin.pcm
+            player.configure(1, max_requests=4, fixed_requests=4)
+            player.play(origin.url, timeout=12)
+            self.assertTrue(origin.limited.is_set())
+            self.assertTrue(any(end - start >= 256 << 10 for start, end in origin.requests
+                                if start >= 1 << 20))
+
     def test_one_connection_ceiling_survives_a_jump(self):
         options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
                    "curl-spare-connections": "2", "demuxer": "rawaudio",

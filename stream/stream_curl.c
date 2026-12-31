@@ -3704,7 +3704,10 @@ static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
     char origin[512];
     bool known = resolved && canonical_origin(resolved, origin, sizeof(origin));
     char *target = NULL;
-    if (!known || (sensitive && strcmp(origin, p->origin) != 0))
+    // After the first origin change, the active request already has
+    // only playback headers. Still resolve the final origin while opening.
+    bool stripped = p->redirects && p->probed && !p->refreshing;
+    if (!known || (sensitive && !stripped && strcmp(origin, p->origin) != 0))
         target = talloc_strdup(NULL, known ? resolved : "");
     curl_free(resolved);
     return target;
@@ -5907,9 +5910,9 @@ static void on_cancel(void *ctx)
 
 // Configuration and initial setup
 
-// A playlist can require these fields on another server. Match the whole
+// Playback can require these fields on another server. Match the whole
 // name and never forward a second line embedded in an allowed field.
-static bool nested_playback_header(const char *field)
+static bool playback_header(const char *field)
 {
     bstr name, value;
     if (strpbrk(field, "\r\n") || !bstr_split_tok(bstr0(field), ":", &name, &value))
@@ -5924,14 +5927,14 @@ static struct curl_slist *build_header_list(struct priv *p, bool original)
     struct curl_slist *list = NULL;
     bool full = original && !p->foreign_nested;
     const char *referrer = p->net_opts->referrer;
-    if (referrer && referrer[0] && (full || (p->nested && !strpbrk(referrer, "\r\n")))) {
+    if (referrer && referrer[0] && !strpbrk(referrer, "\r\n")) {
         char *h = talloc_asprintf(NULL, "Referer: %s", referrer);
         list = curl_slist_append(list, h);
         talloc_free(h);
     }
     char **fields = p->net_opts->http_header_fields;
     for (int i = 0; fields && fields[i]; i++) {
-        if (full || (p->nested && nested_playback_header(fields[i])))
+        if (full || playback_header(fields[i]))
             list = curl_slist_append(list, fields[i]);
     }
     list = curl_slist_append(list, "Icy-MetaData: 1");

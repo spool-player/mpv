@@ -2221,7 +2221,7 @@ class CurlTransport(unittest.TestCase):
                 self.assertTrue(server.requests)
                 self.assertGreaterEqual(len(server.tokens), 3)
                 self.assertEqual(set(server.tokens), {("media", None if redirect else "secret")})
-                self.assertEqual(server.referrers[0], None if redirect else entry.url)
+                self.assertEqual(server.referrers[0], entry.url)
                 self.assertEqual(set(server.referrers[1:]), {entry.url})
                 if redirect:
                     self.assertEqual(entry.tokens, [("redirect", "secret")])
@@ -2272,9 +2272,6 @@ class CurlTransport(unittest.TestCase):
                         for name in ("Authorization", "Cookie", "X-Test-Token", "X-Plex-Token",
                                      "X-Emby-Token", "Accept-Token"):
                             self.assertNotIn(name, headers)
-                        if path == root:
-                            self.assertNotIn("Referer", headers)
-                            continue
                         self.assertEqual(headers.get("Referer"), entry.url)
                         self.assertEqual(headers.get("User-Agent"), "Fixture")
                         self.assertEqual(headers.get("Origin"), "https://example.org")
@@ -2313,7 +2310,7 @@ class CurlTransport(unittest.TestCase):
                 self.assertFalse(media.cookie_seen)
                 self.assertEqual(set(media.tokens), {("media", None)})
                 self.assertEqual(set(media.authorizations), {("GET", None)})
-                self.assertEqual(set(media.referrers), {None})
+                self.assertEqual(set(media.referrers), {entry.url})
                 self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
                 self.assertTrue(output.read_bytes() == media.pcm)
 
@@ -2426,13 +2423,42 @@ class CurlTransport(unittest.TestCase):
                     player.play(entry.url)
                 self.assertTrue(media.requests)
 
-    def test_redirect_strips_referrer(self):
+    def test_range_redirect_after_open_keeps_only_playback_headers(self):
+        with Origin(size=4 << 20, etag='"v1"') as entry, Origin(size=4 << 20, etag='"v1"') as media, \
+                Origin(size=4 << 20, etag='"v1"') as mirror:
+            entry.redirects["/fixture.wav"] = media.url
+            media.redirect_ranges = mirror.url
+            fields = ["Authorization: Bearer fixture", "Cookie: fixture=1", "X-Fixture-Token: fixture",
+                      "Accept: audio/wav", "Origin: " + entry.url, "Accept-Language: en"]
+            seen = []
+
+            def allow(path, headers):
+                seen.append(headers)
+                return True
+
+            mirror.allow_headers = allow
+            options = {"referrer": entry.url, "http-header-fields": ",".join(fields),
+                       "user-agent": "Fixture"}
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.play(entry.url, timeout=12)
+            self.assertTrue(mirror.requests)
+            self.assertTrue(seen)
+            for headers in seen:
+                for name in ("Authorization", "Cookie", "X-Fixture-Token"):
+                    self.assertNotIn(name, headers)
+                self.assertEqual(headers.get("Referer"), entry.url)
+                self.assertEqual(headers.get("User-Agent"), "Fixture")
+                self.assertEqual(headers.get("Accept"), "audio/wav")
+                self.assertEqual(headers.get("Origin"), entry.url)
+                self.assertEqual(headers.get("Accept-Language"), "en")
+
+    def test_redirect_keeps_playback_referrer(self):
         for status in (301, 302, 303, 307, 308):
             with self.subTest(status=status), Origin(size=1 << 20) as entry, Origin(size=1 << 20) as media:
                 entry.redirect_status = status
                 target = media.url.removeprefix("http:") if status == 307 else media.url
                 entry.redirects = {"/fixture.wav": target}
-                referrer = entry.url + "?key=fixture"
+                referrer = entry.url
                 options = {"referrer": referrer}
                 if status != 302:
                     options["http-header-fields"] = "X-Fixture-Token: secret"
@@ -2442,7 +2468,7 @@ class CurlTransport(unittest.TestCase):
                 finally:
                     player.close()
                 self.assertEqual(entry.referrers, [referrer])
-                self.assertEqual(set(media.referrers), {None})
+                self.assertEqual(set(media.referrers), {entry.url})
                 self.assertEqual(set(media.tokens), {("media", None)})
 
     def test_redirect_chain_ranges_start_at_final_origin(self):
@@ -2455,8 +2481,8 @@ class CurlTransport(unittest.TestCase):
             finally:
                 player.close()
         self.assertGreater(len(media.requests), 1)
-        self.assertEqual(relay.referrers, [None, None])
-        self.assertEqual(set(media.referrers), {None})
+        self.assertEqual(relay.referrers, [entry.url, entry.url])
+        self.assertEqual(set(media.referrers), {entry.url})
 
     def test_redirect_after_probe_refuses_credentialed_ranges(self):
         with Origin(etag='"v1"') as entry, Origin(size=1 << 20) as media:

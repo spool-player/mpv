@@ -260,6 +260,41 @@ static void hysteresis(void)
     assert(c.experiment && c.candidate == 1);
 }
 
+// A machine or link that hiccups during a comparison says nothing about the
+// smaller count. With a full buffer it is compared again soon after.
+static void disturbed_exploration_runs_again(void)
+{
+    struct mp_curl_controller c = { 0 };
+    struct mp_curl_observation o = observation(4);
+    o.demand_bps = 1536000;
+    o.capacity = 1000000;
+    o.buffer_seconds = 20;
+    o.profile.range_bytes = 64 * 1024;
+    o.cache_target_reached = true;
+    o.explore = true;
+    mp_curl_controller_decide(&c, &o);
+    o.now_ns += 9 * SECOND;
+    mp_curl_controller_decide(&c, &o);
+    assert(c.experiment && c.candidate == 3);
+    complete(&c, &o, 1000000);
+    complete(&c, &o, 750000);
+    assert(complete(&c, &o, 800000) == 4);
+    assert(c.reason == MP_CURL_REASON_INCONCLUSIVE && !c.experiment);
+    o.capacity = 1000000;
+    o.buffer_seconds = 20;
+    o.now_ns += SECOND;
+    mp_curl_controller_decide(&c, &o); // retire back to the baseline
+    for (int n = 0; n < 9 && !c.experiment; n++) {
+        o.now_ns += SECOND;
+        mp_curl_controller_decide(&c, &o);
+    }
+    assert(c.experiment && c.candidate == 3);
+    complete(&c, &o, 1000000);
+    complete(&c, &o, 750000);
+    assert(complete(&c, &o, 1000000) == 3);
+    assert(c.reason == MP_CURL_REASON_ACCEPTED);
+}
+
 static void startup_physics_and_doubling(void)
 {
     struct mp_curl_controller c = { 0 };
@@ -452,6 +487,7 @@ int main(void)
     constraints_and_invalidations();
     fixed_and_stall();
     hysteresis();
+    disturbed_exploration_runs_again();
     startup_physics_and_doubling();
     trial_range_amortizes_high_rtt_demand();
     slow_origin_on_near_path();

@@ -162,15 +162,21 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
     return bounded_count(desired, maximum);
 }
 
+// A downward trial that could not finish is not retried on the same path when
+// playback had little buffered: each attempt starves an already waiting
+// consumer. With a full buffer it costs nothing and may run again.
+static bool starves_consumer(const struct mp_curl_controller *c)
+{
+    return c->candidate && c->candidate < c->baseline && c->trial_buffer_seconds < 8;
+}
+
 static void retire(struct mp_curl_controller *c, int reason)
 {
     // Only a completed comparison earns the full pause before the next one;
     // a disturbed trial may be retried after eight seconds.
     if (c->experiment && (reason == MP_CURL_REASON_INCONCLUSIVE || reason == MP_CURL_REASON_DEADLINE)) {
         c->last_trial_ns = c->last_now_ns - 22 * SECOND;
-        // A downward trial that could not finish is not retried on the same
-        // path either: each attempt starves an already waiting consumer.
-        if (c->candidate && c->candidate < c->baseline) {
+        if (starves_consumer(c)) {
             c->counts[c->candidate - 1].rejected_ns = c->last_now_ns;
             c->counts[c->candidate - 1].rejected_capacity = c->previous_capacity;
         }
@@ -543,10 +549,9 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
                 || (fewer && (adequate || c->candidate_capacity >= reference * .95)));
         int candidate = c->candidate;
         if (spread > .15) {
+            bool starves = starves_consumer(c);
             retire(c, MP_CURL_REASON_INCONCLUSIVE);
-            // An unsettled path is no reason to keep starving playback with
-            // the same downward trial; wait for it to change, as on rejection.
-            if (fewer) {
+            if (starves) {
                 c->counts[candidate - 1].rejected_ns = o->now_ns;
                 c->counts[candidate - 1].rejected_capacity = reference;
             }
@@ -572,8 +577,8 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
                 e->rejected_ns = o->now_ns;
                 e->rejected_capacity = accepted ? c->candidate_capacity : reference;
             }
+            c->last_trial_ns = o->now_ns;
         }
-        c->last_trial_ns = o->now_ns;
         return c->target_requests;
     }
     c->action = MP_CURL_HOLD;

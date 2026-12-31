@@ -409,6 +409,29 @@ static void ample_buffer_may_shrink_during_a_trial(void)
     }
 }
 
+static void startup_uses_the_recurring_wait_and_window(void)
+{
+    struct mp_curl_startup_input in = {
+        .max_requests = 16, .demand_bps = 96000000, .rtt_ms = 100,
+        .ttfb_ms = 200, .response_ms = 200, .receive_window_bytes = 256 * 1024,
+    };
+    // At 21 MB/s, 200 ms of work needs 4.2 MB in flight. Repeated
+    // response latency includes one RTT, it must not be counted twice.
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 16);
+    in.response_ms = in.ttfb_ms = 100;
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 9);
+    in.receive_window_bytes = 0;
+    assert(mp_curl_controller_startup_requests(NULL, &in) <= 8);
+    in.rtt_ms = 1;
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 1);
+    assert(mp_curl_connection_count(16, 96000000, 300, 0, 3 * MIB, 0) == 3);
+    assert(mp_curl_connection_count(16, 96000000, 300, 0, 3 * MIB, 1800000) == 12);
+    assert(mp_curl_connection_count(8, 96000000, 300, 0, 3 * MIB, 1800000) == 8);
+    assert(mp_curl_connection_count(8, 96000000, 1, 27, 3 * MIB, 0) == 1);
+    assert(mp_curl_connection_count(8, 96000000, 100, 0, 0, 0) == 1);
+    assert(mp_curl_connection_count(8, 0, 300, 0, 256 * 1024, 0) == 1);
+}
+
 static void startup_physics_and_doubling(void)
 {
     struct mp_curl_controller c = { 0 };
@@ -651,6 +674,7 @@ static void slow_origin_on_near_path(void)
 
 int main(void)
 {
+    startup_uses_the_recurring_wait_and_window();
     startup_prefers_a_healthy_single_request();
     overlap_short_requests_after_a_fast_multiplexed_prefix();
     saved_winner_is_only_a_first_guess();

@@ -90,6 +90,23 @@ double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb
     return isfinite(ttfb_ms) && ttfb_ms > 0 ? fmin(ttfb_ms, 500) : 0;
 }
 
+int mp_curl_connection_count(int maximum, double demand_bps, double rtt_ms,
+                             double response_ms, uint64_t window, double bytes_per_second)
+{
+    if (!(demand_bps > 0) || !(rtt_ms > 0))
+        return 1;
+    // A warm response already includes the round trip. A sustained sample
+    // includes congestion and loss that an advertised window cannot reveal.
+    double wait = fmax(rtt_ms, response_ms) / 1000;
+    double rate = window ? window / wait : INFINITY;
+    if (bytes_per_second > 0)
+        rate = fmin(rate, bytes_per_second);
+    if (!(rate > 0))
+        return 1;
+    double sockets = ceil(demand_headroom * demand_bps / 8 / rate);
+    return bounded_count((int)clamp(sockets, 1, 16), maximum);
+}
+
 int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
                                         const struct mp_curl_startup_input *in)
 {
@@ -128,24 +145,14 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
     int physics = 1;
     if (rtt_ms >= 35 && demand_bps > 0) {
         double rtt_s = rtt_ms / 1000.0;
-        double target_bytes_per_sec = demand_headroom * demand_bps / 8.0;
+        int window_lanes = mp_curl_connection_count(maximum, demand_bps, rtt_ms,
+                                                    in->response_ms, in->receive_window_bytes, 0);
 
-        // 1. Per-socket receive-window BDP floor: when a single socket's window
-        //    cannot carry 1.75x demand over this RTT, open enough sockets up front.
-        int window_lanes = 1;
-        if (in->receive_window_bytes > 0) {
-            double single_socket_rate = (double)in->receive_window_bytes / rtt_s;
-            if (single_socket_rate > 0 && target_bytes_per_sec > single_socket_rate)
-                window_lanes = (int)ceil(target_bytes_per_sec / single_socket_rate);
-        }
-
-        // 2. TCP IW10 slow-start warmup floor: a fresh TCP connection starts at
-        //    ~14.6 KiB and doubles once per RTT. Size parallel connections so
-        //    startup / uncached seek fills ~1.5s of media within ~0.6s instead
-        //    of stalling through 6-8 serial slow-start RTTs.
+        // Estimate the sockets needed for the first half second of media
+        // while a fresh connection is still growing from an assumed IW10.
         int warmup_lanes = 1;
         if (rtt_ms >= 50) {
-            double startup_bytes = clamp(1.5 * demand_bps / 8.0, 512.0 * 1024.0, 6.0 * MIB);
+            double startup_bytes = clamp(.5 * demand_bps / 8.0, 256.0 * 1024.0, 6.0 * MIB);
             int target_rtts = (int)clamp(floor(0.6 / rtt_s), 2.0, 5.0);
             double iw_budget = 14600.0 * (double)((1 << target_rtts) - 1);
             if (iw_budget > 0)

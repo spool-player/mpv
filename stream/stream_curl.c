@@ -4387,14 +4387,12 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
 #if HAVE_SOCKET_PROBES
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *socket = &p->ctx->sockets[n];
-        if (socket->fd == CURL_SOCKET_BAD || !socket->tcp)
+        if (socket->fd == CURL_SOCKET_BAD || !socket->tcp || elsewhere(p, socket))
             continue;
         conns++;
         if (socket->state.rtt_us >= 0)
             rtt_ms = MPMAX(rtt_ms, socket->state.rtt_us / 1000.0);
-        // A large advertised window does not mean a cold connection has
-        // already ramped up to drain that much data in a round trip.
-        int64_t window = p->startup && socket->state.read_space ? socket->state.read_space : socket->state.link.window;
+        int64_t window = socket->state.link.window;
         if (window > 0)
             rcv_wnd = rcv_wnd ? MPMIN(rcv_wnd, (uint64_t)window) : (uint64_t)window;
     }
@@ -4405,6 +4403,31 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
         *out_rcv_wnd = rcv_wnd;
     if (out_tcp_conns)
         *out_tcp_conns = conns;
+}
+
+// A cold socket's read space is not its growth limit. These are initial
+// payload estimates only. Never shrink a window the socket has demonstrated.
+static uint64_t initial_window(const struct priv *p, uint64_t advertised)
+{
+    int64_t limit = p->ctx->host_autotune_max;
+    uint64_t estimate = 0;
+#if defined(__linux__)
+    // Linux include/net/tcp.h, tcp_win_from_space: adv_win_scale=1 on
+    // webOS 5.4 kernels, TCP_DEFAULT_SCALING_RATIO on 6.12. The actual
+    // payload fraction can change as packets arrive.
+    if (limit > 0)
+        estimate = (uint64_t)limit / 2;
+#elif defined(__APPLE__)
+    // XNU 12377.121.6 tcp_input.c (autorcvbufmax) and tcp_subr.c (tcp_init).
+    // The 2 MiB base can grow on larger devices. A sandbox can hide sysctl.
+    estimate = limit > 0 ? (uint64_t)limit : 2 << 20;
+#else
+    // Windows SIO_TCP_INFO reports the live RcvWnd. The scaling bound
+    // varies with policy and is not a commitment to allocate that much.
+    (void)limit;
+#endif
+    estimate = MPMAX(estimate, advertised);
+    return estimate ? estimate : 256 << 10; // unknown, assumed cold allowance
 }
 
 // The shortest round trip seen on this path, or answer, which holds one. Our
@@ -4986,12 +5009,8 @@ static void fill_dynamic(struct priv *p)
         double tcp_rtt_ms = -1;
         uint64_t rcv_wnd = 0;
         inspect_tcp_sockets(p, &tcp_rtt_ms, &rcv_wnd, NULL);
-        // When a high-RTT path has not yet reported a kernel receive window
-        // (e.g. first RTT before sample_sockets), assume a conservative 256 KiB
-        // ceiling so startup opens enough parallel sockets immediately.
-        double measured_rtt_ms = mp_curl_path_rtt_ms(tcp_rtt_ms, p->connect_rtt_ms, 0);
+        double measured_rtt_ms = mp_curl_path_rtt_ms(shortest_rtt_ms(p), tcp_rtt_ms, 0);
         double eff_rtt_ms = mp_curl_path_rtt_ms(measured_rtt_ms, 0, p->ttfb_ms);
-        uint64_t est_wnd = rcv_wnd > 0 ? rcv_wnd : (eff_rtt_ms >= 50 ? (256ULL << 10) : 0);
         const struct curl_handle_ref *probe = &p->primary_ref;
         int64_t wait = probe->first_byte_ns - probe->started_ns;
         int64_t body = probe->last_progress_ns - probe->first_byte_ns;
@@ -5007,7 +5026,9 @@ static void fill_dynamic(struct priv *p)
             .demand_bps = p->ctx->media_bitrate,
             .rtt_ms = measured_rtt_ms,
             .ttfb_ms = p->ttfb_ms,
-            .receive_window_bytes = est_wnd,
+            .response_ms = p->answers >= 2 || p->least_ttfb_before_ms > 0
+                ? shorter(p->least_ttfb_ms, p->least_ttfb_before_ms) : 0,
+            .receive_window_bytes = initial_window(p, rcv_wnd),
             .multiplex_range_bytes = overlap ? probe->received : 0,
             .now_ns = now,
             .startup_age_ns = now - p->startup_ns,

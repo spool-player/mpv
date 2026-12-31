@@ -118,6 +118,7 @@ struct mp_curl_startup_input {
     double demand_bps;
     double rtt_ms;
     double ttfb_ms;
+    double response_ms; // shortest repeated answer, including the RTT
     uint64_t receive_window_bytes;
     uint64_t multiplex_range_bytes;
     int64_t now_ns;
@@ -133,6 +134,10 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
 int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl_observation *o);
 int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum);
 double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb_ms);
+// Connections share neither transport credit nor congestion control. Multiple
+// requests on one connection can hide response time but share both limits.
+int mp_curl_connection_count(int maximum, double demand_bps, double rtt_ms,
+                             double response_ms, uint64_t window, double bytes_per_second);
 // Physics-based initial/seek lane count: stays at 1 when a proven, healthy
 // single-request prior satisfies demand without a stalled prefix; otherwise
 // sizes immediately to clear TCP IW10 slow-start and per-socket receive-window

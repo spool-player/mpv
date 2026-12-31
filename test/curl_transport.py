@@ -1913,6 +1913,21 @@ class CurlTransport(unittest.TestCase):
                 playing.close()
                 parked.close()
 
+    def test_broken_handshake_is_network_but_bad_certificate_is_not(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            make_certificate(tls)
+            # Plain HTTP on a TLS port fails the handshake before a certificate.
+            for certificate in (False, True):
+                with self.subTest(certificate=certificate), \
+                        Origin(size=4096, tls=tls if certificate else None) as origin, \
+                        contextlib.closing(Player(LIBRARY, **{"tls-verify": "yes"})) as player:
+                    error = -13 if certificate else -21
+                    with self.assertRaisesRegex(AssertionError, f"before file-loaded: error={error}"):
+                        player.play(origin.url.replace("http:", "https:"), timeout=8)
+
     def test_cores_share_tls_sessions(self):
         # Every playback starts a new core. A second core must resume the
         # first core's TLS session instead of a full handshake, while each

@@ -4135,6 +4135,7 @@ static bool is_recoverable_error(CURLcode code)
     case CURLE_GOT_NOTHING:
     case CURLE_COULDNT_CONNECT:
     case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_SSL_CONNECT_ERROR:
     case CURLE_HTTP2:
     case CURLE_HTTP2_STREAM:
     case CURLE_HTTP3:

@@ -5751,6 +5751,14 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
             // The survivor owns the bytes. Back off new work without
             // queuing a third copy or leaving a retry timer stranded.
             retry_succeeded(p, &range->retry_pending);
+        } else if (!aborted && p->evidence_http == 20 &&
+                   (code == CURLE_HTTP2_STREAM ||
+                    (!request->response_ok && is_recoverable_error(code))))
+        {
+            // A reset can also surface as a failed connection if curl
+            // retries REFUSED_STREAM on a new socket. Reduce concurrency
+            // without downgrading or retrying the surviving transfer.
+            limit_lanes(p, p->selected_requests - 1, mp_time_ns());
         }
         return;
     }

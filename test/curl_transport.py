@@ -1512,8 +1512,10 @@ class CurlTransport(unittest.TestCase):
             result = player.play(origin.url, timeout=12)
             self.assertEqual(len(limited), 2)
             lanes = [m["selected-requests"] for _, m in result["samples"]]
-            first = lanes.index(2)
-            self.assertEqual(max(lanes[first:]), 2)
+            # Two stay, or one if another was between two ranges just then.
+            after = lanes[lanes.index(4):]
+            first = next(n for n, count in enumerate(after) if count < 4)
+            self.assertLessEqual(max(after[first:]), 2)
 
     def test_pause_does_not_consume_the_outage_limit(self):
         with Origin(size=5 << 20, latency=.005, per_lane=8 << 20) as origin, \

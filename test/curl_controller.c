@@ -529,8 +529,7 @@ static void sixteen_cold_sockets_can_cover_a_distant_remux(void)
         int room = rooms[i];
         struct mp_curl_range_plan plan = mp_curl_playback_range(
             150e6 / 8, .4, 16, 4 * MIB, room * MIB);
-        assert(plan.batch == 64 * MIB);
-        assert(plan.piece * 16 == (room < 64 ? room : 64) * MIB);
+        assert(plan.batch == 32 * MIB && plan.piece == 2 * MIB);
     }
 }
 
@@ -540,7 +539,7 @@ static void widen_only_for_independent_sockets_on_a_distant_path(void)
         .max_requests = 32, .independent = true,
         .demand_bps = 150e6, .rtt_ms = 400, .receive_window_bytes = 256 * 1024,
     };
-    assert(mp_curl_controller_startup_requests(NULL, &in) == 16);
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 28);
     assert(mp_curl_playback_limit(32, 8, 150e6, 400, true) == 16);
     assert(mp_curl_playback_limit(32, 16, 150e6, 400, false) == 16);
     assert(mp_curl_playback_limit(32, 16, 150e6, 100, true) == 16);
@@ -562,9 +561,8 @@ static void widen_only_for_independent_sockets_on_a_distant_path(void)
         else
             assert(c.action == MP_CURL_HOLD);
         struct mp_curl_range_plan plan = mp_curl_playback_range(
-            150e6 / 8, .4, 1.2, sockets, 3 * MIB, 4 * MIB, 4 * MIB, 128 * MIB);
-        assert(plan.piece * sockets <= 64 * MIB);
-        assert(plan.piece * sockets >= 63 * MIB);
+            150e6 / 8, .4, sockets, 4 * MIB, 128 * MIB);
+        assert(plan.piece == 2 * MIB && plan.batch == sockets * plan.piece);
     }
 }
 

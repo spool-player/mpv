@@ -2474,6 +2474,54 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(result["metrics"]["peak-active-requests"], 1)
             self.assertGreaterEqual(max(b - a for a, b in origin.requests), 256 << 10)
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_distant_batch_keeps_working_behind_three_slow_pieces(self):
+        if self.repeated_far_away(120):
+            return
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "curl-parallel-requests": "16", "curl-buffer-size": "4MiB",
+                   "curl-max-request-size": "4MiB", "demuxer-max-bytes": "96MiB"}
+        with Origin(size=72 << 20, latency=.01, etag='"film"', per_lane=3 << 20,
+                    nagle=False) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            late = {}
+            copies = set()
+            busy = []
+
+            def trickle(handler, start, end):
+                with origin.lock:
+                    if end in late:
+                        if start > late[end]:
+                            copies.add(end)
+                        return False
+                    if len(late) >= 3 or start < 4 << 20 or end - start < 512 << 10:
+                        return False
+                    late[end] = start
+                handler.send_response(206)
+                handler.send_header("ETag", origin.etag)
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                handler.send_header("Content-Length", str(end - start))
+                handler.end_headers()
+                # Each slow lane carries 1.5 Mbit/s and still progresses.
+                for offset in range(start, end, 15000):
+                    handler.wfile.write(origin.payload[offset:min(offset + 15000, end)])
+                    time.sleep(.08)
+                return True
+
+            def observe(metrics):
+                if len(late) == 3 and len(copies) < 3 and metrics["reorder-bytes"] > 2 << 20:
+                    busy.append(metrics["active-requests"])
+                return False
+
+            origin.range_response = trickle
+            player.configure(1, max_requests=16, fixed_requests=16, http_mode=2, delivery_bitrate=150000000.)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
+            player.play(origin.url, until=observe, timeout=35)
+            self.assertEqual(len(late), 3)
+            self.assertEqual(copies, set(late))
+            self.assertGreaterEqual(min(busy, default=16), 8)
+
     def test_sixteen_connections_do_not_wait_for_one_trickling_range(self):
         # One admitted connection takes about two seconds for a piece.
         # Further data arriving every 20 ms keeps its inactivity clock fresh.
@@ -3253,7 +3301,7 @@ class CurlTransport(unittest.TestCase):
             player.configure(2, transport_samples=[sample])
             self.assertEqual(player.get("curl-transport-metrics")["playback-epoch"], 2)
             self.assertLess(player.transport_control({"format": 2, "op": 1,
-                "playback-epoch": 2, "joint-extra-grant-bytes": 129 << 20}), 0)
+                "playback-epoch": 2, "joint-extra-grant-bytes": 513 << 20}), 0)
         finally:
             player.close()
 
@@ -4835,9 +4883,9 @@ class CurlTransport(unittest.TestCase):
                         "http-header-fields": "Authorization: Bearer fixture"})) as player:
                 seen = []
                 sample = {"requests": 4, "http-version": 11, "range-bytes": 64 << 10,
-                          "ordered-bytes-per-second": 10000000, "ttfb-ms": 330., "path-rtt-ms": rtt,
+                          "ordered-bytes-per-second": 4000000, "ttfb-ms": 330., "path-rtt-ms": rtt,
                           "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3,
-                          "demand-bps": 60000000, "winner": 1}
+                          "demand-bps": 60000000, "winner": 0}
 
                 def first_reply(handler, start, end):
                     if seen:

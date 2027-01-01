@@ -1827,6 +1827,8 @@ static int mp_property_curl_transport_metrics(void *ctx,
     node_map_add_int64(result, "failed-requests", metrics.failed_requests);
     node_map_add_int64(result, "retry-attempts", metrics.retry_attempts);
     node_map_add_int64(result, "competing-requests", metrics.competing_requests);
+    node_map_add_int64(result, "rescues-won", metrics.rescues_won);
+    node_map_add_int64(result, "rescues-lost", metrics.rescues_lost);
     node_map_add_int64(result, "received-bytes", metrics.received_bytes);
     node_map_add_int64(result, "ordered-available-bytes", metrics.ordered_available_bytes);
     node_map_add_int64(result, "consumer-delivered-bytes", metrics.consumer_delivered_bytes);
@@ -2192,7 +2194,7 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
     }
     if (c->op == 1) {
         if (!strcmp(key, "joint-extra-grant-bytes")) {
-            if (!count || node->u.int64 > (128LL << 20))
+            if (!count || node->u.int64 > (512LL << 20))
                 return false;
             c->joint_extra_grant = node->u.int64;
             return true;

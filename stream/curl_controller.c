@@ -274,8 +274,13 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
     if (in->fixed_requests > 0)
         return bounded_count(in->fixed_requests, maximum);
 
-    // First measure sixteen. A jump can reuse a larger serving set.
-    maximum = bounded_count(in->previous_requests > 16 ? in->previous_requests : 16, maximum);
+    // A long, high-rate path can exhaust sixteen windows before the
+    // first picture. Cover one RTT with 50% reserve in groups of four.
+    double flight = in->demand_bps / 8 * in->rtt_ms / 1000;
+    int opening = 16;
+    if (in->independent && !in->secondary && in->rtt_ms >= 250 && flight >= 4 * MIB)
+        opening = (int)clamp(4 * ceil(1.5 * flight / (4 * 14600 * 32)), 16, MP_CURL_MAX_LANES);
+    maximum = bounded_count(in->previous_requests > opening ? in->previous_requests : opening, maximum);
     if (c && c->line_rate > 0 && in->now_ns - c->refill_ns < 600 * SECOND)
         maximum = bounded_count(c->line_requests, maximum);
     double demand_bps = !in->secondary && isfinite(in->demand_bps) && in->demand_bps > 0
@@ -331,7 +336,7 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
             double lanes = ceil(demand_bps / 8 * rtt_s / (14600 * 32));
             // A TV can spend its entire opening batch in one RTT.
             if (in->rtt_ms >= 250 && demand_bps / 8 * rtt_s >= 2 * MIB)
-                lanes = 16;
+                lanes = opening;
             if (lanes > warmup_lanes)
                 warmup_lanes = (int)fmin(maximum, lanes);
         }
@@ -829,8 +834,8 @@ struct mp_curl_range_plan mp_curl_playback_range(double demand, double rtt, int 
 
     // Eight sockets should cover four round trips. More sockets each
     // get the same piece. A single large window or stalled body must
-    // never inflate the whole batch. 60/300 gives 2 MiB, 150/400 4 MiB.
-    uint64_t target = minimum(maximum, (uint64_t)clamp(ceil(demand * rtt / (2 * MIB)), 1, 16) * MIB);
+    // never inflate the whole batch. Cap the cost of one slow lane.
+    uint64_t target = minimum(maximum, (uint64_t)clamp(ceil(demand * rtt / (2 * MIB)), 1, 2) * MIB);
     uint64_t piece = minimum(target, room / lanes);
     return (struct mp_curl_range_plan){target * lanes, piece};
 }

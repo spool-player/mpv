@@ -319,7 +319,7 @@ struct curl_ctx {
     int64_t experiment_stream;
     int64_t raw_epoch;
     double worker_cpu, demand_ewma, recent_demand;
-    int64_t cpu_window_ns, demand_started_ns, demand_window_ns;
+    int64_t cpu_window_ns, demand_window_ns;
     bool worker_cpu_available;
     struct mp_curl_playback_state playback_state;
     struct mp_curl_budget budget;
@@ -355,7 +355,7 @@ struct curl_ctx {
     int64_t stale_controls, rejected_controls;
     bool background_network;
     int64_t state_updates;
-    double declared_bitrate;
+    double declared_bitrate, file_bitrate;
     double observed_bitrate;
     double video_bitrate;      // of this film when its pictures last played
     int64_t reorder_bytes, peak_reorder_bytes;
@@ -640,6 +640,7 @@ struct priv {
     int segment_lanes;
     double ttfb_ms;
     double least_ttfb_ms, least_ttfb_before_ms; // on `path`, in 64 answers each
+    double file_bitrate; // remembered while a prefetched file waits for its turn
     double body_rate; // bytes/s after the first byte
     uint64_t range_grant;
     bool heavy_path; // distant, and the film needs much at once, with a loan or without
@@ -1967,9 +1968,10 @@ static void forget_playback(struct curl_ctx *ctx)
     ctx->playback_seeking = false;
     ctx->buffer_seconds = 0;
     ctx->state_updates = 0;
-    ctx->demand_started_ns = ctx->demand_window_ns = 0;
+    ctx->demand_window_ns = 0;
     ctx->demand_ewma = ctx->recent_demand = 0;
     ctx->observed_bitrate = ctx->video_bitrate = 0;
+    ctx->file_bitrate = 0;
     ctx->media_bitrate = ctx->declared_bitrate;
 }
 
@@ -3999,10 +4001,11 @@ static void set_control(void *arg)
             ctx->rejected_controls++;
         } else {
             ctx->epoch = c->epoch;
-            ctx->demand_started_ns = ctx->demand_window_ns = 0;
+            ctx->demand_window_ns = 0;
             ctx->demand_ewma = ctx->recent_demand = ctx->video_bitrate = 0;
             ctx->budget.desired_extra = 0;
             ctx->configured = *c;
+            ctx->file_bitrate = 0;
             ctx->declared_bitrate = declared_demand(c);
             ctx->media_bitrate = MPMAX(ctx->observed_bitrate, ctx->declared_bitrate);
             set_background_network(ctx, false);
@@ -4076,8 +4079,7 @@ static void apply_playback_state(struct curl_ctx *ctx)
     double observed = MPMAX(0, state.audio_bitrate) + ctx->video_bitrate * speed;
     int64_t now = mp_time_ns();
     if (observed > 0 && isfinite(observed)) {
-        if (!ctx->demand_started_ns) {
-            ctx->demand_started_ns = now;
+        if (!ctx->demand_window_ns) {
             ctx->demand_window_ns = now;
             ctx->demand_ewma = observed;
         } else {
@@ -4091,11 +4093,11 @@ static void apply_playback_state(struct curl_ctx *ctx)
         }
     }
     ctx->observed_bitrate = observed;
-    ctx->media_bitrate = ctx->demand_started_ns && now - ctx->demand_started_ns >= MP_TIME_S_TO_NS(2)
-        ? MPMAX(ctx->demand_ewma, ctx->recent_demand)
-        : ctx->declared_bitrate * speed;
-    if (state.video_bitrate < 0)
-        ctx->media_bitrate = MPMAX(ctx->media_bitrate, ctx->declared_bitrate * speed);
+    // Keyframe intervals measure media time even during a cache pause.
+    // Use the first one immediately. A quiet scene must not erase the
+    // average demand known from the host or the file header.
+    double average = ctx->declared_bitrate > 0 ? ctx->declared_bitrate : ctx->file_bitrate;
+    ctx->media_bitrate = MPMAX(average * speed, MPMAX(ctx->demand_ewma, ctx->recent_demand));
 }
 
 void mp_curl_set_playback_state(struct mpv_global *global,
@@ -8827,6 +8829,35 @@ static int64_t curl_get_size(struct stream *s)
     return size;
 }
 
+static void use_file_bitrate(struct priv *p)
+{
+    struct curl_ctx *ctx = p->ctx;
+    if (!p->main_playback || p->nested || ctx->stream_id != p->stream_id ||
+        ctx->declared_bitrate > 0 || !p->file_bitrate)
+        return;
+    ctx->file_bitrate = p->file_bitrate;
+    ctx->media_bitrate = MPMAX(ctx->media_bitrate, p->file_bitrate);
+    // The header may itself have taken the whole startup interval.
+    // Give the opening planner its first look at the actual demand.
+    if (p->dynamic_started && !p->long_request && !ctx->state_updates) {
+        p->startup = true;
+        p->building_reserve = true;
+        p->next_service_ns = 0;
+    }
+}
+
+struct file_rate {
+    struct priv *p;
+    double rate;
+};
+
+static void set_file_bitrate(void *arg)
+{
+    struct file_rate *file = arg;
+    file->p->file_bitrate = file->rate;
+    use_file_bitrate(file->p);
+}
+
 static void promote_stream(void *arg)
 {
     struct priv *p = arg;
@@ -8854,6 +8885,7 @@ static void promote_stream(void *arg)
         p->checked_history[0] = p->checked_history[1] = false;
     }
     select_measured_stream(p);
+    use_file_bitrate(p);
     if (p->dynamic_started && !p->long_request) {
         // Keep the prefetched ranges and sockets, but measure playback
         // from takeover. The old film's buffer was not this one's.
@@ -8877,6 +8909,11 @@ static int curl_control(struct stream *s, int cmd, void *arg)
         s->distant = p->distant;
         mp_mutex_unlock(&p->mtx);
         return STREAM_OK;
+    case STREAM_CTRL_SET_FILE_BITRATE: {
+        struct file_rate file = {p, *(double *)arg};
+        mp_dispatch_run(p->ctx->dispatch, set_file_bitrate, &file);
+        return STREAM_OK;
+    }
     case STREAM_CTRL_PROMOTE:
         mp_dispatch_run(p->ctx->dispatch, promote_stream, p);
         return STREAM_OK;

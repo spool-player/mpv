@@ -237,6 +237,8 @@ struct starfish_ctx {
   // With pauseAtDecodeTime the SDK can show the trim frame before Play.
   // This is separate from both user pause and a running clock.
   bool hold_preroll = false;
+  bool show_preroll = false;
+  int64_t preview_ready_ns = INT64_MIN;
   int64_t preview_target_ns = INT64_MIN;
   /* first displayed frame */
   bool play_after_preroll_pending = false;
@@ -675,6 +677,8 @@ static void prepare_segment_timeline_locked(starfish_ctx *ctx,
                                             const char *reason) {
   ctx->started = false;
   ctx->preview_target_ns = INT64_MIN;
+  ctx->preview_ready_ns = INT64_MIN;
+  ctx->show_preroll = false;
   ctx->frame_advanced = false;
   ctx->cache_anchor_ns = INT64_MIN;
   ctx->fed_video_pts_ns = INT64_MIN;
@@ -848,6 +852,12 @@ static bool queue_preview_locked(starfish_ctx *ctx, int64_t pts_ns) {
   double duration = ctx->fps > 0 ? 1 / ctx->fps : 0.05;
   if (pts_ns - ctx->preview_target_ns > duration * 1e9 + 1000000)
     return false;
+  // Feed may return a picture before the core has checked the reserve.
+  // Keep it private until the core actually elects to wait.
+  if (ctx->hold_preroll && !ctx->show_preroll && ctx->play_requested) {
+    ctx->preview_ready_ns = pts_ns;
+    return false;
+  }
   ctx->preview_target_ns = INT64_MIN;
   ctx->ready_frames.push_back({pts_ns / 1e9, pts_ns / 1e9, duration});
   mp_info(ctx->log, "Starfish preroll frame ready pts=%.3f %s Play\n", pts_ns / 1e9,
@@ -1802,7 +1812,9 @@ static void backend_event_cb(void *opaque, enum sf_backend_event_type type,
     int64_t fed = ctx->fed_video_pts_ns;
     if (ctx->feed_inflight && ctx->feed_inflight_stream == STARFISH_STREAM_VIDEO)
       fed = std::max(fed, ctx->feed_inflight_media_pts_ns);
-    if (num_value <= fed && !ctx->frame_advanced)
+    // Once released, publish the first moving picture from the clock.
+    // A late ready event must not insert the still in front of it.
+    if (ctx->hold_preroll && num_value <= fed && !ctx->frame_advanced)
       wake_video = queue_preview_locked(ctx, num_value);
     break;
   }
@@ -2470,6 +2482,17 @@ bool starfish_ctx_get_preroll(struct starfish_ctx *ctx, double *target) {
     return false;
   *target = ctx->play_after_preroll_target_ns / 1e9;
   return true;
+}
+
+void starfish_ctx_show_preroll(struct starfish_ctx *ctx) {
+  std::unique_lock<std::mutex> lk(ctx->lock);
+  if (!ctx->hold_preroll || !ctx->play_after_preroll_pending)
+    return;
+  ctx->show_preroll = true;
+  if (ctx->preview_ready_ns != INT64_MIN && queue_preview_locked(ctx, ctx->preview_ready_ns)) {
+    lk.unlock();
+    wake_stream(ctx, STARFISH_STREAM_VIDEO);
+  }
 }
 
 bool starfish_ctx_arm_cache_hold(struct starfish_ctx *ctx, bool audio_empty, double *pts) {

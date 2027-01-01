@@ -1103,6 +1103,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now);
 static void release_queued_connections(struct priv *p, int64_t now);
 static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
                                 uint64_t *out_rcv_wnd, int *out_tcp_conns);
+static double shortest_rtt_ms(const struct priv *p);
 #if HAVE_SOCKET_PROBES
 #endif
 // All shared queue observations require p->mtx. A gap may exist while the
@@ -3902,10 +3903,12 @@ static void read_ordered(void *arg)
     struct curl_ctx *ctx = s->ctx;
     for (struct priv *p = ctx->streams; p; p = p->metric_next) {
         if (p->stream_id == ctx->stream_id) {
+            double rtt = shortest_rtt_ms(p);
             s->value = (struct mp_curl_ordered) {
                 .stream_id = p->stream_id,
                 .bytes = p->total_ordered,
                 .bitrate = ctx->declared_bitrate,
+                .nearby = rtt > 0 && rtt < 100,
             };
             break;
         }

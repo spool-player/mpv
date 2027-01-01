@@ -75,6 +75,7 @@ struct mp_curl_ordered {
     int64_t stream_id;
     uint64_t bytes;
     double bitrate;
+    bool nearby;
 };
 struct mp_curl_ordered mp_curl_get_ordered(struct mpv_global *global);
 

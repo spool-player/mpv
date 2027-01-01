@@ -19,6 +19,15 @@ static inline bool starfish_audio_ready(bool valid, double pts, double held)
     return valid && pts > held;
 }
 
+// A split AO waits for the first moving picture, one frame past the trim
+// point. Prime for that frame, allowing 1 ms for rounded packet timestamps
+// so the start gate doesn't defer sound by another whole frame.
+static inline double starfish_audio_prime_pts(double target, double delay, double fps)
+{
+    double advance = fps >= 20 && fps <= 120 ? 1 / fps - 0.001 : 0;
+    return target - delay + advance;
+}
+
 // Compare contiguous bytes with the film bitrate, or use the growth of
 // playable time when there is no declared bitrate. Ignore connection warmup
 // once it falls outside the last 1-2 seconds.
@@ -30,6 +39,7 @@ struct starfish_delivery {
     int count;
     int64_t stream;
     double rate;
+    bool nearby;
 };
 
 static inline void starfish_sample(struct starfish_delivery *d, double now,
@@ -71,6 +81,17 @@ static inline double starfish_refill(double minimum, double speed, double rate)
         return speed;
     double deficit = 10 * (speed - rate);
     return deficit > minimum ? deficit : minimum;
+}
+
+// Half a second is enough to cover the decoder starting on a short path.
+// A distant opening can have the same first half-second and then stall.
+// Keep the normal refill rule once we can measure delivery, and on replays.
+static inline double starfish_wait_seconds(const struct starfish_delivery *d,
+                                           double minimum, double speed, bool opening)
+{
+    if (opening && d->nearby && d->rate < 0 && minimum > 0.5 * speed)
+        return 0.5 * speed;
+    return starfish_refill(minimum, speed, d->rate);
 }
 
 // A long refill after repeated starvation must not turn into a high entry

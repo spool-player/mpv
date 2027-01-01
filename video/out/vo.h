@@ -142,6 +142,7 @@ enum mp_voctrl {
     VOCTRL_GET_EXTERNAL_VIDEO_CLOCK,     // struct voctrl_external_video_clock*
     VOCTRL_SET_STARFISH_PREROLL,         // bool*
     VOCTRL_GET_STARFISH_PREROLL,         // double* segment start
+    VOCTRL_SHOW_STARFISH_PREROLL,        // publish the still while gathering
     VOCTRL_ARM_STARFISH_CACHE_HOLD,       // struct voctrl_starfish_cache*
     VOCTRL_SET_PLAYBACK_SPEED,           // double*
     VOCTRL_SET_AUDIO_EXPECTED,           // bool*

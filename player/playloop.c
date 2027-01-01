@@ -857,10 +857,12 @@ static double starfish_wait_target(struct MPContext *mpctx, double now, double r
         stream = ordered.stream_id;
         bytes = ordered.bytes;
         bitrate = ordered.bitrate;
+        d->nearby = ordered.nearby;
 #endif
         starfish_sample(d, now, reserve, stream, bytes, bitrate);
     }
-    return starfish_refill(mpctx->opts->cache_pause_wait, mpctx->opts->playback_speed, d->rate);
+    return starfish_wait_seconds(d, mpctx->opts->cache_pause_wait, mpctx->opts->playback_speed,
+                                 mpctx->starfish_preroll);
 }
 
 static void handle_update_cache(struct MPContext *mpctx)
@@ -936,6 +938,7 @@ static void handle_update_cache(struct MPContext *mpctx)
                 mpctx->starfish_trimmed_start = true;
                 set_starfish_preroll(mpctx, false);
             } else if (!mpctx->starfish_preroll_wait) {
+                vo_control(mpctx->video_out, VOCTRL_SHOW_STARFISH_PREROLL, NULL);
                 mpctx->starfish_preroll_wait = true;
                 mpctx->cache_stop_time = now;
                 force_update = true;

@@ -965,7 +965,7 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
     // in favour of the extra connections. If even the arrivals fall
     // short, a smaller count may be the only way to recover.
     bool saturated = !c->step_from && !c->refill_floor &&
-        (c->line_rate > 0 || selected == o->max_requests) &&
+        (c->line_rate > 0 || selected == o->max_requests || rejected(&c->counts[selected], o)) &&
         fmax(o->capacity, o->received_per_second) < o->demand_bps / 8;
     bool independent = c->refill_ns || o->received_per_second > 0;
     if (independent && !saturated && !o->cache_target_reached &&

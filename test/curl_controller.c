@@ -940,6 +940,20 @@ static void an_unproven_ceiling_can_be_the_problem(void)
     assert(c.experiment && c.candidate == 1);
 }
 
+static void a_downshift_can_continue_after_rejecting_the_larger_counts(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(2);
+    o.demand_bps = 48000000;
+    o.building_reserve = true;
+    o.buffer_seconds = 0;
+    o.capacity = o.received_per_second = 485000;
+    o.ordered_bytes = 2 * MIB;
+    c.counts[2].rejected_ns = c.counts[3].rejected_ns = o.now_ns;
+    mp_curl_controller_decide(&c, &o);
+    assert(c.experiment && c.candidate == 1);
+}
+
 static void a_refill_that_helps_is_kept(void)
 {
     // Sixteen are not enough either, yet they deliver four times as much.
@@ -1176,6 +1190,7 @@ int main(void)
     refill_uses_the_sustained_lane_rate();
     early_burst_cannot_undo_a_measured_refill();
     independent_lanes_need_a_reserve_before_a_trial();
+    a_downshift_can_continue_after_rejecting_the_larger_counts();
     an_unproven_ceiling_can_be_the_problem();
     a_failed_refill_can_try_fewer_with_an_empty_cache();
     a_full_line_gets_its_connections_back();

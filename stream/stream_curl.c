@@ -3243,6 +3243,11 @@ static void read_connections(struct curl_ctx *ctx, struct mp_curl_metrics *metri
     for (struct curl_handle_ref *ref = ctx->handles; ref; ref = ref->next)
         refresh_handle(ref);
     for (struct curl_handle_ref *ref = ctx->handles; ref; ref = ref->next) {
+        if (ref->kind == CURL_HANDLE_DYNAMIC) {
+            struct dynamic_request *request = (struct dynamic_request *)ref;
+            if (request->length > request->fetch_pos)
+                metrics->outstanding_range_bytes += request->length - request->fetch_pos;
+        }
         if (!ref->connection_id)
             continue;
         metrics->streams_per_connection++;

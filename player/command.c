@@ -1820,6 +1820,7 @@ static int mp_property_curl_transport_metrics(void *ctx,
                        metrics.requests_per_stream);
     node_map_add_int64(result, "range-bytes", metrics.range_bytes);
     node_map_add_int64(result, "ring-bytes", metrics.ring_bytes);
+    node_map_add_int64(result, "outstanding-range-bytes", metrics.outstanding_range_bytes);
     node_map_add_int64(result, "started-requests", metrics.started_requests);
     node_map_add_int64(result, "finished-requests", metrics.finished_requests);
     node_map_add_int64(result, "failed-requests", metrics.failed_requests);

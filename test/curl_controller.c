@@ -929,6 +929,35 @@ static void a_jump_after_a_pause_keeps_its_own_count(void)
     assert(mp_curl_controller_decide(&c, &o) >= 8);
 }
 
+static void a_floor_from_a_dip_can_fall_with_a_full_cache(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(4);
+    o.max_requests = 16;
+    o.demand_bps = 20000000;
+    o.buffer_seconds = 6;
+    int steps = 0;
+    play_on_line(&c, &o, 1e9, 200000, 6, &steps);
+    int dip = c.refill_floor;
+    assert(steps && dip >= 12);
+    // The cache filled, and the line is fast again. From now on all
+    // connections together bring no more than the film uses.
+    o.buffer_seconds = 30;
+    o.cache_target_reached = true;
+    for (int fast = 0; fast <= 1; fast++) {
+        for (int n = 0; n < 4 * 60; n++) {
+            o.now_ns += SECOND / 4;
+            o.received_per_second = o.demand_bps / 8;
+            o.capacity = fast ? 12000000 : 200000 * o.requests;
+            o.ordered_bytes += o.demand_bps / 32;
+            mp_curl_controller_tick(&c, &o);
+            if (n % 16 == 0)
+                mp_curl_controller_decide(&c, &o);
+        }
+        assert(fast ? c.refill_floor <= 5 : c.refill_floor == dip);
+    }
+}
+
 static void a_fixed_count_can_still_leave_a_slow_shared_connection(void)
 {
     for (int forced = 0; forced < 2; forced++) {
@@ -1445,6 +1474,7 @@ int main(void)
     a_tie_against_one_baseline_goes_to_fewer();
     a_pause_does_not_hold_back_a_refill();
     a_jump_after_a_pause_keeps_its_own_count();
+    a_floor_from_a_dip_can_fall_with_a_full_cache();
     a_secondary_stream_does_not_inherit_the_film_demand();
     a_safe_reserve_allows_a_cheaper_count_before_the_cache_is_full();
     a_full_line_gets_its_connections_back();

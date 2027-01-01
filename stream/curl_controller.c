@@ -413,9 +413,16 @@ static void review_refill(struct mp_curl_controller *c, const struct mp_curl_obs
         }
         rates[n] = rate;
     }
-    if (count < 4)
+    double lane = count >= 4 ? rates[(count - 1) / 4] : 0;
+    // Behind a full cache all lanes together bring no more than the film
+    // uses. Only the time they were busy, averaged over several complete
+    // phases, shows what one of them can carry.
+    const struct mp_curl_count_evidence *e = &c->counts[bounded_count(o->requests, 16) - 1];
+    if (o->cache_target_reached && e->playback_samples >= 4 && o->now_ns - e->sampled_ns < 60 * SECOND)
+        lane = fmax(lane, e->capacity / o->profile.connections);
+    if (!(lane > 0))
         return;
-    double need = ceil(1.25 * o->demand_bps / 8 / rates[(count - 1) / 4]);
+    double need = ceil(1.25 * o->demand_bps / 8 / lane);
     if (need < c->refill_floor)
         c->refill_floor = need > 1 ? (int)need : 0;
 }

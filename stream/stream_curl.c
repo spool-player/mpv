@@ -6191,6 +6191,7 @@ static void fill_dynamic(struct priv *p)
     }
     if (p->retry.resume_ns || p->stream_error || atomic_load(&p->aborted))
         return;
+    int64_t now = mp_time_ns();
     if (p->pool_transition) {
         if (p->learning_active)
             return;
@@ -6205,11 +6206,18 @@ static void fill_dynamic(struct priv *p)
         struct mp_curl_controller fresh = {0};
         memcpy(fresh.counts, p->controller.counts, sizeof(fresh.counts));
         p->controller = fresh;
-        reset_phase(p, mp_time_ns());
-        if (p->http_limit == 11)
-            begin_http1(p, mp_time_ns());
+        reset_phase(p, now);
+        if (p->http_limit == 11) {
+            // Neither the stream count nor the wait on a broken HTTP/2
+            // connection belongs to the first batch of HTTP/1.1 sockets.
+            if (!p->opts->fixed_requests) {
+                p->selected_requests = 1;
+                p->startup = true;
+                p->startup_ns = now;
+            }
+            begin_http1(p, now);
+        }
     }
-    int64_t now = mp_time_ns();
     if (p->lane_limit < p->opts->parallel_requests && now >= p->recover_lane_ns &&
         !p->retry.pending && !p->ctx->playback_paused && p->ctx->buffer_seconds >= 8)
     {

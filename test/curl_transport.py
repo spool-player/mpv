@@ -3380,6 +3380,69 @@ class CurlTransport(unittest.TestCase):
             self.assertTrue(versions[-1][0].startswith("1.1"), versions)
             self.assertEqual(second["metrics"]["selected-requests"], 1)
 
+    def test_http2_failure_during_a_jump_starts_http1_with_its_own_count(self):
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        for learned in (3, None):
+            with self.subTest(learned=learned):
+                self.check_http2_jump(learned)
+
+    def check_http2_jump(self, learned):
+        # The probe completes on HTTP/2. Stall its following ranges through
+        # their retry, then count the first HTTP/1.1 batch before it can reply.
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=24 << 20, latency=.02, per_lane=4 << 20, etag='"film"') as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url, \
+                contextlib.closing(Player(LIBRARY, **{
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000,
+                    "curl-http-mode": "tcp", "network-timeout": 1,
+                    "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes",
+                })) as player:
+            origin.payload = origin.pcm
+            sample = {"requests": 12, "http-version": 20, "range-bytes": 128 << 10,
+                      "ordered-bytes-per-second": 5000000, "ttfb-ms": 20.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3,
+                      "demand-bps": 1536000, "winner": 1}
+            prior = {**sample, "requests": learned, "http-version": 11,
+                     "updated-at-ms": sample["updated-at-ms"] - 1000}
+            player.configure(1, max_requests=12, delivery_bitrate=1536000.,
+                             primary_origin=url.rsplit("/", 1)[0],
+                             transport_samples=[sample, prior] if learned else [sample])
+            via = threading.local()
+            held = []
+            measured = threading.Event()
+            fallback = threading.Event()
+
+            def remember(path, headers):
+                via.version = headers.get("Via", "")
+                if via.version.startswith("1.1"):
+                    fallback.set()
+                    measured.wait(3)
+                return True
+
+            def stall(start):
+                if start < 16 << 20 or not via.version.startswith("2"):
+                    return
+                with origin.lock:
+                    held.append(start)
+                    if len(held) == 1:
+                        return
+                fallback.wait(8)
+
+            def jump(current):
+                self.assertEqual(current.get("curl-transport-metrics")["selected-requests"], 12)
+                current.command("seek", 100, "absolute+exact")
+                self.assertTrue(fallback.wait(10), held)
+                m = current.get("curl-transport-metrics")
+                measured.set()
+                self.assertEqual(m["selected-requests"], learned or 8)
+                self.assertEqual(m["active-requests"], learned or 8)
+
+            origin.allow_headers = remember
+            origin.before_body = stall
+            player.play(url, loaded=jump, timeout=16)
+            self.assertLess(len(set(held)), len(held))
+
     def test_a_film_that_left_http2_learns_the_connection_limit(self):
         # Two HTTP/1.1 connections are served, others wait without a word.
         # The next film begins with HTTP/2 too and keeps to two from the start.

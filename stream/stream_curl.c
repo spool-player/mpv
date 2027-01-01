@@ -466,7 +466,6 @@ struct dynamic_request {
     size_t fetch_pos;         // next offset in range this transfer writes
     size_t length; // range size; the descriptor may be recycled
     bool response_ok;
-    bool changed;             // retried bytes differ from published bytes
 };
 
 // Per-stream state, owned by the curl thread.
@@ -561,7 +560,8 @@ struct priv {
     int num_requests;
     struct range_desc *ranges; // circular queue, num_ranges entries
     int num_ranges;
-    char *etag;                // strong validator of the primary response
+    char *validator;           // strong ETag or Last-Modified for If-Range
+    bool validator_is_date;
     uint64_t primary_end;
     uint64_t next_schedule;
     bool dynamic_started;
@@ -1013,7 +1013,7 @@ static uint64_t stream_reorder(struct priv *p)
     uint64_t bytes = p->queued_bytes ? p->queued_bytes - (p->ordered_pos - p->queue_pos) : 0;
     // Without a strong validator the leading range's received prefix is
     // deliberately hidden until completion, not reordered behind a gap.
-    if (!p->etag) {
+    if (!p->validator) {
         for (int n = 0; n < p->range_count; n++) {
             const struct range_desc *range = &p->ranges[(p->range_head + n) % p->num_ranges];
             if (range->end <= p->ordered_pos)
@@ -3020,7 +3020,7 @@ static void read_metrics(void *arg)
                 .readable_bytes = readable,
                 .retained_bytes = retained,
                 .reorder_bytes = reorder,
-                .prefix_publication_available = p->etag != NULL,
+                .prefix_publication_available = p->validator != NULL,
             };
         } else {
             metrics->snapshot_truncated = true;
@@ -3734,9 +3734,9 @@ static void publish_range(struct priv *p, struct range_desc *range, int64_t now,
     int64_t old_reorder = stream_reorder(p);
     p->queued_bytes += range->received - range->retained;
     range->retained = range->received;
-    if (p->etag || finished)
+    if (p->validator || finished)
         range->published = range->received;
-    range->complete = range->received == range->end - range->start && (p->etag || finished);
+    range->complete = range->received == range->end - range->start && (p->validator || finished);
     if (range->complete)
         p->served_ranges++;
     uint64_t ordered = advance_ordered(p);
@@ -3770,7 +3770,8 @@ static size_t dynamic_write_callback(char *ptr, size_t size, size_t nmemb,
     size_t bytes = size * nmemb;
     p->ctx->body_callbacks++;
 
-    if (!range || !request->response_ok || atomic_load_explicit(&p->aborted, memory_order_relaxed)
+    if (!range || !request->response_ok || p->stream_error ||
+        atomic_load_explicit(&p->aborted, memory_order_relaxed)
         || bytes > request->length - request->fetch_pos) {
         return CURL_WRITEFUNC_ERROR;
     }
@@ -3782,7 +3783,9 @@ static size_t dynamic_write_callback(char *ptr, size_t size, size_t nmemb,
     size_t overlap = pos < range->received
         ? MPMIN(bytes, range->received - pos) : 0;
     if (overlap && memcmp(range->data + pos, ptr, overlap) != 0) {
-        request->changed = true;
+        // A peer can finish and disarm this handle before the worker
+        // drains curl's completion messages. Record the error now.
+        request_failed(p, MPV_ERROR_LOADING_FAILED);
         return CURL_WRITEFUNC_ERROR;
     }
     memcpy(range->data + pos + overlap, ptr + overlap, bytes - overlap);
@@ -3792,9 +3795,11 @@ static size_t dynamic_write_callback(char *ptr, size_t size, size_t nmemb,
     if (request->fetch_pos > range->received) {
         retry_succeeded(p, &range->retry_pending);
         range->received = request->fetch_pos;
-        if (range->challenger && range->received == request->length) {
-            // Publication can immediately recycle this descriptor. Disarm
-            // the loser now and detach it outside the libcurl callback.
+        if (range->challenger && (!p->validator || range->received == request->length)) {
+            // With no validator the first body owns the whole range.
+            // Never take a suffix from its peer. With a validator both
+            // may contribute until publication recycles the descriptor.
+            // Detach the loser outside the libcurl callback.
             struct dynamic_request *loser = request == range->request
                 ? range->challenger : range->request;
             loser->range = NULL;
@@ -3812,6 +3817,38 @@ static const char *header_value(CURL *c, const char *name)
     if (curl_easy_header(c, name, 0, CURLH_HEADER, -1, &h) == CURLHE_OK)
         return h->value;
     return NULL;
+}
+
+// RFC 9110 sections 8.8.2.2 and 13.1.5. A date is eligible only
+// without an entity tag, even a weak one. Allow a minute for skew
+// between the file and server clocks. Use the original HTTP date.
+static const char *range_validator(CURL *curl, bool *is_date)
+{
+    *is_date = false;
+    const char *etag = header_value(curl, "ETag");
+    if (etag) {
+        size_t len = strlen(etag);
+        return len >= 2 && etag[0] == '"' && etag[len - 1] == '"' ? etag : NULL;
+    }
+    const char *modified = header_value(curl, "Last-Modified");
+    const char *date = header_value(curl, "Date");
+    if (!modified || !date || strlen(modified) != 29 || strlen(date) != 29 ||
+        strcmp(modified + 25, " GMT") || strcmp(date + 25, " GMT"))
+        return NULL;
+    time_t file_time = curl_getdate(modified, NULL);
+    time_t sent = curl_getdate(date, NULL);
+    if (file_time == (time_t)-1 || sent == (time_t)-1 || difftime(sent, file_time) < 60)
+        return NULL;
+    *is_date = true;
+    return modified;
+}
+
+static bool same_validator(const struct priv *p, CURL *curl)
+{
+    if (!p->validator)
+        return true;
+    const char *value = header_value(curl, p->validator_is_date ? "Last-Modified" : "ETag");
+    return value && !strcmp(value, p->validator);
 }
 
 // Byte offsets address the stored representation only when nothing encoded
@@ -3951,19 +3988,21 @@ static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
         p->h3_advertised = true;
         origin_record_h3_alt_svc(p->origin, true);
     }
-    const char *etag = header_value(request->curl, "ETag");
-    bool same_entity = !p->etag || (etag && strcmp(etag, p->etag) == 0);
-    // HTTP error documents may carry unrelated validators, or none. Reject
-    // their bodies but retain the bounded retry path for transient errors.
-    if ((resp == 200 || resp == 206) && (!same_entity || (resp == 200 && request->fetch_pos > 0)))
-        request->changed = true;
-    bool valid =
-        resp == 206 &&
+    bool parsed = resp == 206 &&
         parse_exact_content_range(header_value(request->curl, "Content-Range"),
-                            &start, &end, &total) &&
-        start == first && end == range->end &&
-        total == p->content_size && same_entity &&
-        identity_encoding(request->curl);
+                                  &start, &end, &total);
+    // Error documents may have unrelated validators. A different
+    // representation of the file itself must stop both racing replies
+    // even if the other handle finishes first.
+    if (((resp == 200 || resp == 206) && !same_validator(p, request->curl)) ||
+        (resp == 200 && (p->validator || request->fetch_pos)) ||
+        (parsed && total != p->content_size))
+    {
+        request_failed(p, MPV_ERROR_LOADING_FAILED);
+        return 0;
+    }
+    bool valid = parsed && start == first && end == range->end &&
+                 identity_encoding(request->curl);
     if (!valid) {
         MP_WARN(p, "parallel range %" PRIu64 "-%" PRIu64
                    " rejected (HTTP %ld)\n", first, range->end - 1, resp);
@@ -4158,7 +4197,6 @@ static void probe_http(struct priv *p, struct bstr line)
         talloc_free(p->server_filename);
         p->server_filename = mp_parse_content_disposition(NULL, p->s, bstr0(cd));
     }
-    // Weak validators (W/"...") do not promise byte-identical ranges.
     const char *alt_svc = header_value(p->curl, "Alt-Svc");
     if (alt_svc) {
         bool has_h3 = parse_same_authority_h3(alt_svc, p->origin);
@@ -4169,9 +4207,9 @@ static void probe_http(struct priv *p, struct bstr line)
     } else if (origin_h3_state(p->origin, NULL)) {
         p->h3_advertised = true;
     }
-    const char *etag = header_value(p->curl, "ETag");
-    talloc_free(p->etag);
-    p->etag = etag && etag[0] == '"' ? talloc_strdup(NULL, etag) : NULL;
+    const char *validator = range_validator(p->curl, &p->validator_is_date);
+    talloc_free(p->validator);
+    p->validator = validator ? talloc_strdup(NULL, validator) : NULL;
 
     p->stream_ok = true;
     p->response_ok = true;
@@ -4228,10 +4266,8 @@ static void validate_http_response(struct priv *p, struct bstr line)
     p->reply_ranged = resp == 206;
     // Continuations must retain the primary's strong validator. Its omission
     // cannot authorize appending an unverified representation either.
-    const char *etag = header_value(p->curl, "ETag");
-    bool same_entity = !p->etag || (etag && strcmp(etag, p->etag) == 0);
     bool valid =
-        same_entity && is_http_success(resp) &&
+        same_validator(p, p->curl) && is_http_success(resp) &&
         (!p->seekable ||
          (resp == 206 && identity_encoding(p->curl) &&
           parse_content_range(range, &start, &end, &total) &&
@@ -4738,7 +4774,7 @@ static void size_ranges(struct priv *p)
     // With no more connections available, amortize the measured wait
     // over eight round trips of body data. Keep two batches within the
     // budget and never ask ahead for more than a second of demand here.
-    if (p->primary_ref.http_version == 11 && p->etag &&
+    if (p->primary_ref.http_version == 11 && p->validator &&
         p->lane_limit < p->opts->parallel_requests && p->primary_done &&
         demand > 0 && p->body_rate > 0)
     {
@@ -5065,13 +5101,12 @@ static bool start_range_transfer(struct dynamic_request *request,
             return false;
         }
     }
-    size_t from = p->etag ? range->received : 0;
+    size_t from = p->validator ? range->received : 0;
     request->range = range;
     request->served_at_start = p->served_ranges;
     request->fetch_pos = from;
     request->length = range->end - range->start;
     request->response_ok = false;
-    request->changed = false;
     bool racing = range->request && range->request != request;
     if (racing)
         range->challenger = request;
@@ -5187,7 +5222,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     double replacement = 2 * rtt + p->ttfb_ms / 1000 + remaining / rates[count / 2];
     double quiet = MP_TIME_NS_TO_S(now - request->ref.last_progress_ns);
     double demand = p->ctx->media_bitrate / 8;
-    if (overtaken && p->etag && demand > 0 &&
+    if (overtaken && p->validator && demand > 0 &&
         !p->control_phase && !p->transitioning && !p->pool_transition &&
         !p->ctx->background_network && !p->ctx->playback_seeking &&
         !request->ref.blocked && p->lane_limit == p->opts->parallel_requests &&
@@ -5490,7 +5525,7 @@ static bool serving_http1(struct curl_handle_ref *ref)
     return false;
 }
 
-// Give the first free lane to a missing validated prefix once other
+// Give the first free lane to a missing prefix once other
 // replies have beaten it by the time for another reply. Keep the original
 // alive so a wrong prediction never discards work.
 static bool rescue_head(struct priv *p, struct dynamic_request *spare,
@@ -5523,7 +5558,7 @@ static bool rescue_head(struct priv *p, struct dynamic_request *spare,
 
 static bool rescue_restart(struct priv *p, struct dynamic_request *spare, int64_t now)
 {
-    if (p->restart_rescued || !p->etag || p->retry.pending ||
+    if (p->restart_rescued || !p->validator || p->retry.pending ||
         p->control_phase || (p->primary_ref.http_version != 11 && !p->split_h2) ||
         p->recover_lane_ns || p->ctx->playback_paused || p->ctx->background_network ||
         p->lane_limit < p->opts->parallel_requests || p->selected_requests < 2)
@@ -5746,11 +5781,12 @@ static void fill_dynamic(struct priv *p)
                         p->ordered_pos - p->primary_end < MPMIN(batch, p->segment_size);
         // Only one lane can race a missing suffix. Keep the rest
         // serving the film while the reader waits behind a gap.
-        if (!unread && p->etag && p->range_count && stream_reorder(p) > 0 &&
+        if (!unread && p->range_count && stream_reorder(p) > 0 &&
             (p->primary_ref.http_version == 11 || p->auto_prefer_h1))
         {
             struct range_desc *head = &p->ranges[p->range_head];
-            if (!head->complete && !head->rescued && !head->challenger)
+            if (!head->complete && !head->rescued && !head->challenger &&
+                (p->validator || !head->received))
                 late = head;
         }
     }
@@ -5973,7 +6009,7 @@ static void stop_dynamic(struct priv *p)
 
 static bool prepare_range_headers(struct priv *p)
 {
-    if (!p->etag)
+    if (!p->validator)
         return true;
     struct curl_slist *headers = NULL;
     for (struct curl_slist *h = p->headers; h; h = h->next) {
@@ -5985,7 +6021,7 @@ static bool prepare_range_headers(struct priv *p)
             goto fail;
         headers = next;
     }
-    char *condition = talloc_asprintf(NULL, "If-Range: %s", p->etag);
+    char *condition = talloc_asprintf(NULL, "If-Range: %s", p->validator);
     if (!condition)
         goto fail;
     struct curl_slist *next = curl_slist_append(headers, condition);
@@ -6288,7 +6324,7 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
     struct range_desc *range = request->range;
     bool aborted = atomic_load_explicit(&p->aborted, memory_order_relaxed);
     request->range = NULL;
-    if (!range)
+    if (!range || p->stream_error)
         return;
     if (range->challenger && (range->challenger == request || range->request == request)) {
         // The other transfer still owns the same validated bytes. A failed
@@ -6299,7 +6335,7 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
         range->challenger = NULL;
         long status = 0;
         curl_easy_getinfo(request->curl, CURLINFO_RESPONSE_CODE, &status);
-        if (request->changed || request->ref.home_denied)
+        if (request->ref.home_denied)
             request_failed(p, MPV_ERROR_LOADING_FAILED);
         else if (!aborted && (server_busy(status) || expired_link(status))) {
             retry_transfer(&request->ref, range, code);
@@ -6344,14 +6380,6 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
 
     if (request->ref.home_denied && code != CURLE_OK) {
         MP_ERR(p, "Home network connection denied.\n");
-        request_failed(p, MPV_ERROR_LOADING_FAILED);
-        return;
-    }
-
-    if (request->changed) {
-        // Bytes already delivered no longer match the server's file.
-        MP_ERR(p, "parallel range %" PRIu64 "-%" PRIu64 " changed while "
-                  "it was retried\n", range->start, range->end - 1);
         request_failed(p, MPV_ERROR_LOADING_FAILED);
         return;
     }
@@ -6875,7 +6903,7 @@ static void priv_destructor(void *ptr)
     talloc_free(p->probe_mime_type);
     talloc_free(p->probe_effective_url);
     talloc_free(p->server_filename);
-    talloc_free(p->etag);
+    talloc_free(p->validator);
     mp_mutex_destroy(&p->mtx);
     mp_cond_destroy(&p->cond);
 }

@@ -382,6 +382,8 @@ class Origin:
         self.referrers = []
         self.tokens: list[tuple[str, str | None]] = []  # per GET: redirect or media, X-Fixture-Token
         self.fault_range = None
+        self.last_modified = None
+        self.range_response = None  # optional reply for a particular range
         self.pause_started = threading.Event()
         self.pause_window = None
         self.connections = 0
@@ -546,6 +548,8 @@ class Origin:
                             self.send_header("Content-Length", "0")
                             self.end_headers()
                             return
+                        if origin.range_response and origin.range_response(self, start, end):
+                            return
                         # The whole range is sent chunked, then the connection
                         # drops before the terminating chunk; or a chunked reply
                         # carries on past the end of its Content-Range.
@@ -560,6 +564,8 @@ class Origin:
                             self.send_header("Content-Length", str(end - start))
                         if etag:
                             self.send_header("ETag", etag)
+                        if origin.last_modified:
+                            self.send_header("Last-Modified", origin.last_modified)
                         if match:
                             first = start + 1 if inject and origin.fault == "range" else start
                             total = "*" if origin.unknown_size else len(origin.payload)
@@ -1174,14 +1180,23 @@ class CurlTransport(unittest.TestCase):
             self.assertGreater(len(set(ahead)), 4)
 
     def test_a_late_reply_on_a_used_connection_has_a_second_way(self):
+        modified = "Sun, 06 Nov 1994 08:49:37 GMT"
+        for tag, date, condition in (('"v1"', None, '"v1"'), (None, modified, modified),
+                                     ('W/"v1"', modified, None), (None, None, None),
+                                     (None, "Sun, 06 Nov 2095 08:49:37 GMT", None)):
+            with self.subTest(tag=tag, date=date):
+                self.late_reply(tag, date, condition)
+
+    def late_reply(self, tag, date, condition):
         # The first response after the barrier is missing its headers.
         # Other connections have already served the same representation.
         options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
                    "curl-max-request-size": "64KiB", "demuxer": "rawaudio",
                    "demuxer-rawaudio-rate": "192000"}
-        with Origin(size=8 << 20, latency=.01, per_lane=4 << 20, etag='"v1"') as origin, \
+        with Origin(size=8 << 20, latency=.01, per_lane=4 << 20, etag=tag) as origin, \
                 contextlib.closing(Player(LIBRARY, **options)) as player:
             origin.payload = origin.pcm
+            origin.last_modified = date
             missing = None
             rescued = []
 
@@ -1199,12 +1214,111 @@ class CurlTransport(unittest.TestCase):
                              delivery_bitrate=6144000)
             metrics = player.play(origin.url, timeout=12)["metrics"]
             self.assertEqual(rescued, [missing])
+            self.assertEqual([h for (pos, _), h in zip(origin.requests, origin.if_ranges)
+                              if pos == missing], [condition, condition])
             self.assertEqual(metrics["retry-attempts"], 0)
             self.assertEqual(metrics["competing-requests"], 1)
 
+    def test_a_changed_racing_reply_cannot_be_hidden_by_its_peer(self):
+        for validator in ("etag", "date", "length", "overlap"):
+            for valid_first in (True, False):
+                with self.subTest(validator=validator, valid_first=valid_first):
+                    self.changed_racing_reply(validator, valid_first)
+
+    def changed_racing_reply(self, validator, valid_first):
+        # Send the mismatch first. Either let the valid peer finish
+        # while its body waits, or finish the failed transfer first.
+        tag = '"v1"' if validator in ("etag", "overlap") else None
+        with Origin(size=6 << 20, latency=.01, per_lane=4 << 20, etag=tag) as origin, \
+                tempfile.TemporaryDirectory() as directory:
+            origin.payload = origin.pcm
+            if validator == "date":
+                origin.last_modified = "Sun, 06 Nov 1994 08:49:37 GMT"
+            missing = None
+            ready = threading.Event()
+            read = threading.Event()
+            sent = threading.Event()
+            release = threading.Event()
+            peer = threading.local()
+
+            def identify(path, start):
+                nonlocal missing
+                peer.first = False
+                if start >= 3 << 20 and missing is None:
+                    missing = start
+                    peer.first = True
+
+            def respond(handler, start, end):
+                if start != missing:
+                    return False
+                if peer.first:
+                    if validator == "overlap":
+                        # Both responses claim the same bytes. Let the
+                        # reader consume the first half before the copy
+                        # contradicts it, with neither body complete.
+                        ready.wait(4)
+                        handler.send_response(206)
+                        handler.send_header("ETag", tag)
+                        handler.send_header("Content-Length", str(end - start))
+                        handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.pcm)}")
+                        handler.end_headers()
+                        middle = (start + end) // 2
+                        handler.wfile.write(origin.pcm[start:middle])
+                        (sent if valid_first else release).wait(6)
+                        handler.wfile.write(origin.pcm[middle:end])
+                        return True
+                    (sent if valid_first else release).wait(6)
+                    return False
+                if validator == "overlap":
+                    ready.set()
+                    read.wait(4)
+                handler.send_response(206)
+                total = len(origin.payload) + (validator == "length")
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{total}")
+                handler.send_header("Content-Length", str(end - start))
+                if tag:
+                    handler.send_header("ETag", tag if validator == "overlap" else '"v2"')
+                if origin.last_modified:
+                    handler.send_header("Last-Modified", "Mon, 07 Nov 1994 08:49:37 GMT")
+                handler.end_headers()
+                corrupt = 4096 if validator == "overlap" else 0
+                if corrupt:
+                    handler.wfile.write(bytes(corrupt))
+                sent.set()
+                if valid_first:
+                    release.wait(6)
+                handler.wfile.write(bytes(end - start - corrupt))
+                return True
+
+            def progress(current, position):
+                if ready.is_set() and current.get("curl-transport-metrics")["consumer-delivered-bytes"] > missing:
+                    read.set()
+
+            origin.reject, origin.range_response = identify, respond
+            output = pathlib.Path(directory) / "actual.pcm"
+            # A raw packet is 32 KiB. Align both cut points to avoid EOF padding.
+            options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                       "curl-max-request-size": "64KiB", "demuxer": "rawaudio",
+                       "demuxer-rawaudio-rate": "65536", "ao": "pcm",
+                       "ao-pcm-file": output, "ao-pcm-waveheader": "no", "audio-format": "s16"}
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                try:
+                    player.play(origin.url, progress=progress, timeout=10)
+                except AssertionError as error:
+                    self.assertIn("playback did not reach EOF", str(error))
+                finally:
+                    release.set()
+            self.assertTrue(sent.is_set())
+            actual = output.read_bytes()
+            self.assertGreater(len(actual), 0)
+            if validator == "overlap":
+                self.assertTrue(read.is_set())
+            self.assertLessEqual(len(actual), missing + (32768 if validator == "overlap" else 0))
+            self.assertTrue(actual == origin.pcm[:len(actual)])
+
     def test_buffered_ranges_use_memory_instead_of_request_slots(self):
-        # No validator, so the reader must wait for the original. Over
-        # forty small replies fit comfortably inside the 8 MiB budget.
+        # Hold both copies of the untouched range. Forty small
+        # replies fit comfortably inside the 8 MiB budget.
         options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
                    "curl-max-request-size": "64KiB", "demuxer": "rawaudio",
                    "demuxer-rawaudio-rate": "192000"}
@@ -1219,6 +1333,7 @@ class CurlTransport(unittest.TestCase):
                 nonlocal missing
                 if start >= 3 << 20 and missing is None:
                     missing = start
+                if start == missing:
                     reached.append(origin.admission.wait_for(lambda: len(ahead) >= 40, timeout=4))
                 elif missing is not None and start > missing:
                     ahead.add(start)
@@ -1226,9 +1341,9 @@ class CurlTransport(unittest.TestCase):
 
             origin.reject = hold
             result = player.play(origin.url, timeout=12)
-            self.assertEqual(reached, [True])
+            self.assertEqual(reached, [True, True])
             self.assertLessEqual(max(m["allocated-raw-bytes"] for _, m in result["samples"]), 8 << 20)
-            self.assertEqual(result["metrics"]["competing-requests"], 0)
+            self.assertEqual(result["metrics"]["competing-requests"], 1)
 
     def test_changing_the_grant_does_not_wait_for_a_slow_lane(self):
         # Leave the last of four requests waiting for headers. With

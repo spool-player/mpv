@@ -509,8 +509,7 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
         return;
     // More streams on this same TCP connection would restart the
     // measurement without adding another way to serve the reader.
-    if (shared)
-    {
+    if (shared) {
         c->refill_since_ns = 0;
         c->refill_ns = o->now_ns;
         c->action = MP_CURL_HOLD;

@@ -4930,7 +4930,14 @@ static void update_adaptation(struct priv *p)
     int selected = p->selected_requests;
     // A refill ends an interval too. Publish its ordered rate before
     // resetting the clock, without recording a trial or a winner.
-    bool measured = refill && p->phase_active_ns >= MP_TIME_S_TO_NS(1) && o.capacity > 0;
+    // One full, busy second on a shared HTTP/2 connection is also
+    // useful before two batches finish. A fixed count never refills.
+    bool shared = !p->capacity_samples && !p->control_phase && !p->auto_prefer_h1 &&
+        !p->http_mode && o.profile.http_version == 20 && o.profile.connections == 1 &&
+        o.requests > 1 && !o.paused && !o.seeking && !o.retrying && !o.overlap &&
+        o.resources_valid && o.network_wait_ratio >= .5 && o.storage_ratio < .05 &&
+        p->phase_completed >= o.requests;
+    bool measured = (refill || shared) && p->phase_active_ns >= MP_TIME_S_TO_NS(1) && o.capacity > 0;
     if (complete || ordinary || measured) {
         if (ctx->stream_id == p->stream_id && !o.blocked && !o.foreign) {
             // QUIC can keep making progress yet miss the playback deadline

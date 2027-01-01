@@ -22,6 +22,13 @@ int64_t mp_curl_linux_window(int64_t advertised, int64_t buffer, int64_t scale,
     return cap > 0 && active_bytes >= cap ? cap : -1;
 }
 
+bool mp_curl_window_exercised(int64_t window, int64_t carried)
+{
+    // A growing window stays at about twice what the last round trip brought,
+    // which is no more than all that the connection has carried so far.
+    return window > 0 && carried >= 256 << 10 && carried / 4 >= window;
+}
+
 uint64_t mp_curl_linux_initial_window(int64_t autotune, uint64_t observed,
                                       enum mp_curl_linux_platform platform)
 {

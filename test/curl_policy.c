@@ -200,6 +200,12 @@ int main(void)
     assert(!mp_curl_use_multiple_tcp_connections(4, 40, 65000000, 0, false));
     assert(mp_curl_use_multiple_tcp_connections(4, 40, 65000000, 0, true));
     assert(!mp_curl_use_multiple_tcp_connections(1, 1, 65000000, 256 << 10, true));
+    // What a new or a growing connection advertises says nothing of its limit.
+    assert(!mp_curl_window_exercised(64 << 10, 0));
+    assert(!mp_curl_window_exercised(64 << 10, 200 << 10));
+    assert(!mp_curl_window_exercised(300 << 10, 400 << 10));
+    assert(!mp_curl_window_exercised(-1, 64 << 20));
+    assert(mp_curl_window_exercised(64 << 10, 256 << 10));
 
     // 65 Mbit/s needs 14.2 MB/s from one connection. A 256 KiB prefix over
     // an 8 ms Wi-Fi LAN spends ~5 round trips in slow start (~40 ms), which is

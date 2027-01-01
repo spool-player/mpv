@@ -213,6 +213,8 @@ struct curl_socket_info {
     int receive_status;
     int64_t receive_buffer; // effective SO_RCVBUF read-back, -1 unknown
     struct mp_curl_tcp_state state; // as of the last sample
+    int64_t max_window; // largest one advertised so far
+    bool window_exercised; // and the connection has used it for a while
     // The last few seconds of a connection, kept for a while after it closes:
     // what it carried still counts for a host that asks once a second.
     struct mp_curl_link_reading *readings;
@@ -2103,6 +2105,15 @@ static void record_link(struct curl_ctx *ctx, struct curl_socket_info *info,
 {
     if (info->tcp) {
         mp_curl_read_tcp(info->fd, &info->state);
+        int64_t window = info->state.link.window;
+#if defined(__linux__)
+        if (window < 0) {
+            window = mp_curl_linux_window(window, info->state.link.rcvbuf, ctx->adv_win_scale,
+                                          info->state.link.window_cap, info->body_bytes);
+        }
+#endif
+        info->max_window = MPMAX(info->max_window, window);
+        info->window_exercised = mp_curl_window_exercised(info->max_window, info->body_bytes);
     } else {
         info->state.link.rcvbuf = info->receive_buffer;
     }
@@ -4677,6 +4688,25 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
         *out_tcp_conns = conns;
 }
 
+// The window that limits a connection on this path, 0 while none has carried
+// enough to tell. What a socket advertises at the moment shrinks with unread
+// data, and a new one starts small.
+static uint64_t path_window(const struct priv *p)
+{
+    int64_t largest = 0;
+    bool known = false;
+#if HAVE_SOCKET_PROBES
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        const struct curl_socket_info *socket = &p->ctx->sockets[n];
+        if (socket->fd == CURL_SOCKET_BAD || !socket->tcp || elsewhere(p, socket))
+            continue;
+        largest = MPMAX(largest, socket->max_window);
+        known |= socket->window_exercised;
+    }
+#endif
+    return known ? largest : 0;
+}
+
 // A cold socket's read space is not its growth limit. These are initial
 // payload estimates only. Never shrink a window the socket has demonstrated.
 static uint64_t initial_window(const struct priv *p, uint64_t advertised)
@@ -4822,9 +4852,8 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
 {
     struct curl_ctx *ctx = p->ctx;
     double tcp_rtt_ms = -1;
-    uint64_t rcv_wnd = 0;
     int tcp_conns = 0;
-    inspect_tcp_sockets(p, &tcp_rtt_ms, &rcv_wnd, &tcp_conns);
+    inspect_tcp_sockets(p, &tcp_rtt_ms, NULL, &tcp_conns);
     double effective_rtt_ms = mp_curl_path_rtt_ms(tcp_rtt_ms, p->connect_rtt_ms, p->ttfb_ms);
     bool tls = !strncmp(p->url, "https://", 8);
 
@@ -4869,7 +4898,7 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
             (effective_proto == 20 && tcp_conns <= 1 && deficit);
         int requests = h2_prefix_shortfall ? p->lane_limit : p->selected_requests;
         bool multi_socket_needed = mp_curl_use_multiple_tcp_connections(
-            requests, effective_rtt_ms, ctx->media_bitrate, rcv_wnd, h2_hol);
+            requests, effective_rtt_ms, ctx->media_bitrate, path_window(p), h2_hol);
 
         // Check whether Alt-Svc HTTP/3 is eligible via curl_policy.
         if (multi_socket_needed && !p->http_limit && !p->auto_h3_active && p->h3_advertised && !p->udp_limited) {

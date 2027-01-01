@@ -23,6 +23,9 @@ int64_t mp_curl_probe_wait(int64_t wait, bool refused);
 // Estimate payload room only when TCP_INFO lacks the advertised window.
 int64_t mp_curl_linux_window(int64_t advertised, int64_t buffer, int64_t scale,
                              int64_t cap, int64_t active_bytes);
+// Whether a connection that has carried this much would have outgrown a window
+// of this size if nothing limited it.
+bool mp_curl_window_exercised(int64_t window, int64_t carried);
 enum mp_curl_linux_platform { MP_CURL_LINUX, MP_CURL_ANDROID, MP_CURL_WEBOS };
 uint64_t mp_curl_linux_initial_window(int64_t autotune, uint64_t observed,
                                       enum mp_curl_linux_platform platform);

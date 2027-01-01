@@ -2639,6 +2639,152 @@ class CurlTransport(unittest.TestCase):
                      if start >= target - (1 << 20)][:16]
             self.assertGreaterEqual(len(set(after) & before), 5)
 
+    def test_the_front_of_a_distant_jump_goes_to_connections_already_open(self):
+        # They only have to finish an old reply. A new one cannot bring the
+        # first byte of the new place for three round trips.
+        if self.repeated_far_away(300):
+            return
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000", "ao-null-untimed": "no",
+                   "curl-parallel-requests": "16", "curl-buffer-size": "4MiB",
+                   "curl-max-request-size": "1MiB", "demuxer-max-bytes": "128MiB"}
+        with Origin(size=176 << 20, latency=.005, etag='"film"', per_lane=3 << 20,
+                    nagle=False) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            target = 200 * 192000 * 4
+            grown, jumped, ending = threading.Event(), threading.Event(), set()
+
+            def nearly_done(handler, start, end):
+                if not grown.is_set() or jumped.is_set():
+                    return False
+                handler.send_response(206)
+                handler.send_header("ETag", origin.etag)
+                handler.send_header("Content-Length", str(end - start))
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                handler.end_headers()
+                rest = max(start, end - (192 << 10))
+                handler.wfile.write(origin.payload[start:rest])
+                ending.add(handler.client_address)
+                # A little at a time, so that nobody takes it for lost.
+                while rest < end - (32 << 10) and not jumped.wait(.05):
+                    handler.wfile.write(origin.payload[rest:rest + 2048])
+                    rest += 2048
+                handler.wfile.write(origin.payload[rest:end])
+                return True
+
+            origin.range_response = nearly_done
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 40
+            while sum(origin.peers.count(peer) >= 3 for peer in set(origin.peers)) < 12:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+            grown.set()
+            while len(ending) < 14:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            before, asked = set(origin.peers), len(origin.requests)
+            player.command("seek", 200, "absolute+exact")
+            time.sleep(.2)
+            jumped.set()
+            pieces = []
+            while len(pieces) < 8:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+                with origin.lock:
+                    sent = list(zip(origin.requests[asked:], origin.peers[asked:]))
+                pieces, end = [], target - (1 << 20)
+                # A second request for a late rest lies inside its piece.
+                for (start, stop), peer in sorted(sent):
+                    if start >= end:
+                        pieces.append(peer in before)
+                        end = stop + 1
+            self.assertEqual(pieces[:4], [True] * 4, pieces)
+
+    def test_a_distant_jump_keeps_the_connections_that_wait_for_a_reply(self):
+        # Far away a small piece is nearly always still waiting for its reply,
+        # so a jump may find every connection in that state.
+        if self.repeated_far_away(300):
+            return
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000", "ao-null-untimed": "no",
+                   "curl-parallel-requests": "16", "curl-buffer-size": "4MiB",
+                   "curl-max-request-size": "1MiB", "demuxer-max-bytes": "128MiB"}
+        with Origin(size=176 << 20, latency=.005, etag='"film"', per_lane=3 << 20,
+                    nagle=False) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            target = 200 * 192000 * 4 - (1 << 20)
+            grown, jumped, waiting = threading.Event(), threading.Event(), set()
+
+            def late(handler, start, end):
+                if grown.is_set() and not jumped.is_set():
+                    waiting.add(handler.client_address)
+                    jumped.wait(20)
+                return False
+
+            origin.range_response = late
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 40
+            while sum(origin.peers.count(peer) >= 3 for peer in set(origin.peers)) < 12:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+            grown.set()
+            while len(waiting) < 12:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            held = set(waiting)
+            player.command("seek", 200, "absolute+exact")
+            time.sleep(.2)
+            jumped.set()
+            kept = set()
+            while len(kept) < 8:
+                self.assertLess(time.monotonic(), deadline, f"{len(kept)} of {len(held)} kept")
+                time.sleep(.02)
+                with origin.lock:
+                    kept = {peer for (start, _), peer in zip(origin.requests, origin.peers)
+                            if start >= target and peer in held}
+
+    def test_quick_distant_skips_keep_the_connections_for_the_last(self):
+        # The second skip comes before the first has a single reply. What it
+        # asked for is on grown connections, and the last place needs those.
+        if self.repeated_far_away(300):
+            return
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000", "ao-null-untimed": "no",
+                   "curl-parallel-requests": "16", "curl-buffer-size": "4MiB",
+                   "curl-max-request-size": "1MiB", "demuxer-max-bytes": "128MiB"}
+        with Origin(size=176 << 20, latency=.005, etag='"film"', per_lane=6 << 20,
+                    nagle=False) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            first, last = (seconds * 192000 * 4 - (1 << 20) for seconds in (120, 200))
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 40
+            while sum(origin.peers.count(peer) >= 3 for peer in set(origin.peers)) < 12:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+
+            def asked_from(place):
+                with origin.lock:
+                    return [(start, peer) for (start, _), peer in zip(origin.requests, origin.peers)
+                            if place <= start < place + (32 << 20)]
+
+            player.command("seek", 120, "absolute+exact")
+            while len(asked_from(first)) < 6:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.005)
+            before = set(origin.peers)
+            player.command("seek", 200, "absolute+exact")
+            while len(asked_from(last)) < 4:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.005)
+            pieces = [peer in before for _, peer in sorted(asked_from(last))]
+            self.assertTrue(pieces[0], pieces)
+
     def test_a_distant_opening_goes_out_before_the_file_is_open(self):
         # The player lends once a second, here after the first answer. No
         # packet has been read by then, for the head of the file is still

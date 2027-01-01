@@ -1643,8 +1643,8 @@ class CurlTransport(unittest.TestCase):
     def test_a_trickling_head_resumes_only_its_validated_suffix(self):
         # An occasional block resets an inactivity timeout. Playback needs
         # the rest of this range while later requests are already complete.
-        for refuse in (None, 429, 503):
-            with self.subTest(refuse=refuse), tempfile.TemporaryDirectory() as directory, \
+        for refuse, after in (None, None), (429, None), (503, None), (429, 10):
+            with self.subTest(refuse=refuse, after=after), tempfile.TemporaryDirectory() as directory, \
                     Origin(size=(16 if refuse else 4) << 20, latency=.005, per_lane=16 << 20, etag='"v1"',
                            fault="trickle", fault_after=6 << 20 if refuse else 1,
                            fault_start=None if refuse else 256 << 10) as origin:
@@ -1656,7 +1656,7 @@ class CurlTransport(unittest.TestCase):
                     if origin.fault_range and origin.fault_range[0] + 16384 <= start < origin.fault_range[1]:
                         attempts.append(len(origin.requests))
                         if refuse:
-                            return refuse, None
+                            return refuse, after
 
                 origin.reject = reject
                 output = pathlib.Path(directory) / "actual.pcm"
@@ -1667,6 +1667,8 @@ class CurlTransport(unittest.TestCase):
                     result = player.play(origin.url, timeout=12)
                 self.assertTrue(output.read_bytes() == origin.pcm)
                 self.assertEqual(len(attempts), 1)
+                if after:
+                    self.assertLess(result["seconds"], after - 1)
                 if not refuse:
                     self.assertEqual(result["metrics"]["retry-attempts"], 0)
                     self.assertEqual(result["metrics"]["competing-requests"], 1)

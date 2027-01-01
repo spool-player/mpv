@@ -2740,6 +2740,8 @@ static MP_THREAD_VOID curl_thread(void *arg)
                     if (p->retry.resume_ns && (service_now >= p->retry.resume_ns || survivor)) {
                         p->retry.resume_ns = 0;
                         p->retry.must_wait = p->retry.after = false;
+                        if (!p->retry.pending)
+                            p->retry.deadline_ns = 0;
                         if (p->retry.primary && !p->primary_ref.pool)
                             start_request(p);
                         p->next_service_ns = 0;
@@ -6317,6 +6319,12 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
             // The survivor owns the bytes. Back off new work without
             // queuing a third copy or leaving a retry timer stranded.
             retry_succeeded(p, &range->retry_pending);
+            // Retry-After answers this one copy. The admitted requests
+            // need only the pause that ends a batch of refusals.
+            if (!p->retry.pending) {
+                p->retry.resume_ns = mp_time_ns() + MP_TIME_MS_TO_NS(250);
+                p->retry.must_wait = p->retry.after = false;
+            }
         } else if (!aborted && p->evidence_http == 20 &&
                    (code == CURLE_HTTP2_STREAM ||
                     (!request->response_ok && is_recoverable_error(code))))

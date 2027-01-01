@@ -391,6 +391,7 @@ class Origin:
         self.active = 0
         self.reject = None  # under lock, (path, offset) -> (HTTP status, Retry-After) or None
                             # a status of 0 never answers
+        self.before_body = None
         self.silent = None  # hold selected connections open without a reply
         self.single_use = False  # close each connection after its reply
         self.lock = threading.Lock()
@@ -585,6 +586,8 @@ class Origin:
                             total = "*" if origin.unknown_size else len(origin.payload)
                             self.send_header("Content-Range", f"bytes {first}-{end - 1}/{total}")
                         self.end_headers()
+                        if origin.before_body:
+                            origin.before_body(start)
                         cut = inject and origin.fault in ("truncate", "stall")
                         stop = start + (end - start) // 2 if cut else end
                         if overlong:
@@ -2876,6 +2879,95 @@ class CurlTransport(unittest.TestCase):
                     break
                 self.assertLess(time.monotonic(), deadline, streams)
                 time.sleep(.02)
+
+    def test_one_http2_timeout_does_not_ban_the_protocol(self):
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=2 << 20, latency=.01, per_lane=4 << 20, etag='"film"',
+                       pause=(64 << 10, 10)) as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url:
+            options = {"curl-fixed-requests": 1, "curl-parallel-requests": 1,
+                       "curl-http-mode": "tcp", "network-timeout": 1,
+                       "demuxer": "rawaudio", "tls-verify": "yes",
+                       "tls-ca-file": pathlib.Path(directory) / "cert.pem"}
+            versions = []
+
+            def remember(path, headers):
+                if versions:
+                    origin.pause = None
+                versions.append(headers.get("Via", "").split()[0])
+                return True
+
+            origin.allow_headers = remember
+            for play in range(2):
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    result = player.play(url, timeout=12)
+                    if play == 0:
+                        self.assertGreater(result["metrics"]["retry-attempts"], 0)
+            self.assertGreater(len(versions), 8)
+            self.assertTrue(all(v.startswith("2") for v in versions), versions)
+
+    def test_failed_http2_batch_shares_one_new_connection(self):
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=3 << 20, latency=.02, per_lane=4 << 20, etag='"film"') as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url:
+            options = {"curl-fixed-requests": 4, "curl-http-mode": "tcp",
+                       "network-timeout": 1, "demuxer": "rawaudio", "tls-verify": "yes",
+                       "tls-ca-file": pathlib.Path(directory) / "cert.pem"}
+            held = set()
+
+            def stall(start):
+                with origin.lock:
+                    if start in held or len(held) == 4:
+                        return
+                    held.add(start)
+                time.sleep(5)
+
+            origin.before_body = stall
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                result = player.play(url, timeout=12)
+            self.assertEqual(len(held), 4)
+            self.assertGreaterEqual(result["metrics"]["retry-attempts"], 4)
+            self.assertEqual(result["metrics"]["sockets-opened"], 2)
+
+    def test_repeated_http2_timeout_obeys_the_http1_limit(self):
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=5 << 20, latency=.02, per_lane=4 << 20, etag='"film"') as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url:
+            options = {"curl-fixed-requests": 4, "curl-http-mode": "http1",
+                       "demuxer": "rawaudio", "tls-verify": "yes",
+                       "tls-ca-file": pathlib.Path(directory) / "cert.pem"}
+            origin.payload = origin.pcm
+            origin.reject = lambda path, start: (429, None) if origin.active else None
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                first = player.play(url, timeout=12)
+                self.assertEqual(first["metrics"]["selected-requests"], 1)
+
+            # No more refusals. Two HTTP/2 attempts at the same hole stall.
+            # Once back on HTTP/1.1 the first film's limit still applies.
+            origin.reject = None
+            origin.pause = (320 << 10, 8)
+            versions = []
+
+            def remember(path, headers):
+                version = headers.get("Via", "").split()[0]
+                versions.append((version, headers.get("Range")))
+                if version.startswith("1.1"):
+                    origin.pause = None
+                return True
+
+            origin.allow_headers = remember
+            options.update({"curl-http-mode": "tcp", "network-timeout": 1})
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                second = player.play(url, timeout=16)
+            self.assertTrue(versions[0][0].startswith("2"), versions)
+            self.assertTrue(versions[-1][0].startswith("1.1"), versions)
+            self.assertEqual(second["metrics"]["selected-requests"], 1)
 
     def test_a_film_that_left_http2_learns_the_connection_limit(self):
         # Two HTTP/1.1 connections are served, others wait without a word.

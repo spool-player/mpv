@@ -463,6 +463,7 @@ struct range_desc {
     int retry_count;
     bool retry_pending;
     bool fresh_connection; // the next attempt may use another transfer slot
+    bool retry_h2;
     bool rescued;
     // Protected by priv.mtx.
     size_t published;     // bytes the consumer may read, <= received
@@ -594,6 +595,7 @@ struct priv {
     bool slow_origin;
     bool checked_history[2]; // for HTTP/1.1, for a shared connection
     bool primary_done;
+    bool primary_retry_h2;
     int selected_requests;
     int64_t stream_id;
     size_t segment_size;
@@ -986,7 +988,10 @@ static bool apply_http_policy(struct priv *p, CURL *curl)
     return version == CURL_HTTP_VERSION_3;
 }
 
-static bool downgrade_http(struct priv *p, struct curl_handle_ref *ref, CURLcode code)
+static void retire_stale_batch(struct curl_handle_ref *ref);
+
+static bool downgrade_http(struct priv *p, struct curl_handle_ref *ref,
+                           struct range_desc *range, CURLcode code)
 {
     bool transport_error = code == CURLE_RECV_ERROR || code == CURLE_SEND_ERROR ||
         code == CURLE_PARTIAL_FILE || code == CURLE_GOT_NOTHING ||
@@ -997,6 +1002,18 @@ static bool downgrade_http(struct priv *p, struct curl_handle_ref *ref, CURLcode
         : ref->requested_h3 && (code == CURLE_COULDNT_CONNECT || code == CURLE_SSL_CONNECT_ERROR) ? 30 : 0;
     if (!failed || (p->http_limit && p->http_limit < failed))
         return false;
+    // One broken multiplexed connection can fail a whole batch. Only a
+    // repeat on a new connection for the same hole is protocol evidence.
+    if (failed == 20) {
+        retire_stale_batch(ref);
+        bool *retry = range ? &range->retry_h2 : &p->primary_retry_h2;
+        if (code != CURLE_HTTP2 && !*retry) {
+            *retry = true;
+            // An opening has no seekable stream yet. Retry it directly.
+            // Other holes go through the ordinary backoff and PIPEWAIT.
+            return !p->probed;
+        }
+    }
     char *effective = NULL;
     char origin[512];
     curl_easy_getinfo(ref->handle, CURLINFO_EFFECTIVE_URL, &effective);
@@ -1004,8 +1021,14 @@ static bool downgrade_http(struct priv *p, struct curl_handle_ref *ref, CURLcode
         origin_limit(origin, failed);
     origin_limit(p->origin, failed);
     p->http_limit = failed == 30 ? 20 : 11;
-    if (failed == 30)
+    if (failed == 30) {
         p->auto_h3_active = false;
+    } else {
+        p->split_h2 = false;
+        p->pool_transition = true;
+        p->generation++;
+        p->transitioning = p->learning_active;
+    }
     p->http_fallbacks++;
     ref->fresh_connection = true;
     p->last_reason = failed == 30 ? 37 : 38;
@@ -1967,6 +1990,7 @@ static void seek_stream(void *arg)
     mp_cond_broadcast(&p->cond);
     mp_mutex_unlock(&p->mtx);
     p->request_start = seek->pos;
+    p->primary_retry_h2 = false;
     // A seek cancels the previous read. If it already received a new
     // target, that single-use URL may have been spent by the cancelled GET.
     if (p->redirects)
@@ -2796,7 +2820,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
             refresh_handle(ref);
             if (ref->requested_h3 && ref->http_version > 0 && ref->http_version < 30 &&
                 !ref->p->udp_limited) {
-                downgrade_http(ref->p, ref, CURLE_QUIC_CONNECT_ERROR);
+                downgrade_http(ref->p, ref, NULL, CURLE_QUIC_CONNECT_ERROR);
                 ref->fresh_connection = false; // the TCP winner is reusable
             }
             CURLcode result = msg->data.result;
@@ -5726,7 +5750,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     request->ref.fresh_connection = true;
     p->last_reason = 3;
     if (request->ref.http_version >= 20)
-        downgrade_http(p, &request->ref, CURLE_OPERATION_TIMEDOUT);
+        downgrade_http(p, &request->ref, head, CURLE_OPERATION_TIMEDOUT);
     p->ctx->retry_attempts++;
     start_range_transfer(request, head);
 }
@@ -5845,6 +5869,7 @@ static struct range_desc *queue_next_range(struct priv *p, uint64_t bytes)
     range->request = NULL;
     range->retry_count = 0;
     range->fresh_connection = false;
+    range->retry_h2 = false;
     range->rescued = false;
     p->next_schedule = range->end;
     return range;
@@ -6099,6 +6124,8 @@ static void fill_dynamic(struct priv *p)
         memcpy(fresh.counts, p->controller.counts, sizeof(fresh.counts));
         p->controller = fresh;
         reset_phase(p, mp_time_ns());
+        if (p->http_limit == 11)
+            begin_http1(p, mp_time_ns());
     }
     int64_t now = mp_time_ns();
     if (p->lane_limit < p->opts->parallel_requests && now >= p->recover_lane_ns &&
@@ -6722,8 +6749,9 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
     // request can finish, and the last refusal finds nobody else at work.
     bool burst = p->retry.peer_served && !*attempts && ref->started_ns <= p->retry.refusal_ns &&
                  (status == 429 || status == 503);
+    bool refused = closed && ref->http_version != 20 && !old_path(ref);
     bool extra = range && ((p->selected_requests > 1 && (served || p->learning_active)) || burst) &&
-                 (status == 403 || status == 429 || status == 503 || (closed && !old_path(ref)));
+                 (status == 403 || status == 429 || status == 503 || refused);
     if (p->retry.refusal_ns && *attempts && !served && (!status || status >= 500)) {
         p->retry.outage = true;
         p->retry.peer_served = false;
@@ -6909,7 +6937,7 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
 
     bool response_rejected = !request->response_ok &&
                              (code == CURLE_OK || code == CURLE_WRITE_ERROR);
-    bool downgraded = !aborted && downgrade_http(p, &request->ref, code);
+    bool downgraded = !aborted && downgrade_http(p, &request->ref, range, code);
     if (!aborted && retry_transfer(&request->ref, range, code))
         return;
     bool recoverable = !aborted && (downgraded ||
@@ -6973,7 +7001,7 @@ static void on_done(struct priv *p, CURLcode code)
         return;
     }
 
-    if (!p->probed && !aborted && downgrade_http(p, &p->primary_ref, code)) {
+    if (!p->probed && !aborted && downgrade_http(p, &p->primary_ref, NULL, code)) {
         start_request(p);
         return;
     }
@@ -7011,6 +7039,7 @@ static void on_done(struct priv *p, CURLcode code)
     }
 
     if ((code == CURLE_OK || whole) && p->response_ok && !aborted) {
+        p->primary_retry_h2 = false;
         p->retry_count = 0;
         p->refreshing = false;
         if (p->dynamic_supported) {
@@ -7068,7 +7097,7 @@ static void on_done(struct priv *p, CURLcode code)
     // missing byte. Never append an error body to the media stream.
     bool response_rejected = !p->response_ok &&
                              (code == CURLE_OK || code == CURLE_WRITE_ERROR);
-    bool downgraded = !aborted && downgrade_http(p, &p->primary_ref, code);
+    bool downgraded = !aborted && downgrade_http(p, &p->primary_ref, NULL, code);
     if (!aborted && retry_transfer(&p->primary_ref, NULL, code))
         return;
     bool recoverable = !aborted && p->seekable && (downgraded ||

@@ -2759,15 +2759,16 @@ class CurlTransport(unittest.TestCase):
         with Origin(size=176 << 20, latency=.005, etag='"film"', per_lane=6 << 20,
                     nagle=False) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
             origin.payload = origin.pcm
-            piece, known = [], set()
+            piece = []
 
             def cut_short(handler, start, end):
                 with origin.lock:
                     again = origin.peers.count(handler.client_address) > 1
                     if not piece and again and start > 4 << 20:
                         piece.extend((start, end))
-                        known.update(origin.peers)
-                        origin.pause = (end - (48 << 10), 1.2)
+                        # The second try gets here 1.2 to 1.5 s after the pause
+                        # began. Without one for silence it took 2.4 s or more.
+                        origin.pause = (end - (48 << 10), 1.8)
                 return False
 
             origin.range_response = cut_short
@@ -2782,9 +2783,10 @@ class CurlTransport(unittest.TestCase):
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.01)
                 with origin.lock:
-                    second = [peer for (start, _), peer in zip(origin.requests, origin.peers)
+                    second = [n for n, (start, _) in enumerate(origin.requests)
                               if piece and piece[0] < start < piece[1]]
-            self.assertIn(second[0], known)
+                    peers = list(origin.peers)
+            self.assertIn(peers[second[0]], peers[:second[0]])
 
     def test_quick_distant_skips_keep_the_connections_for_the_last(self):
         # The second skip comes before the first has a single reply. What it

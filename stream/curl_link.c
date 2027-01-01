@@ -117,13 +117,16 @@ static void read_tcp_info(curl_socket_t fd, struct mp_curl_tcp_state *s)
         return;
     // tcpi_rxbytes also counts what came twice or past a hole, so it does not
     // tell how much arrived in order.
-    s->rtt_us = tcp.tcpi_srtt * INT64_C(1000);
     r->segments = tcp.tcpi_rxpackets;
     r->mss = tcp.tcpi_maxseg;
     r->window = tcp.tcpi_rcv_wnd;
     r->out_of_order = tcp.tcpi_rxoutoforderbytes;
-    if (tcp.tcpi_srtt)
+    // Whole milliseconds, rounded down: zero is no reading. This average also
+    // holds the queue, so the caller keeps the least of them.
+    if (tcp.tcpi_srtt) {
+        s->rtt_us = tcp.tcpi_srtt * INT64_C(1000);
         r->base_delay_us = s->rtt_us;
+    }
 #elif defined(_WIN32) && defined(SIO_TCP_INFO)
     ULONG version = 0;
     TCP_INFO_v0 tcp = {0};
@@ -156,6 +159,9 @@ void mp_curl_clear_tcp_state(struct mp_curl_tcp_state *s)
 
 void mp_curl_read_tcp(curl_socket_t fd, struct mp_curl_tcp_state *s)
 {
+#if defined(__APPLE__)
+    int64_t least = s->link.base_delay_us;
+#endif
     mp_curl_clear_tcp_state(s);
     int rcvbuf;
 #if defined(_WIN32)
@@ -166,6 +172,10 @@ void mp_curl_read_tcp(curl_socket_t fd, struct mp_curl_tcp_state *s)
     if (!getsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&rcvbuf, &len))
         s->link.rcvbuf = rcvbuf;
     read_tcp_info(fd, s);
+#if defined(__APPLE__)
+    if (least > 0 && (s->link.base_delay_us < 0 || s->link.base_delay_us > least))
+        s->link.base_delay_us = least;
+#endif
 #if defined(_WIN32)
     u_long unread = 0;
     if (!ioctlsocket(fd, FIONREAD, &unread))

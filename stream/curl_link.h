@@ -48,6 +48,7 @@ struct mp_curl_tcp_state {
     int64_t read_space; // autotuner's estimate of bytes drained per round trip
 };
 void mp_curl_clear_tcp_state(struct mp_curl_tcp_state *state); // all unavailable
+// *state holds the last reading of the same socket, or is cleared.
 void mp_curl_read_tcp(curl_socket_t fd, struct mp_curl_tcp_state *state);
 
 // When each segment arrived during a 50 ms look at one connection.

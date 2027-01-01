@@ -994,6 +994,28 @@ static void a_single_lane_can_report_a_changed_line(void)
     assert(!c.line_rate && steps);
 }
 
+static void a_small_device_reuses_one_trial_batch(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(16);
+    o.max_requests = 16;
+    o.constrained = true;
+    o.free_raw_bytes = 4 * MIB - 256 * 1024;
+    o.profile.range_bytes = 64 * 1024;
+    o.capacity = 24000000;
+    o.ordered_ratio = 2.4;
+    o.buffer_seconds = 20;
+    o.cache_target_reached = o.explore = true;
+    mp_curl_controller_decide(&c, &o);
+    o.now_ns += 9 * SECOND;
+    mp_curl_controller_decide(&c, &o);
+    assert(c.experiment && c.candidate == 15);
+    assert(c.required_raw_bytes == c.batch_bytes && c.batch_bytes == 2 * MIB);
+    complete(&c, &o, 24000000);
+    complete(&c, &o, 22000000);
+    assert(complete(&c, &o, 24000000) == 15);
+}
+
 static void a_full_line_gets_its_connections_back(void)
 {
     for (int from = 2; from <= 4; from += 2) {
@@ -1315,6 +1337,7 @@ int main(void)
     a_failed_refill_can_try_fewer_with_an_empty_cache();
     a_broken_refill_does_not_keep_an_unproven_floor();
     a_single_lane_can_report_a_changed_line();
+    a_small_device_reuses_one_trial_batch();
     a_full_line_gets_its_connections_back();
     a_line_that_suffers_from_more_connections_is_left_alone();
     a_refill_that_helps_is_kept();

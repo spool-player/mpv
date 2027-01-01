@@ -118,7 +118,7 @@ struct mp_curl_observation {
     bool reorder_growing, playable_progress, prefix_incomplete, consumer_wanted;
     bool consumer_progress, phase_short, constrained, resources_valid;
     uint64_t ordered_bytes, next_offset, phase_start, phase_bytes;
-    uint64_t range_limit, free_raw_bytes, batch_cap;
+    uint64_t range_limit, free_raw_bytes, queued_raw_bytes, batch_cap;
     int free_descriptors;
     struct mp_curl_profile profile;
 };

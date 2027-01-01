@@ -762,7 +762,15 @@ static bool shape(struct mp_curl_controller *c, const struct mp_curl_observation
     uint64_t limit = minimum(
         o->range_limit ? o->range_limit : 16 * MIB, o->profile.range_bytes ? o->profile.range_bytes : 512 * 1024);
     uint64_t smallest = power_floor(minimum(consuming ? 64 * 1024 : 256 * 1024, limit));
-    uint64_t range = power_floor(minimum(limit, minimum(cap / (2 * k), o->free_raw_bytes / ((consuming ? 4 : 6) * k))));
+    // On a small ring the reader can drain one batch as the next
+    // arrives. Two batches of sixteen 64 KiB pairs would fill 4 MiB
+    // before leaving even the primary read buffer.
+    int batches = !consuming ? 3 : o->constrained && o->consumer_progress ? 1 : 2;
+    uint64_t available = o->free_raw_bytes;
+    if (batches == 1)
+        available += o->queued_raw_bytes;
+    uint64_t budget = minimum(cap, available / batches);
+    uint64_t range = power_floor(minimum(limit, budget / (2 * k)));
     // Smaller trial ranges penalize the candidate for server waits that
     // would not occur at the steady-state count.
     bool keep_range = candidate < o->requests && o->slow_origin;
@@ -800,7 +808,6 @@ static bool shape(struct mp_curl_controller *c, const struct mp_curl_observation
     while (units < (uint64_t)(2 * k))
         units *= 2;
     uint64_t minimum_batch = units * range;
-    uint64_t budget = minimum(cap, o->free_raw_bytes / (consuming ? 2 : 3));
     if (minimum_batch > budget) {
         c->reason = MP_CURL_REASON_BATCH;
         return false;
@@ -815,7 +822,7 @@ static bool shape(struct mp_curl_controller *c, const struct mp_curl_observation
     }
     c->trial_range_bytes = range;
     c->batch_bytes = batch;
-    c->required_raw_bytes = batch * (consuming ? 2 : 3);
+    c->required_raw_bytes = batch * batches;
     c->required_descriptors = descriptors;
     c->consuming = consuming;
     return true;

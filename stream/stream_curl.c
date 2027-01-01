@@ -4519,6 +4519,7 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
     o.hol_ratio = MP_TIME_NS_TO_S(p->hol_ns - p->phase_hol_ns) / wall;
     o.free_descriptors = p->num_ranges - p->range_count;
     o.consumer_progress = p->delivered_bytes > p->phase_consumer_start;
+    o.queued_raw_bytes = p->queue_allocation;
     o.reader_starved = p->consumer_waiting && !p->learning_active && !stream_readable(p);
     o.consumer_wanted = p->consumer_waiting || (!ctx->playback_state.idle && !ctx->playback_state.eof);
     o.prefix_incomplete = p->range_count && !p->ranges[p->range_head].complete;
@@ -4968,17 +4969,20 @@ static void update_adaptation(struct priv *p)
     bool start = p->controller.action == MP_CURL_START_PHASE && p->controller.experiment &&
         (!p->control_phase || p->control_start != p->controller.phase_start);
     if (start) {
+        uint64_t reserve = p->controller.required_raw_bytes;
+        if (o.constrained && p->controller.consuming && o.consumer_progress)
+            reserve = MPMIN(reserve, mp_curl_budget_raw_available(&ctx->budget));
         if (ctx->experiment_stream && ctx->experiment_stream != p->stream_id) {
             p->controller.experiment = false;
             p->controller.action = MP_CURL_DEFER;
             p->controller.reason = MP_CURL_REASON_POOL;
-        } else if (!p->control_phase && !mp_curl_budget_reserve_raw(&ctx->budget, p->controller.required_raw_bytes)) {
+        } else if (!p->control_phase && !mp_curl_budget_reserve_raw(&ctx->budget, reserve)) {
             p->controller.experiment = false;
             p->controller.action = MP_CURL_DEFER;
             p->controller.reason = MP_CURL_REASON_RAW_MEMORY;
         } else {
             if (!p->control_phase)
-                p->phase_reservation = p->controller.required_raw_bytes;
+                p->phase_reservation = reserve;
             ctx->experiment_stream = p->stream_id;
             p->control_phase = true;
             p->control_start = p->controller.phase_start;
@@ -5276,7 +5280,9 @@ static struct range_desc *queue_next_range(struct priv *p, uint64_t bytes)
             uint64_t desired = needed;
             needed = MPMIN(needed, available);
             if (p->control_phase && needed < desired) {
-                p->phase_invalid = true;
+                // Let the reader return the preceding batch first.
+                if (!p->controller.consuming || !p->range_count || p->ctx->budget.baseline > (4 << 20))
+                    p->phase_invalid = true;
                 mp_mutex_unlock(&p->mtx);
                 return NULL;
             }

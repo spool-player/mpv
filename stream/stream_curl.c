@@ -4866,12 +4866,16 @@ static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
     // representation of the file itself must stop both racing replies
     // even if the other handle finishes first.
     if (((resp == 200 || resp == 206) && !same_validator(p, request->curl)) ||
-        (resp == 200 && (p->validator || request->fetch_pos)) ||
+        (resp == 200 && !p->validator && request->fetch_pos) ||
         (parsed && total != p->content_size))
     {
         request_failed(p, MPV_ERROR_LOADING_FAILED);
         return 0;
     }
+    // The same file, but all of it: some servers serve ranges only to one
+    // request at a time. Nothing of it is used. See retry_transfer().
+    if (resp == 200 && p->validator)
+        return 0;
     bool valid = parsed && start == first && end == range->end &&
                  identity_encoding(request->curl);
     if (!valid) {
@@ -8108,10 +8112,10 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
     // The refusals of one batch arrive one by one. Meanwhile an admitted
     // request can finish, and the last refusal finds nobody else at work.
     bool burst = p->retry.peer_served && !*attempts && ref->started_ns <= p->retry.refusal_ns &&
-                 (status == 429 || status == 503 || status == 509);
+                 (status == 200 || status == 429 || status == 503 || status == 509);
     bool refused = closed && ref->http_version != 20 && !old_path(ref);
     bool extra = range && ((p->selected_requests > 1 && (served || p->learning_active)) || burst) &&
-                 (status == 403 || status == 429 || status == 503 || status == 509 ||
+                 (status == 200 || status == 403 || status == 429 || status == 503 || status == 509 ||
                   refused);
     if (p->retry.refusal_ns && *attempts && !served && (!status || status >= 500)) {
         p->retry.outage = true;
@@ -8141,7 +8145,7 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
         limit_lanes(p, MPMIN(p->learning_active, p->selected_requests - 1), now);
         p->retry.refusal_ns = now;
         p->retry.peer_served |= served && !closed;
-        p->retry.limited |= status == 403 || status == 429 || status == 509;
+        p->retry.limited |= status == 200 || status == 403 || status == 429 || status == 509;
     }
     // A cut can leave a few bytes in the receive buffers. A truncated
     // 206 has a status, so it is not a refused connection above. If all

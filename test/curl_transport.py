@@ -5626,6 +5626,39 @@ class CurlTransport(unittest.TestCase):
                 for request in ignored:
                     request.close()
 
+    def test_a_whole_file_in_reply_to_a_range_does_not_end_the_film(self):
+        # Some servers answer ranges only while nobody else is being served.
+        # The same validator says that it is still the same file.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1"}
+        with Origin(size=4 << 20, latency=.02, per_lane=4 << 20, etag='"film"') as origin:
+            whole = []
+
+            def reply(handler, start, end):
+                if origin.active < 2:
+                    return False
+                whole.append(start)
+                handler.send_response(200)
+                handler.send_header("ETag", origin.etag)
+                handler.send_header("Content-Length", str(len(origin.payload)))
+                handler.end_headers()
+                handler.wfile.write(origin.payload)
+                return True
+
+            origin.range_response = reply
+            with tempfile.TemporaryDirectory() as directory:
+                output = pathlib.Path(directory) / "actual.pcm"
+                with contextlib.closing(Player(LIBRARY, **options, **{
+                        "ao": "pcm", "ao-pcm-file": output, "ao-pcm-waveheader": "no",
+                        "audio-format": "s16"})) as player:
+                    result = player.play(origin.url, timeout=20)
+                self.assertTrue(whole)
+                self.assertEqual(result["metrics"]["selected-requests"], 1)
+                self.assertEqual(output.read_bytes(), origin.pcm)
+            asked = len(whole)
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.play(origin.url, timeout=20)
+            self.assertLessEqual(len(whole) - asked, 1)
+
     def test_a_preconnect_carries_the_first_request(self):
         # The app knows the server before it knows the file. The connection it
         # asks for then must be the one the load's first request goes out on,

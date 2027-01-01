@@ -448,7 +448,8 @@ struct preconnect {
 // One server, one backoff. Keep the deadline until all rejected requests
 // have delivered new bytes, even if other lanes are still succeeding.
 struct server_retry {
-    int64_t resume_ns, deadline_ns, refusal_ns;
+    int64_t resume_ns, deadline_ns, refusal_ns, first_close_ns;
+    uint64_t served_before_close;
     int pending;
     int lanes, requests;  // before the first refusal
     bool primary, peer_served, must_wait;
@@ -576,7 +577,7 @@ struct priv {
     int retry_count;           // consecutive failed attempts at request_start
     struct server_retry retry;
     int lane_limit;
-    int64_t recover_lane_ns, last_body_ns;
+    int64_t recover_lane_ns, last_body_ns, close_limit_ns;
     int64_t restored_ns;
     int queued_connections;    // new ones without an answer on this stream
     int64_t probe_wait_ns;
@@ -686,7 +687,7 @@ struct origin_state {
     char key[512];
     int64_t id, h2_until, h3_until, used;
     int connections;
-    int64_t probe_ns;
+    int64_t probe_ns, close_limit_ns;
     bool h2_seen, h3_seen, h3_advertised;
     bool refused_opening;
 };
@@ -781,7 +782,13 @@ static int origin_connections(struct priv *p, int limit, int64_t now)
         struct origin_state *entry = &origins[n];
         if (strcmp(entry->key, p->origin))
             continue;
+        if (entry->close_limit_ns && now >= entry->close_limit_ns) {
+            entry->connections = 0;
+            entry->close_limit_ns = 0;
+        }
         if (limit) {
+            if (!entry->connections || entry->close_limit_ns)
+                entry->close_limit_ns = p->close_limit_ns;
             if (!entry->connections || limit < entry->connections)
                 entry->connections = limit;
             entry->probe_ns = now + MPMAX(MP_TIME_S_TO_NS(60), p->probe_wait_ns);
@@ -1503,8 +1510,10 @@ static void follow_origin_limit(struct priv *p, int64_t now)
     limit_lanes(p, connections, now);
     mp_mutex_lock(&origin_lock);
     for (int n = 0; n < MP_ARRAY_SIZE(origins); n++) {
-        if (!strcmp(origins[n].key, p->origin))
+        if (!strcmp(origins[n].key, p->origin)) {
             p->recover_lane_ns = origins[n].probe_ns;
+            p->close_limit_ns = origins[n].close_limit_ns;
+        }
     }
     mp_mutex_unlock(&origin_lock);
 }
@@ -1529,7 +1538,7 @@ static void forget_outage(struct priv *p, int64_t now)
     p->lane_probed = p->probe_held = false;
     p->lane_limit = retry->lanes;
     if (p->lane_limit == p->opts->parallel_requests)
-        p->recover_lane_ns = 0;
+        p->close_limit_ns = p->recover_lane_ns = 0;
     p->selected_requests = retry->requests;
     if (p->ctx->stream_id == p->stream_id)
         p->ctx->selected_requests = p->selected_requests;
@@ -6580,6 +6589,16 @@ static void fill_dynamic(struct priv *p)
             begin_http1(p, now);
         }
     }
+    // Unlike an explicit HTTP refusal, a few lost connections can
+    // belong to a transient interruption on the previous path.
+    if (p->close_limit_ns && now >= p->close_limit_ns && !p->retry.pending && !p->control_phase) {
+        p->close_limit_ns = p->recover_lane_ns = 0;
+        p->lane_limit = p->opts->parallel_requests;
+        p->selected_requests = MPCLAMP(p->recover_requests, 1, p->lane_limit);
+        follow_origin_limit(p, now);
+        if (p->ctx->stream_id == p->stream_id)
+            p->ctx->selected_requests = p->selected_requests;
+    }
     if (p->lane_limit < p->opts->parallel_requests && now >= p->recover_lane_ns &&
         !p->retry.pending && !p->ctx->playback_paused && p->ctx->buffer_seconds >= 8)
     {
@@ -7413,8 +7432,15 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
             p->retry.lanes = p->lane_limit;
             p->retry.requests = p->selected_requests;
             p->retry.closes_only = true;
+            p->retry.first_close_ns = now;
+            p->retry.served_before_close = p->served_ranges;
         }
         p->retry.closes_only &= closed;
+        if (!closed) {
+            p->close_limit_ns = 0;
+        } else if (p->lane_limit == p->opts->parallel_requests || p->close_limit_ns) {
+            p->close_limit_ns = now + MP_TIME_S_TO_NS(180);
+        }
         // Stop adding work immediately. A peer may still be connecting.
         // Only overlapping body data makes this a lesson for another play.
         // A lost connection also follows such data when the network goes
@@ -7423,6 +7449,17 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
         p->retry.refusal_ns = now;
         p->retry.peer_served |= served && !closed;
         p->retry.limited |= status == 403 || status == 429 || status == 509;
+    }
+    // A cut can leave a few bytes in the receive buffers. A truncated
+    // 206 has a status, so it is not a refused connection above. If all
+    // peers were lost together, only a finished piece proves service.
+    if (p->retry.refusal_ns && p->retry.closes_only && !p->learning_active &&
+        (closed || (status == 206 && is_recoverable_error(code))) &&
+        now - p->retry.first_close_ns <= MP_TIME_S_TO_NS(2) &&
+        p->served_ranges == p->retry.served_before_close)
+    {
+        p->retry.peer_served = false;
+        p->retry.outage = true;
     }
     // On a one-request server the first GET after cancellation can race
     // the old socket closing. Back off once before treating it as a refusal

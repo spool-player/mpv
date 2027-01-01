@@ -1213,6 +1213,54 @@ class CurlTransport(unittest.TestCase):
                 counts.append(player.play(origin.url, timeout=12)["metrics"]["selected-requests"])
             self.assertEqual(counts, [4, 4])
 
+    def test_sixteen_connections_return_after_a_cut_with_bytes_in_flight(self):
+        options = {"curl-fixed-requests": "16", "curl-parallel-requests": "16",
+                   "curl-http-mode": "http1", "curl-max-request-size": "64KiB",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=10 << 20, latency=.02, etag='"film"', nagle=False) as origin:
+            origin.payload = origin.pcm
+            origin.single_use = True
+            failed = []
+            cut = threading.Barrier(16)
+            resumed = threading.Event()
+
+            def interrupt(handler, start, end):
+                if start < 2 << 20:
+                    return False
+                with origin.lock:
+                    n = len(failed)
+                    if n < 16:
+                        failed.append(start)
+                if n == 16:
+                    resumed.wait(5)
+                    return False
+                cut.wait(5)
+                handler.close_connection = True
+                if n < 13:
+                    return True
+                # The last three sockets still deliver some buffered
+                # data after their peers close. None finishes its piece.
+                time.sleep(.1)
+                handler.send_response(206)
+                handler.send_header("ETag", origin.etag)
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                handler.send_header("Content-Length", str(end - start))
+                handler.end_headers()
+                handler.wfile.write(origin.payload[start:start + 4096])
+                if n == 15:
+                    threading.Timer(1, resumed.set).start()
+                return True
+
+            origin.range_response = interrupt
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                result = player.play(origin.url, timeout=20)
+            self.assertEqual(len(failed), 16)
+            self.assertTrue(resumed.is_set())
+            self.assertGreaterEqual(result["metrics"]["retry-attempts"], 16)
+            self.assertEqual(result["metrics"]["selected-requests"], 16)
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                self.assertEqual(player.play(origin.url, timeout=15)["metrics"]["selected-requests"], 16)
+
     def test_an_outage_is_no_connection_limit(self):
         # Every connection fails at once, and so do the first retries.
         options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",

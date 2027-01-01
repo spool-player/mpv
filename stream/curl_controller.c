@@ -104,6 +104,23 @@ uint64_t mp_curl_range_share(uint64_t size, int before, int after)
     return (batch + unit * after - 1) / (unit * after) * unit;
 }
 
+uint64_t mp_curl_range_for_count(uint64_t size, int before, int lanes,
+                                 uint64_t room, uint64_t maximum)
+{
+    // While the first count is still being found no batch has covered
+    // anything, and a near path would keep the small ranges for good.
+    if (before && before != lanes)
+        size = mp_curl_range_share(size, before, lanes);
+    // Whatever count the size grew at, a piece for each request may fill
+    // half the room. The other half takes what arrives behind a gap.
+    uint64_t limit = room / (2 * lanes);
+    if (limit < 64 * 1024)
+        limit = 64 * 1024;
+    if (limit > maximum)
+        limit = maximum;
+    return size < limit ? size : limit;
+}
+
 // An open but idle connection can save a handshake without retaining
 // its sending window. Only recent body data earns more than IW10.
 static bool cold(const struct mp_curl_flight *f, int64_t now, int64_t rtt)

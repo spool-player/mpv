@@ -464,6 +464,27 @@ static void a_refill_divides_the_same_bytes_across_more_lanes(void)
     assert(mp_curl_range_share(65536, 2, 8) == 65536);
 }
 
+static void a_raised_count_leaves_room_behind_a_gap(void)
+{
+    for (uint64_t ring = 4 * MIB; ring <= 8 * MIB; ring *= 2) {
+        for (int lanes = 8; lanes <= 16; lanes *= 2) {
+            for (int first = 1; first <= 8; first *= 2) {
+                // The start finds one count after another. The piece grew
+                // on a long path as far as the first of them allowed.
+                uint64_t size = mp_curl_range_for_count(MIB, 0, first, ring, MIB);
+                size = mp_curl_range_for_count(size, 0, lanes, ring, MIB);
+                assert((lanes + 1) * size <= ring);
+                // The start is over. The size now counts as that of all.
+                size = mp_curl_range_for_count(size, lanes, lanes, ring, MIB);
+                assert((lanes + 1) * size <= ring);
+            }
+        }
+        // No batch has covered a near path yet. Its piece is not divided.
+        assert(mp_curl_range_for_count(128 << 10, 0, 8, ring, MIB) == 128 << 10);
+        assert(mp_curl_range_for_count(128 << 10, 2, 8, ring, MIB) == 64 << 10);
+    }
+}
+
 static void restart_covers_decoder_and_cache(void)
 {
     // At 25 fps the decoder has taken three packets when the cache
@@ -1489,6 +1510,7 @@ int main(void)
     seek_leaves_the_old_trial_behind();
     seeks_bound_speculative_bytes();
     a_refill_divides_the_same_bytes_across_more_lanes();
+    a_raised_count_leaves_room_behind_a_gap();
     restart_covers_decoder_and_cache();
     only_recent_delivery_earns_a_larger_piece();
     seek_starts_all_lanes_at_the_probe();

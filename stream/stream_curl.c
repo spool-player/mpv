@@ -5441,7 +5441,7 @@ static bool serving_http1(struct curl_handle_ref *ref)
 }
 
 // Give the first free lane to a missing validated prefix once other
-// replies have beaten it by a normal response time. Keep the original
+// replies have beaten it by the time for another reply. Keep the original
 // alive so a wrong prediction never discards work.
 static bool rescue_head(struct priv *p, struct dynamic_request *spare,
                         struct range_desc *head, int64_t now)
@@ -5452,13 +5452,19 @@ static bool rescue_head(struct priv *p, struct dynamic_request *spare,
         p->served_ranges - r->served_at_start < MPMIN(2, p->selected_requests - 1))
         return false;
     double response = shorter(p->least_ttfb_ms, p->least_ttfb_before_ms);
-    double wait = MPMAX(1, MPMAX(shortest_rtt_ms(p), response));
+    // The first interval is the original request's own response
+    // time. On a fresh body allow for a delayed acknowledgement.
+    double wait = 2 * MPMAX(1, MPMAX(shortest_rtt_ms(p), response));
+    if (r->ref.first_byte_ns)
+        wait = MPMAX(wait, 50);
     if (now - r->ref.last_progress_ns < MP_TIME_MS_TO_NS(wait) || !serving_http1(&r->ref))
         return false;
     spare->ref.fresh_connection = false;
     if (!start_range_transfer(spare, head))
         return false;
     head->rescued = true;
+    if (head->start < p->restart_end)
+        p->restart_rescued = true;
     p->phase_invalid = true;
     p->last_reason = MP_CURL_REASON_HOL;
     p->ctx->competing_requests++;

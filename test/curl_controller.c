@@ -1031,6 +1031,23 @@ static void a_secondary_stream_does_not_inherit_the_film_demand(void)
     assert(mp_curl_controller_startup_requests(&c, &in) == 16);
 }
 
+static void a_safe_reserve_allows_a_cheaper_count_before_the_cache_is_full(void)
+{
+    for (int safe = 0; safe < 2; safe++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(8);
+        o.max_requests = 16;
+        o.buffer_seconds = safe ? 12 : 4;
+        o.explore = true;
+        o.capacity = o.received_per_second = 24000000;
+        o.ordered_ratio = 2.4;
+        mp_curl_controller_decide(&c, &o);
+        assert(c.experiment == safe);
+        if (safe)
+            assert(c.candidate == 7 && c.reason == MP_CURL_REASON_EXPLORE);
+    }
+}
+
 static void a_full_line_gets_its_connections_back(void)
 {
     for (int from = 2; from <= 4; from += 2) {
@@ -1354,6 +1371,7 @@ int main(void)
     a_single_lane_can_report_a_changed_line();
     a_small_device_reuses_one_trial_batch();
     a_secondary_stream_does_not_inherit_the_film_demand();
+    a_safe_reserve_allows_a_cheaper_count_before_the_cache_is_full();
     a_full_line_gets_its_connections_back();
     a_line_that_suffers_from_more_connections_is_left_alone();
     a_refill_that_helps_is_kept();

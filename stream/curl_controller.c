@@ -1059,6 +1059,15 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         && (saturated || selected == o->max_requests || rejected(&c->counts[step_up - 1], o))
         && !rejected(&c->counts[selected / 2 - 1], o)
         && (!c->last_trial_ns || o->now_ns - c->last_trial_ns >= 2 * SECOND);
+    // A large packet cache can take minutes to fill. Once a reserve
+    // is safe, test a cheaper count if its share of the measured rate
+    // would still cover playback with room for a slower interval.
+    double rate = o->received_per_second > 0 ? fmin(o->capacity, o->received_per_second) : o->capacity;
+    bool cheaper = selected > 1 && !o->building_reserve && o->buffer_valid &&
+        o->buffer_seconds >= 10 && c->buffer_slope >= 0 && o->consumer_progress &&
+        !o->eof && !o->underrun && !o->cache_target_reached && o->demand_bps > 0 &&
+        rate * (selected - 1) / selected >= 1.25 * o->demand_bps / 8;
+    bool settled = c->stable_since_ns && o->now_ns - c->stable_since_ns >= 8 * SECOND;
     if (pressure && selected > 1) {
         candidate--;
         reason = hol_pressure ? MP_CURL_REASON_HOL : MP_CURL_REASON_CPU;
@@ -1072,11 +1081,11 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         // any other rejected count.
         candidate = selected / 2;
         reason = MP_CURL_REASON_DEMAND;
-    } else if (o->explore && c->stable_since_ns && o->now_ns - c->stable_since_ns >= 8 * SECOND
+    } else if (o->explore && (settled || cheaper)
         && (!c->last_trial_ns || o->now_ns - c->last_trial_ns >= 30 * SECOND)) {
         if (selected > 1 && !rejected(&c->counts[selected - 2], o))
             candidate--;
-        else if (selected < o->max_requests && !rejected(&c->counts[selected], o))
+        else if (settled && selected < o->max_requests && !rejected(&c->counts[selected], o))
             candidate++;
         reason = MP_CURL_REASON_EXPLORE;
     }

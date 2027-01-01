@@ -6105,6 +6105,39 @@ static bool wait_for_reuse(struct priv *p, int scheduled, int64_t now)
     return ordered >= age * demand;
 }
 
+// Whether a connection that is serving now will be free sooner than a new one
+// could answer. What a new one fetches is overtaken by pieces further back.
+static bool connection_due(struct priv *p, int64_t now)
+{
+    double rtt = shortest_rtt_ms(p);
+    if (film_version(p) != 11 || rtt <= 0)
+        return false;
+    int64_t rtt_ns = MP_TIME_MS_TO_NS(rtt);
+    int waiting = 0;
+    for (struct curl_handle_ref *ref = p->ctx->handles; ref; ref = ref->next)
+        waiting += ref->pool == p->pool && !ref->connection_id;
+    bool due = false;
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        const struct curl_socket_info *s = &p->ctx->sockets[n];
+        if (s->fd == CURL_SOCKET_BAD || !s->tcp || !s->connection_id ||
+            (s->connection_id >> 32) != p->pool_id || elsewhere(p, s))
+            continue;
+        bool busy = false;
+        for (struct curl_handle_ref *ref = p->ctx->handles; ref; ref = ref->next)
+            busy |= ref->connection_id == s->connection_id;
+        if (!busy && --waiting < 0)
+            return false; // a free one is ready
+        for (int i = 0; busy && i < p->num_requests; i++) {
+            const struct dynamic_request *request = &p->requests[i];
+            due |= request->ref.pool && request->ref.connection_id == s->connection_id &&
+                   request->ref.first_byte_ns && !request->ref.blocked &&
+                   now - request->ref.last_progress_ns < rtt_ns * 3 / 2 &&
+                   request->length - request->fetch_pos <= 2 * mp_curl_flight_bytes(&s->flight, now, rtt_ns);
+        }
+    }
+    return due;
+}
+
 // A fresh connection may still be waiting for admission. Before the
 // headers arrive, require a previous reply on this very connection.
 static bool serving_http1(struct curl_handle_ref *ref)
@@ -6368,8 +6401,8 @@ static void fill_dynamic(struct priv *p)
     // A first reply still arriving on the HTTP/2 connection left behind is
     // none of the separate ones. Waiting for it gives the piece at the front
     // to a connection opened last, behind pieces that nobody waits for yet.
-    bool probe = p->primary_ref.pool &&
-                 (p->primary_ref.pool == p->pool || p->selected_requests >= p->lane_limit);
+    bool full = p->opts->fixed_requests || p->selected_requests >= p->lane_limit;
+    bool probe = p->primary_ref.pool && (p->primary_ref.pool == p->pool || full);
     int scheduled = probe;
     scheduled += warm_requests(p);
     for (int n = 0; n < p->num_requests; n++) {
@@ -6389,14 +6422,14 @@ static void fill_dynamic(struct priv *p)
     int room = p->num_ranges - p->range_count;
     uint64_t unread = p->ordered_pos - p->queue_pos;
     bool wait_for_head = false;
+    const struct mp_curl_playback_state *state = &p->ctx->playback_state;
+    bool opening = !p->seek_pending && (!state->restart_complete || state->paused_for_cache);
     struct range_desc *late = NULL;
     if (scheduled && !p->retry.pending && !p->control_phase) {
         // The probe is the first lane of the opening batch. Protect the
         // first missing range, then let free lanes build the reserve
         // before the player restarts.
-        const struct mp_curl_playback_state *state = &p->ctx->playback_state;
         uint64_t batch = p->segment_size * (p->selected_requests - 1);
-        bool opening = !p->seek_pending && (!state->restart_complete || state->paused_for_cache);
         wait_for_head = opening && p->next_schedule - p->primary_end >= batch &&
                         p->ordered_pos - p->primary_end < MPMIN(batch, p->segment_size);
         // Only one lane can race a missing suffix. Keep the rest
@@ -6443,6 +6476,16 @@ static void fill_dynamic(struct priv *p)
             break;
         if (p->restart_end && wait_for_reuse(p, scheduled, now))
             break;
+        // With no connection to add, the slot of that first reply still
+        // comes without one. Leave the front to the next that gets free.
+        if (full && scheduled && opening && p->main_playback && !p->retry.pending &&
+            !p->control_phase && film_version(p) == 11)
+        {
+            if (connection_due(p, now))
+                break;
+            // Left from the change to separate connections, when none was free.
+            request->ref.fresh_connection = false;
+        }
         uint64_t bytes = p->segment_size;
         bool restart = p->restart_end && !p->retry.pending && !p->control_phase &&
                        (p->primary_ref.http_version == 11 || p->primary_ref.http_version == 20);

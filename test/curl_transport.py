@@ -14,6 +14,7 @@ import ctypes
 import gzip
 import hashlib
 import http.server
+import itertools
 import json
 import math
 import os
@@ -3808,18 +3809,32 @@ class CurlTransport(unittest.TestCase):
             self.skipTest("nghttpx and openssl are required to serve HTTP/2")
         if self.repeated_far_away(300):
             return
+        # One more connection is open only until that reply is through, and
+        # none where eight are all the viewer or the server allows.
+        for limits, most in (({"max_requests": 16}, 9), ({"max_requests": 8}, 8),
+                             ({"max_requests": 16, "fixed_requests": 8}, 8)):
+            with self.subTest(limits=limits):
+                self.check_front_order(limits, most)
+
+    def check_front_order(self, limits, most):
         with tempfile.TemporaryDirectory() as directory, \
                 Origin(size=12 << 20, latency=0) as origin, \
                 http2_proxy(pathlib.Path(directory), origin) as url, \
                 contextlib.closing(Player(LIBRARY, **{
                     "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                    "cache-pause-initial": "yes", "cache-pause-wait": "8",
+                    "demuxer-max-bytes": "16MiB", "demuxer-readahead-secs": "30",
                     "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes"})) as player:
             origin.payload = origin.pcm
             others = threading.Semaphore(0)
             replied = threading.Event()
+            place = itertools.count()
+            active = []
+            front = 704 << 10
 
             def in_turn(handler, start, end):
-                if start >= 704 << 10:
+                active.append((replied.is_set(), origin.active))
+                if start > front:
                     return False
                 handler.send_response(206)
                 handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
@@ -3830,19 +3845,23 @@ class CurlTransport(unittest.TestCase):
                 if start:
                     others.release()
                     replied.wait(5)
-                    time.sleep(.3)  # less than a new connection takes
+                    # One after the other, all before a new connection can ask.
+                    time.sleep(.25 + next(place) * .03)
                 else:
                     for _ in range(7):
                         others.acquire(timeout=5)
+                    time.sleep(.3)
                     replied.set()
                 handler.wfile.write(origin.payload[last:end])
                 return True
 
             origin.range_response = in_turn
-            player.configure(1, max_requests=16, delivery_bitrate=23000000.)
+            player.configure(1, delivery_bitrate=23000000., **limits)
             player.play(url, timeout=40)
-            first = sorted(origin.requests[:9])
-            self.assertEqual([start for start, _ in first[1:]], [end for _, end in first[:-1]])
+            # Two sent together can change places on the way.
+            self.assertLess([start for start, _ in origin.requests].index(front), 10, origin.requests[:20])
+            self.assertEqual(max(count for _, count in active[:8 if most == 8 else 9]), most, active[:16])
+            self.assertLessEqual(max(count for after, count in active[:16] if after), 8, active[:16])
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_slow_server_counts_behind_a_long_way(self):

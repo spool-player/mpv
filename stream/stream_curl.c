@@ -595,7 +595,7 @@ struct priv {
     int64_t learning_updated_ns;
     int64_t phase_active_ns;
     bool ring_waiting; // curl-thread accounting, independent of resume commands
-    bool startup;
+    bool startup, building_reserve;
 
     // Probe state. Set on the curl thread read by curl_open after.
     bool probed;
@@ -1792,6 +1792,8 @@ static void seek_stream(void *arg)
     p->cancelled_peer = (p->requests_before_refusal || p->lane_limit == 1) && p->learning_active;
     if (p->lane_limit == 1)
         clear_warm_requests(p);
+    // Never carry the temporary count of an unfinished trial into a seek.
+    int serving = p->controller.experiment ? p->controller.baseline : p->selected_requests;
     p->restart_generation = p->ctx->sockets_opened;
     stop_stream(p, p->lane_limit > 1);
     mp_mutex_lock(&p->mtx);
@@ -1824,7 +1826,8 @@ static void seek_stream(void *arg)
         plan_restart(p);
     int best = mp_curl_controller_best(&p->controller, p->lane_limit);
     p->selected_requests = p->long_request ? 1
-        : p->opts->fixed_requests ? MPMIN(p->opts->fixed_requests, p->lane_limit) : best;
+        : p->opts->fixed_requests ? MPMIN(p->opts->fixed_requests, p->lane_limit)
+        : MPMIN(p->lane_limit, MPMAX(best, serving));
     p->urgency = 1;
     p->generation++;
     start_request(p);
@@ -4509,6 +4512,9 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
     mp_mutex_unlock(&p->mtx);
     o.cache_target_reached = ctx->playback_state.max_fw_bytes > 0 &&
         ctx->playback_state.fw_bytes >= ctx->playback_state.max_fw_bytes * .9;
+    if (o.cache_target_reached || (o.buffer_valid && !o.seeking && o.buffer_seconds >= 10))
+        p->building_reserve = false;
+    o.building_reserve = p->building_reserve;
     int protocol = p->phase_http ? p->phase_http : p->evidence_http;
     if (!protocol)
         protocol = p->primary_ref.http_version;
@@ -5440,6 +5446,8 @@ static void fill_dynamic(struct priv *p)
         p->grant_seen = p->ctx->budget.desired_extra;
         p->udp_limited = false;
         select_stream_pool(p);
+        if (p->building_reserve && p->auto_prefer_h1)
+            p->startup = true;
         // A new pool ends any trial, but evidence stays: what no longer
         // matches the socket shape is already ignored by its profile.
         end_control_phase(p);
@@ -5484,6 +5492,8 @@ static void fill_dynamic(struct priv *p)
         struct mp_curl_startup_input sin = {
             .max_requests = p->lane_limit,
             .fixed_requests = p->opts->fixed_requests,
+            .previous_requests = p->selected_requests,
+            .independent = probe->http_version == 11 || p->auto_prefer_h1 || p->split_h2,
             .demand_bps = p->ctx->media_bitrate,
             .rtt_ms = measured_rtt_ms,
             .ttfb_ms = p->ttfb_ms,
@@ -5904,6 +5914,7 @@ static void start_dynamic(struct priv *p)
     p->queue_open = false;
     mp_mutex_unlock(&p->mtx);
     p->dynamic_started = true;
+    p->building_reserve = p->startup && p->ctx->media_bitrate > 0;
     if (p->startup)
         p->startup_ns = mp_time_ns();
     if (!prepare_range_headers(p)) {

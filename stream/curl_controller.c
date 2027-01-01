@@ -219,6 +219,8 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
     if (in->fixed_requests > 0)
         return bounded_count(in->fixed_requests, maximum);
 
+    if (c && c->line_rate > 0 && in->now_ns - c->refill_ns < 600 * SECOND)
+        maximum = bounded_count(c->line_requests, maximum);
     double demand_bps = isfinite(in->demand_bps) && in->demand_bps > 0 ? in->demand_bps : 0;
     double rtt_ms = mp_curl_path_rtt_ms(in->rtt_ms, 0, in->ttfb_ms);
     double pace_ms = fmax(50.0, rtt_ms);
@@ -237,7 +239,7 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
             if (confidence(winner, sample_now) >= .125 && compatible_evidence(winner, &c->active_profile))
                 return c->preferred;
         }
-        if (in->prefix_wait_ns < grace_ns
+        if (!in->independent && in->prefix_wait_ns < grace_ns
             && confidence(single, sample_now) >= .125
             && compatible_evidence(single, &c->active_profile)
             && single->capacity >= demand_headroom * demand_bps / 8.0)
@@ -278,7 +280,15 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
         ladder = age >= 2 * one_rtt_ns ? 4 : age >= one_rtt_ns ? 2 : 1;
     }
 
+    // An empty cache needs both the next pictures and a reserve.
+    // Start independent lanes up to the old eight-request ceiling.
+    // Keep a larger working set across seeks. A measured winner above
+    // can do better with fewer, and the server limit always applies.
     int desired = best;
+    if (in->independent && demand_bps > 0 && desired < 8)
+        desired = 8;
+    if (desired < in->previous_requests)
+        desired = in->previous_requests;
     // A fast multiplexed prefix has already paid for the connection. Cover
     // the rest of the half-second startup target without waiting for timers.
     if (rtt_ms > 0 && rtt_ms < 35 && in->multiplex_range_bytes) {
@@ -400,6 +410,43 @@ static void review_refill(struct mp_curl_controller *c, const struct mp_curl_obs
         c->refill_floor = need > 1 ? (int)need : 0;
 }
 
+// When the line itself is full, more connections only take a larger share
+// from others. Take such a refill back. Four seconds let the new ones leave
+// slow start, then four separate seconds must show a tenth more in total.
+static bool undo_refill(struct mp_curl_controller *c, const struct mp_curl_observation *o)
+{
+    if (!c->step_from)
+        return false;
+    if (o->seeking || o->paused || c->experiment || o->requests <= c->step_from ||
+        o->now_ns - c->step_ns > 30 * SECOND)
+    {
+        c->step_from = 0;
+        return false;
+    }
+    if (o->now_ns - c->step_ns < 4 * SECOND || o->now_ns / SECOND == c->step_second ||
+        !(o->received_per_second > 0) || o->retrying || o->foreign || o->blocked ||
+        !o->resources_valid || c->state != MP_CURL_OBSERVE)
+        return false;
+    c->step_second = o->now_ns / SECOND;
+    c->step_sum += o->received_per_second;
+    if (++c->step_samples < 4)
+        return false;
+    double rate = c->step_sum / c->step_samples;
+    int before = c->step_from;
+    c->step_from = 0;
+    if (rate >= o->demand_bps / 8 || rate >= 1.1 * c->step_rate)
+        return false;
+    c->line_rate = fmax(rate, c->step_rate); // more connections can carry less
+    c->line_requests = before;
+    c->refill_floor = 0;
+    c->refill_since_ns = 0;
+    c->refill_ns = o->now_ns;
+    c->action = MP_CURL_RESTORE;
+    c->reason = MP_CURL_REASON_REJECTED;
+    c->target_requests = before;
+    return true;
+}
+
 // A full comparison can take longer than the remaining cache. Add work
 // while it can help the reader, without recording a win for the new count.
 static void refill(struct mp_curl_controller *c, const struct mp_curl_observation *o)
@@ -427,6 +474,19 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
     {
         c->refill_since_ns = 0;
         return;
+    }
+    double rate = measured ? o->received_per_second : o->capacity;
+    // A just-restored count still sees bytes from the larger one.
+    // Reopen the question only on a complete, different second or age.
+    if (c->line_rate > 0) {
+        if (o->now_ns - c->refill_ns < 600 * SECOND &&
+            (!measured || o->now_ns - c->refill_ns < 2 * SECOND ||
+             (rate > .67 * c->line_rate && rate < 1.5 * c->line_rate)))
+        {
+            c->refill_since_ns = 0;
+            return;
+        }
+        c->line_rate = 0;
     }
     if (!c->refill_since_ns)
         c->refill_since_ns = o->now_ns;
@@ -458,6 +518,12 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
         target--;
     if (target <= o->requests)
         return;
+    if (!c->step_from) {
+        c->step_from = o->requests;
+        c->step_rate = rate;
+    }
+    c->step_ns = o->now_ns;
+    c->step_sum = c->step_samples = 0;
     c->refill_since_ns = 0;
     c->refill_ns = o->now_ns;
     if (measured) {
@@ -595,7 +661,8 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
         c->prefix_progress_ns = o->now_ns;
     }
     review_refill(c, o);
-    refill(c, o);
+    if (!undo_refill(c, o))
+        refill(c, o);
 }
 
 static bool rejected(const struct mp_curl_count_evidence *e, const struct mp_curl_observation *o)
@@ -769,8 +836,9 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
             c->active_profile = o->profile;
         int best = mp_curl_controller_best(c, o->max_requests);
         int seek_target = best;
-        if (selected > best && !(c->counts[best - 1].playback_samples > 0
-                && o->demand_bps > 0 && c->counts[best - 1].capacity >= 1.75 * o->demand_bps / 8))
+        if (selected > best && ((o->building_reserve && c->preferred != best) ||
+                !c->counts[best - 1].playback_samples || !(o->demand_bps > 0) ||
+                c->counts[best - 1].capacity < 1.75 * o->demand_bps / 8))
             seek_target = selected;
         c->target_requests = o->fixed_requests ? bounded_count(o->fixed_requests, o->max_requests) : seek_target;
         c->action = MP_CURL_RESTORE;
@@ -893,11 +961,14 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         c->reason = MP_CURL_REASON_FIXED;
         return c->target_requests = bounded_count(o->fixed_requests, o->max_requests);
     }
-    // Compare independent, busy lanes only with room for a trial.
-    // A measured deficit can still refill directly above. A serial
-    // origin supplies no per-connection rate and keeps its own test.
+    // An unsuccessful refill or a starting ceiling has no evidence
+    // in favour of the extra connections. If even the arrivals fall
+    // short, a smaller count may be the only way to recover.
+    bool saturated = !c->step_from && !c->refill_floor &&
+        (c->line_rate > 0 || selected == o->max_requests) &&
+        fmax(o->capacity, o->received_per_second) < o->demand_bps / 8;
     bool independent = c->refill_ns || o->received_per_second > 0;
-    if (independent && !o->cache_target_reached &&
+    if (independent && !saturated && !o->cache_target_reached &&
         (!o->buffer_valid || o->buffer_seconds < ample_buffer_seconds / 3))
         return selected;
     bool recovery = c->urgency >= recovery_urgency || (c->negative_since_ns && o->now_ns - c->negative_since_ns >= SECOND)
@@ -928,7 +999,7 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         if (doubled > selected && !rejected(&c->counts[doubled - 1], o))
             step_up = doubled;
     }
-    bool more = short_of_demand && o->network_wait_available
+    bool more = !c->line_rate && short_of_demand && o->network_wait_available
         && o->network_wait_ratio >= .5 && o->storage_ratio < .05 && o->hol_ratio < (short_of_demand ? .5 : .1)
         && (!o->worker_cpu_available || o->worker_cpu < .7) && selected < o->max_requests
         && !rejected(&c->counts[step_up - 1], o);
@@ -941,7 +1012,7 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
             || (c->buffer_seen && c->buffer_slope < -.01)
             || o->hol_ratio > .15);
     bool fewer = short_of_demand && genuinely_short && selected > 1
-        && (selected == o->max_requests || rejected(&c->counts[step_up - 1], o))
+        && (saturated || selected == o->max_requests || rejected(&c->counts[step_up - 1], o))
         && !rejected(&c->counts[selected / 2 - 1], o)
         && (!c->last_trial_ns || o->now_ns - c->last_trial_ns >= 2 * SECOND);
     if (pressure && selected > 1) {
@@ -965,7 +1036,8 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
             candidate++;
         reason = MP_CURL_REASON_EXPLORE;
     }
-    if (independent && candidate < selected && (!reserve_full(o) || c->buffer_slope < 0))
+    if (!saturated && candidate < selected && (o->building_reserve ||
+        (independent && (!reserve_full(o) || c->buffer_slope < 0))))
         return selected;
     if (candidate < c->refill_floor || candidate == selected ||
         rejected(&c->counts[candidate - 1], o))

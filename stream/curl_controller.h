@@ -94,6 +94,11 @@ struct mp_curl_controller {
     int refill_floor;
     int64_t lane_second;
     double lane_rate[10];
+    // The count and rate before the last refills, until they are judged.
+    int step_from, step_samples, line_requests;
+    int64_t step_ns, step_second;
+    double step_rate, step_sum;
+    double line_rate; // more requests did not raise this; 0: unknown
     int preferred;
     double preferred_demand;
     bool buffer_seen, experiment, consuming, recovery_adoption, trial_clock, baseline_comparable;
@@ -106,7 +111,7 @@ struct mp_curl_observation {
     double received_per_second; // all lanes, including out-of-order bodies
     double hol_ratio, worker_cpu, network_wait_ratio, storage_ratio;
     double phase_seconds, prefix_lag_seconds, rtt_ms, ttfb_ms;
-    bool slow_origin, reader_starved;
+    bool slow_origin, reader_starved, building_reserve;
     bool worker_cpu_available, network_wait_available;
     bool foreign, blocked, paused, explore, seeking, eof, retrying, overlap;
     bool memory_pressure, underrun, buffer_valid, cache_target_reached;
@@ -119,6 +124,8 @@ struct mp_curl_observation {
 };
 struct mp_curl_startup_input {
     int max_requests;
+    int previous_requests;
+    bool independent;
     int fixed_requests;
     double demand_bps;
     double rtt_ms;

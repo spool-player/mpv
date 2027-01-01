@@ -534,6 +534,44 @@ static void seek_starts_all_lanes_at_the_probe(void)
     assert(mp_curl_seek_batch(2 * MIB, 5 * MIB, 4, 6 * MIB) == MIB);
 }
 
+static void an_empty_cache_keeps_the_serving_connections(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_startup_input in = {
+        .max_requests = 16, .demand_bps = 23000000, .rtt_ms = 27,
+        .independent = true,
+    };
+    assert(mp_curl_controller_startup_requests(&c, &in) == 8);
+    in.rtt_ms = 100;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 8);
+    in.previous_requests = 12;
+    in.seeking = true;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 12);
+    in.max_requests = 3;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 3);
+    in.fixed_requests = 2;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 2);
+    in.max_requests = 16;
+    in.fixed_requests = in.previous_requests = 0;
+    in.independent = false;
+    in.rtt_ms = 27;
+    assert(mp_curl_controller_startup_requests(&c, &in) < 8);
+
+    struct mp_curl_observation o = observation(8);
+    o.max_requests = 8;
+    o.building_reserve = true;
+    o.capacity = 20000000;
+    o.buffer_seconds = 6;
+    o.reorder_growing = true;
+    o.hol_ratio = .3;
+    assert(mp_curl_controller_decide(&c, &o) == 8 && !c.experiment);
+    o.building_reserve = false;
+    o.buffer_seconds = 11;
+    o.now_ns += SECOND;
+    mp_curl_controller_decide(&c, &o);
+    assert(c.experiment && c.candidate < 8);
+}
+
 static void startup_uses_the_recurring_wait_and_window(void)
 {
     struct mp_curl_startup_input in = {
@@ -818,6 +856,99 @@ static void refill_uses_the_sustained_lane_rate(void)
     assert(c.target_requests == 13 && c.action == MP_CURL_RESTORE);
 }
 
+// Play on a line for some seconds. Each connection carries at most
+// per_lane bytes/s, all together at most `line`.
+static int play_on_line(struct mp_curl_controller *c, struct mp_curl_observation *o,
+                        double line, double per_lane, int seconds, int *steps)
+{
+    for (int n = 0; n < 4 * seconds; n++) {
+        o->now_ns += SECOND / 4;
+        o->received_per_second = o->capacity = fmin(line, per_lane * o->requests);
+        o->ordered_bytes += o->capacity / 4;
+        o->buffer_seconds += (o->capacity / (o->demand_bps / 8) - 1) / 4;
+        o->buffer_seconds = fmin(fmax(o->buffer_seconds, 0), 20);
+        mp_curl_controller_tick(c, o);
+        if (c->refill_ns == o->now_ns && c->target_requests != o->requests) {
+            o->requests = o->profile.requests = o->profile.connections = c->target_requests;
+            ++*steps;
+        }
+    }
+    return o->requests;
+}
+
+static void a_full_line_gets_its_connections_back(void)
+{
+    for (int from = 2; from <= 4; from += 2) {
+        struct mp_curl_observation o = observation(from);
+        o.max_requests = 16;
+        o.demand_bps = 20000000;
+        struct mp_curl_controller c = {0};
+        int steps = 0;
+        assert(play_on_line(&c, &o, 1250000, 1250000, 30, &steps) == from);
+        assert(steps >= 2 && !c.refill_floor);
+        // Asking again would bring nothing either.
+        steps = 0;
+        assert(play_on_line(&c, &o, 1250000, 1250000, 300, &steps) == from && !steps);
+        assert(play_on_line(&c, &o, 1400000, 1250000, 60, &steps) == from && !steps);
+        // Now each connection is slow and the line is not.
+        assert(play_on_line(&c, &o, 1e9, 1250000 / 2. / from, 30, &steps) > from);
+    }
+}
+
+static void a_line_that_suffers_from_more_connections_is_left_alone(void)
+{
+    struct mp_curl_observation o = observation(2);
+    o.max_requests = 4;
+    o.demand_bps = 48000000;
+    struct mp_curl_controller c = {0};
+    int steps = 0;
+    for (int n = 0; n < 120; n++)
+        play_on_line(&c, &o, o.requests > 2 ? 257000 : 485000, 1e9, 1, &steps);
+    assert(o.requests == 2 && steps == 2);
+}
+
+static void a_failed_refill_can_try_fewer_with_an_empty_cache(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(2);
+    o.demand_bps = 48000000;
+    o.buffer_seconds = 0;
+    o.building_reserve = true;
+    int steps = 0;
+    assert(play_on_line(&c, &o, 485000, 1e9, 1, &steps) == 4);
+    assert(play_on_line(&c, &o, 257000, 1e9, 9, &steps) == 2);
+    o.now_ns += 2 * SECOND;
+    o.ordered_bytes += 970000;
+    o.capacity = o.received_per_second = 485000;
+    mp_curl_controller_decide(&c, &o);
+    assert(c.experiment && c.candidate == 1 && !c.refill_floor);
+}
+
+static void an_unproven_ceiling_can_be_the_problem(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(2);
+    o.max_requests = 2;
+    o.demand_bps = 48000000;
+    o.building_reserve = true;
+    o.buffer_seconds = 0;
+    o.capacity = o.received_per_second = 900000;
+    o.ordered_bytes = 2 * MIB;
+    mp_curl_controller_decide(&c, &o);
+    assert(c.experiment && c.candidate == 1);
+}
+
+static void a_refill_that_helps_is_kept(void)
+{
+    // Sixteen are not enough either, yet they deliver four times as much.
+    struct mp_curl_observation o = observation(4);
+    o.max_requests = 16;
+    o.demand_bps = 60000000;
+    struct mp_curl_controller c = {0};
+    int steps = 0;
+    assert(play_on_line(&c, &o, 1e9, 400000, 60, &steps) == 16);
+}
+
 static void a_refill_does_not_need_another_copy_of_the_old_batch(void)
 {
     struct mp_curl_observation o = observation(8);
@@ -1043,6 +1174,11 @@ int main(void)
     refill_uses_the_sustained_lane_rate();
     early_burst_cannot_undo_a_measured_refill();
     independent_lanes_need_a_reserve_before_a_trial();
+    an_unproven_ceiling_can_be_the_problem();
+    a_failed_refill_can_try_fewer_with_an_empty_cache();
+    a_full_line_gets_its_connections_back();
+    a_line_that_suffers_from_more_connections_is_left_alone();
+    a_refill_that_helps_is_kept();
     a_refill_does_not_need_another_copy_of_the_old_batch();
     a_restored_count_can_refill_before_the_next_trial();
     a_short_reserve_needs_at_least_one_full_step();
@@ -1055,6 +1191,7 @@ int main(void)
     restart_covers_decoder_and_cache();
     only_recent_delivery_earns_a_larger_piece();
     seek_starts_all_lanes_at_the_probe();
+    an_empty_cache_keeps_the_serving_connections();
     startup_uses_the_recurring_wait_and_window();
     startup_prefers_a_healthy_single_request();
     overlap_short_requests_after_a_fast_multiplexed_prefix();

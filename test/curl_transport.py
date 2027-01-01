@@ -3059,6 +3059,34 @@ class CurlTransport(unittest.TestCase):
                 player.close()
             self.assertEqual(output.read_bytes(), origin.pcm)
 
+    def test_empty_cache_uses_the_available_connections_after_a_jump(self):
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "demuxer-max-bytes": "256KiB", "ao-null-untimed": "no"}
+        with Origin(size=32 << 20, latency=.025, per_lane=2 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=6144000)
+            counts = []
+
+            def jump(current):
+                for target in (0, 37):
+                    if target:
+                        current.command("seek", target, "absolute+exact")
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        position = current.get("time-pos")
+                        metrics = current.get("curl-transport-metrics")
+                        if position is not None and position > target and metrics["active-requests"] >= 8:
+                            counts.append(metrics["selected-requests"])
+                            break
+                        time.sleep(.02)
+                    else:
+                        self.fail(f"only {metrics['selected-requests']} requests at {target} seconds")
+
+            player.play(origin.url, loaded=jump, timeout=18)
+            self.assertEqual(len(counts), 2, counts)
+            self.assertGreaterEqual(counts[1], counts[0])
+
     def test_sustained_per_connection_limit_refills_in_one_step(self):
         # 60 Mbit/s of PCM, each connection delivers at most 6 Mbit/s.
         options = {"delivery_bitrate": 60000000, "curl-parallel-requests": "16",

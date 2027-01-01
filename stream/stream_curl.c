@@ -4867,17 +4867,15 @@ static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
 static uint64_t path_window(const struct priv *p)
 {
     int64_t largest = 0;
-    bool known = false;
 #if HAVE_SOCKET_PROBES
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *socket = &p->ctx->sockets[n];
         if (socket->fd == CURL_SOCKET_BAD || !socket->tcp || elsewhere(p, socket))
             continue;
-        largest = MPMAX(largest, socket->max_window);
-        known |= socket->window_exercised;
+        largest = mp_curl_path_window(largest, socket->max_window, socket->window_exercised);
     }
 #endif
-    return known ? largest : 0;
+    return largest;
 }
 
 // A cold socket's read space is not its growth limit. These are initial

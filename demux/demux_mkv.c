@@ -2365,6 +2365,18 @@ static void probe_if_image(demuxer_t *demuxer)
         if (!sh || sh->type != STREAM_VIDEO || sh->image)
             continue;
 
+        // An index of more than one picture tells as much without reading any.
+        int64_t indexed = -1;
+        bool moving = false;
+        for (size_t i = 0; i < mkv_d->num_indexes && !moving; i++) {
+            if (mkv_d->indexes[i].tnum != track->tnum)
+                continue;
+            moving = indexed >= 0 && mkv_d->indexes[i].timecode != indexed;
+            indexed = mkv_d->indexes[i].timecode;
+        }
+        if (moving)
+            continue;
+
         int64_t timecode = -1;
         // Arbitrary restriction on packet reading.
         for (size_t block = 0; block < 10000; block++) {
@@ -3786,9 +3798,22 @@ static void probe_first_timestamp(struct demuxer *demuxer)
     if (!mkv_d->opts->probe_start_time)
         return;
 
-    read_next_block_into_queue(demuxer);
-
-    demuxer->start_time = mkv_d->cluster_tc / 1e9;
+    // The time is at the head of the cluster. The block behind it can be a
+    // picture of several megabytes, round trips away from a distant server.
+    stream_t *s = demuxer->stream;
+    int64_t pos = stream_tell(s);
+    uint64_t num;
+    if (ebml_read_id(s) == MATROSKA_ID_CLUSTER && ebml_read_length(s) != 0 &&
+        ebml_read_id(s) == MATROSKA_ID_TIMECODE && ebml_read_uint(s, &num) &&
+        num <= INT64_MAX / mkv_d->tc_scale - INT16_MAX)
+    {
+        demuxer->start_time = num * mkv_d->tc_scale / 1e9;
+        stream_seek(s, pos);
+    } else {
+        stream_seek(s, pos);
+        read_next_block_into_queue(demuxer);
+        demuxer->start_time = mkv_d->cluster_tc / 1e9;
+    }
 
     if (demuxer->start_time)
         MP_VERBOSE(demuxer, "Start PTS: %f\n", demuxer->start_time);

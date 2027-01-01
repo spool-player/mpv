@@ -2144,6 +2144,14 @@ static void play_current_file(struct MPContext *mpctx)
     }
 
     process_hooks(mpctx, "on_loaded");
+
+    // Nobody sees the beginning when playback starts elsewhere. Do not read
+    // it while the decoders open, that only delays the real place.
+    bool skip_beginning = !prepared && !opts->demuxer_cache_wait && mpctx->demuxer->seekable &&
+                          rel_time_to_abs(mpctx, opts->play_start) > 10;
+    if (skip_beginning)
+        demux_block_reading(mpctx->demuxer, true);
+
     for (int t = 0; t < STREAM_TYPE_COUNT; t++) {
         for (int n = 0; n < mpctx->num_tracks; n++) {
             struct track *track = mpctx->tracks[n];
@@ -2238,6 +2246,8 @@ static void play_current_file(struct MPContext *mpctx)
                    prepared ? MPSEEK_EXACT : MPSEEK_DEFAULT, 0);
         execute_queued_seek(mpctx);
     }
+    if (skip_beginning)
+        demux_block_reading(mpctx->demuxer, false);
     if (prepared)
         demux_set_readahead(mpctx->demuxer, DEMUX_NORMAL);
 

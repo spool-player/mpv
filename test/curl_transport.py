@@ -2864,6 +2864,44 @@ class CurlTransport(unittest.TestCase):
                 time.sleep(.02)
             self.assertGreaterEqual(early[1], 11)
 
+    def test_a_remembered_place_far_away_takes_only_the_head_of_the_beginning(self):
+        # Nobody sees the beginning. Its pieces would hold the connections and
+        # the line for round trips after the real place is known.
+        if self.repeated_far_away(300):
+            return
+        options = {"vid": "1", "vo": "null", "ao-null-untimed": "no", "curl-parallel-requests": "16",
+                   "curl-buffer-size": "4MiB", "start": "70", "curl-max-request-size": "1MiB",
+                   "demuxer-max-bytes": "128MiB"}
+        with Origin(size=4, latency=.005, etag='"film"', nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = self.film_with_its_index_at_the_end()
+            size, together = len(origin.payload), []
+
+            def hold(handler, start, end):
+                # The index lies behind the last packets.
+                if not size * .6 < start < size * .98 or together:
+                    return False
+                with origin.lock:
+                    together.append(None)
+                    seen = len(origin.requests)
+                deadline = time.monotonic() + 2
+                while len(origin.requests) < seen + 7 and time.monotonic() < deadline:
+                    time.sleep(.01)
+                together.append(len(origin.requests) - seen)
+                return False
+
+            origin.range_response = hold
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 20
+            while len(together) < 2:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+            self.assertLessEqual(max(end for start, end in origin.requests if start < size * .6), 1 << 20)
+            self.assertGreaterEqual(together[1], 7)
+
     def test_a_distant_jump_right_after_the_next_episode_took_over(self):
         # It was opened beside the film before it. Its cache is full, and the
         # jump comes before it has read anything as the playing one.

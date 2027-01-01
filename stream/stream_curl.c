@@ -90,6 +90,7 @@
 #include "network.h"
 #include "options/m_config.h"
 #include "options/m_option.h"
+#include "options/options.h"
 #include "options/path.h"
 #include "osdep/threads.h"
 #include "osdep/timer.h"
@@ -559,6 +560,7 @@ struct priv {
     uint64_t jump; // counted by the reader
     uint64_t last_jump;
     bool scrubbing;
+    bool resuming; // opens the file only to go to another place in it
     uint64_t scrub_end;
     bool keep_warm;
     int evidence_http;
@@ -2156,6 +2158,12 @@ static void plan_restart(struct priv *p)
     // At the opening nobody knows the pictures yet. A distant film cannot
     // ask for the rest of its first ones without another round trip.
     double fps = state->video_fps > 0 || !p->range_grant ? state->video_fps : 24;
+    if (p->resuming && p->range_grant) {
+        // No picture comes from here. The head of the file is enough.
+        if (!p->scrub_end)
+            p->restart_end = p->scrub_end = p->request_start + (512 << 10);
+        return;
+    }
     uint64_t need = mp_curl_restart_bytes(rate, state->cache_wait_seconds,
                                           fps, p->decoder_bytes, room);
     p->restart_end = need ? p->request_start + need : 0;
@@ -2165,7 +2173,8 @@ static void plan_restart(struct priv *p)
 // file and its ranges are known, so no reply can tell us more first.
 static bool can_seek_ahead(struct priv *p)
 {
-    return p->main_playback && p->probed && p->dynamic_supported && p->served_ranges &&
+    return p->main_playback && p->probed && p->dynamic_supported &&
+        (p->served_ranges || p->resuming) && // opening asks for all on the first reply
         film_version(p) == 11 && shortest_rtt_ms(p) >= 100 && !p->long_request &&
         !p->pool_transition && !p->refreshing;
 }
@@ -2219,6 +2228,7 @@ static void seek_stream(void *arg)
     p->restart_end = 0;
     p->restart_rescued = false;
     p->scrub_end = 0;
+    p->resuming = false;
     if (p->seek_pending && p->main_playback) {
         plan_restart(p);
         // A second jump before the reserve fills is usually one of
@@ -7053,7 +7063,16 @@ static void fill_dynamic(struct priv *p)
     // Otherwise a new request can contribute only half its time/body.
     if (p->transitioning || p->pool_transition)
         return;
-    bool scrubbing = p->scrub_end && now - p->last_jump_ns < MP_TIME_MS_TO_NS(750) &&
+    mp_mutex_lock(&p->mtx);
+    bool head_read = p->ordered_pos >= p->scrub_end && p->ordered_pos == p->queue_pos;
+    mp_mutex_unlock(&p->mtx);
+    if (p->resuming && p->scrub_end && head_read) {
+        // The reader needs more of it. Take twice as much each time.
+        p->restart_end = p->scrub_end = p->scrub_end + (p->scrub_end - p->request_start);
+        p->resuming = p->scrub_end - p->request_start < 8 << 20;
+    }
+    bool scrubbing = p->scrub_end &&
+        (p->resuming || now - p->last_jump_ns < MP_TIME_MS_TO_NS(750)) &&
         !p->retry.pending && !p->control_phase;
     int lanes = scrubbing ? MPMIN(4, p->selected_requests) : p->selected_requests;
     // A first reply still arriving on the HTTP/2 connection left behind is
@@ -8836,6 +8855,13 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     p->ctx = s->global->curl;
     p->s = s;
     p->main_playback = (args->flags & STREAM_MAIN_PLAYBACK) && !args->special_arg;
+    if (p->main_playback) {
+        struct MPOpts *mpopts = mp_get_config_group(NULL, s->global, &mp_opt_root);
+        struct m_rel_time start = mpopts->play_start;
+        p->resuming = (start.type == REL_TIME_ABSOLUTE && start.pos > 10) ||
+            (start.type == REL_TIME_PERCENT && start.pos > 1);
+        talloc_free(mpopts);
+    }
     p->opts = talloc_steal(p, opts);
     p->net_opts = mp_get_config_group(p, s->global, &mp_network_conf);
     p->url = talloc_strdup(NULL, s->url);

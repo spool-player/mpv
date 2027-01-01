@@ -1016,6 +1016,21 @@ static void a_small_device_reuses_one_trial_batch(void)
     assert(complete(&c, &o, 24000000) == 15);
 }
 
+static void a_secondary_stream_does_not_inherit_the_film_demand(void)
+{
+    struct mp_curl_startup_input in = {
+        .max_requests = 16, .demand_bps = 96000000, .independent = true,
+        .rtt_ms = 100, .receive_window_bytes = 128 * 1024, .secondary = true,
+    };
+    struct mp_curl_controller c = {0};
+    assert(mp_curl_controller_startup_requests(&c, &in) ==
+           mp_curl_controller_startup_requests(&c, &(struct mp_curl_startup_input){
+               .max_requests = 16, .rtt_ms = 100,
+           }));
+    in.secondary = false;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 16);
+}
+
 static void a_full_line_gets_its_connections_back(void)
 {
     for (int from = 2; from <= 4; from += 2) {
@@ -1338,6 +1353,7 @@ int main(void)
     a_broken_refill_does_not_keep_an_unproven_floor();
     a_single_lane_can_report_a_changed_line();
     a_small_device_reuses_one_trial_batch();
+    a_secondary_stream_does_not_inherit_the_film_demand();
     a_full_line_gets_its_connections_back();
     a_line_that_suffers_from_more_connections_is_left_alone();
     a_refill_that_helps_is_kept();

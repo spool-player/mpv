@@ -595,7 +595,7 @@ struct priv {
     int64_t learning_updated_ns;
     int64_t phase_active_ns;
     bool ring_waiting; // curl-thread accounting, independent of resume commands
-    bool startup, building_reserve;
+    bool main_playback, startup, building_reserve;
 
     // Probe state. Set on the curl thread read by curl_open after.
     bool probed;
@@ -1710,6 +1710,10 @@ static void add_stream(void *arg)
         pre->awaited = true;
     curl_multi_setopt(ctx->multi, CURLMOPT_MAX_HOST_CONNECTIONS,
                       pre ? 1L : MAX_HOST_CONNECTIONS);
+    if (!p->main_playback && active > 1) {
+        start_request(p);
+        return;
+    }
     ctx->stream_id = p->stream_id;
     atomic_store(&ctx->restart_guard_ms, 0);
     ctx->selected_requests = p->selected_requests;
@@ -1796,7 +1800,8 @@ static void seek_stream(void *arg)
     // Never carry the temporary count of an unfinished trial into a seek.
     int serving = p->controller.experiment ? p->controller.baseline : p->selected_requests;
     p->restart_generation = p->ctx->sockets_opened;
-    atomic_store(&p->ctx->restart_guard_ms, 0);
+    if (p->main_playback)
+        atomic_store(&p->ctx->restart_guard_ms, 0);
     stop_stream(p, p->lane_limit > 1);
     mp_mutex_lock(&p->mtx);
     p->seek_reader_start = p->delivered_bytes;
@@ -1824,7 +1829,7 @@ static void seek_stream(void *arg)
     p->seek_pending = p->ctx->state_updates != 0;
     p->restart_end = 0;
     p->restart_rescued = false;
-    if (p->seek_pending && !p->nested)
+    if (p->seek_pending && p->main_playback)
         plan_restart(p);
     int best = mp_curl_controller_best(&p->controller, p->lane_limit);
     p->selected_requests = p->long_request ? 1
@@ -2059,7 +2064,7 @@ static void record_link(struct curl_ctx *ctx, struct curl_socket_info *info,
         info->state.link.rcvbuf = info->receive_buffer;
     }
     struct priv *p = ctx->streams;
-    if (info->tcp && ctx->epoch && p && !p->nested && p->building_reserve &&
+    if (info->tcp && ctx->epoch && p && p->building_reserve &&
         !elsewhere(p, info) && reason != MP_CURL_CLOSED && !ctx->background_network)
     {
         int last = (info->next_reading + MP_CURL_LINK_READINGS - 1) % MP_CURL_LINK_READINGS;
@@ -4162,7 +4167,8 @@ static void probe_http(struct priv *p, struct bstr line)
     if (schedule_dynamic) {
         p->primary_response_ns = mp_time_ns();
         refresh_handle(&p->primary_ref);
-        restore_samples(p);
+        if (p->main_playback)
+            restore_samples(p);
     }
 done:
     finalize_probe(p);
@@ -4492,12 +4498,13 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
         .requests = p->selected_requests, .max_requests = p->lane_limit,
         .fixed_requests = p->opts->fixed_requests,
         .capacity = (p->total_ordered - p->phase_ordered_start) / active,
-        .demand_bps = ctx->media_bitrate, .buffer_seconds = ctx->buffer_seconds,
+        .demand_bps = p->main_playback ? ctx->media_bitrate : 0,
+        .buffer_seconds = ctx->buffer_seconds,
         .buffer_valid = ctx->state_updates && isfinite(ctx->playback_state.buffer_seconds) && ctx->playback_state.buffer_seconds >= 0,
         .paused = ctx->playback_paused, .seeking = ctx->playback_seeking,
         .retrying = p->retry.pending > 0,
         .underrun = ctx->playback_state.underrun, .eof = ctx->playback_state.eof,
-        .foreign = ctx->background_network, .explore = p->opts->explore,
+        .foreign = ctx->background_network, .explore = p->main_playback && p->opts->explore,
         .worker_cpu = ctx->worker_cpu, .worker_cpu_available = ctx->worker_cpu_available,
         .network_wait_available = p->phase_wall_ns && now > p->phase_wall_ns,
         .network_wait_ratio = MP_TIME_NS_TO_S(ctx->poll_ns - p->phase_poll_ns) / wall,
@@ -4514,7 +4521,7 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
         .constrained = ctx->budget.baseline <= (4 << 20),
         .memory_pressure = mp_curl_budget_committed(&ctx->budget) > ctx->budget.desired_extra,
     };
-    o.ordered_ratio = ctx->media_bitrate > 0 ? o.capacity * 8 / ctx->media_bitrate : 1;
+    o.ordered_ratio = o.demand_bps > 0 ? o.capacity * 8 / o.demand_bps : 1;
     mp_mutex_lock(&p->mtx);
     o.hol_ratio = MP_TIME_NS_TO_S(p->hol_ns - p->phase_hol_ns) / wall;
     o.free_descriptors = p->num_ranges - p->range_count;
@@ -4526,8 +4533,8 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
     o.reorder_growing = stream_reorder(p) > 0;
     // Bytes waiting in the ring are playback the reader has not reached yet:
     // with a small demuxer cache they are most of what is buffered.
-    if (o.buffer_valid && ctx->media_bitrate > 0)
-        o.buffer_seconds += stream_readable(p) * 8.0 / ctx->media_bitrate;
+    if (o.buffer_valid && o.demand_bps > 0)
+        o.buffer_seconds += stream_readable(p) * 8.0 / o.demand_bps;
     if (p->hol_started_ns)
         o.hol_ratio += MP_TIME_NS_TO_S(now - p->hol_started_ns) / wall;
     mp_mutex_unlock(&p->mtx);
@@ -4814,7 +4821,7 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
     }
 
     // 2. Smart HTTP version selection in auto mode (http_mode == 0) over HTTPS.
-    if (p->http_mode == 0 && tls && !p->control_phase) {
+    if (p->main_playback && p->http_mode == 0 && tls && !p->control_phase) {
         int effective_proto = p->evidence_http ? p->evidence_http : p->primary_ref.http_version;
         bool deficit = ctx->media_bitrate > 0 && ctx->capacity > 0
             && (double)ctx->capacity < 1.75 * ctx->media_bitrate / 8.0;
@@ -5605,7 +5612,7 @@ static void fill_dynamic(struct priv *p)
         int64_t body = probe->last_progress_ns - probe->first_byte_ns;
         // Overlap only after a useful response whose wait exceeded its
         // payload time. H2 can do this on the already established socket.
-        bool overlap = p->primary_done && probe->http_version == 20 && !probe->blocked &&
+        bool overlap = p->main_playback && p->primary_done && probe->http_version == 20 && !probe->blocked &&
                        measured_rtt_ms > 0 && measured_rtt_ms < 35 && wait > 0 &&
                        body >= 0 && body < wait && probe->received &&
                        probe->received >= p->ctx->media_bitrate / 8.0 * MP_TIME_NS_TO_S(body);
@@ -5613,6 +5620,7 @@ static void fill_dynamic(struct priv *p)
             .max_requests = p->lane_limit,
             .fixed_requests = p->opts->fixed_requests,
             .previous_requests = p->selected_requests,
+            .secondary = !p->main_playback,
             .independent = probe->http_version == 11 || p->auto_prefer_h1 || p->split_h2,
             .demand_bps = p->ctx->media_bitrate,
             .rtt_ms = measured_rtt_ms,
@@ -5982,14 +5990,14 @@ static void start_dynamic(struct priv *p)
     }
     if (p->primary_end >= dynamic_limit(p))
         return;
-    if (!p->request_start && !p->nested && !p->ctx->state_updates)
+    if (!p->request_start && p->main_playback && !p->ctx->state_updates)
         plan_restart(p);
     int64_t now = mp_time_ns();
     int connections = origin_connections(p, 0, now);
     if (connections && connections < p->lane_limit)
         limit_lanes(p, connections, now);
     bool h2_prefix_shortfall = false;
-    if (p->http_mode == 0 &&
+    if (p->main_playback && p->http_mode == 0 &&
         p->primary_response_ns &&
         p->primary_ref.http_version > 0 && p->primary_ref.http_version < 30 &&
         p->ctx->media_bitrate > 0)
@@ -6062,7 +6070,7 @@ static void start_dynamic(struct priv *p)
     p->queue_open = false;
     mp_mutex_unlock(&p->mtx);
     p->dynamic_started = true;
-    p->building_reserve = p->startup && p->ctx->media_bitrate > 0;
+    p->building_reserve = p->main_playback && p->startup && p->ctx->media_bitrate > 0;
     if (p->startup)
         p->startup_ns = mp_time_ns();
     if (!prepare_range_headers(p)) {
@@ -6897,6 +6905,7 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     p->global = s->global;
     p->ctx = s->global->curl;
     p->s = s;
+    p->main_playback = (args->flags & STREAM_MAIN_PLAYBACK) && !args->special_arg;
     p->opts = talloc_steal(p, opts);
     p->net_opts = mp_get_config_group(p, s->global, &mp_network_conf);
     p->url = talloc_strdup(NULL, s->url);

@@ -125,7 +125,7 @@ struct mp_curl_observation {
 struct mp_curl_startup_input {
     int max_requests;
     int previous_requests;
-    bool independent;
+    bool independent, secondary;
     int fixed_requests;
     double demand_bps;
     double rtt_ms;

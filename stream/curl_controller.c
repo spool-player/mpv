@@ -230,7 +230,8 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
 
     if (c && c->line_rate > 0 && in->now_ns - c->refill_ns < 600 * SECOND)
         maximum = bounded_count(c->line_requests, maximum);
-    double demand_bps = isfinite(in->demand_bps) && in->demand_bps > 0 ? in->demand_bps : 0;
+    double demand_bps = !in->secondary && isfinite(in->demand_bps) && in->demand_bps > 0
+        ? in->demand_bps : 0;
     double rtt_ms = mp_curl_path_rtt_ms(in->rtt_ms, 0, in->ttfb_ms);
     double pace_ms = fmax(50.0, rtt_ms);
 

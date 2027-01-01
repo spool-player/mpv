@@ -92,29 +92,67 @@ static void test_cache(void)
     assert_true(starfish_refill(1, 1, 0) == 10);
     assert_true(starfish_refill(1, 1.5, 0.5) == 10);
     struct starfish_delivery d = {0};
-    starfish_sample(&d, 0, 0.5, 1, 0, 8000);
+    starfish_sample(&d, 0, 0.5, 1, 0, 0, 8000);
     assert_true(starfish_wait_seconds(&d, 1, 1, true) == 1);
     d.nearby = true;
     assert_true(starfish_wait_seconds(&d, 1, 1, true) == 0.5);
     assert_true(starfish_wait_seconds(&d, 1, 2, true) == 1);
     assert_true(starfish_wait_seconds(&d, 0.2, 1, true) == 0.2);
     assert_true(starfish_wait_seconds(&d, 1, 1, false) == 1);
-    starfish_sample(&d, 0.5, 0.5, 1, 0, 8000);
+    starfish_sample(&d, 0.5, 0.5, 1, 0, 0, 8000);
     assert_true(starfish_wait_seconds(&d, 1, 1, true) == 10);
+    // Recorded opening decisions. A second of film blocked behind the
+    // front is enough to make one window's burst suspect on M2.
+    d.nearby = false;
+    d.reordered = 1.3;
+    d.received_rate = 1.73;
+    d.rate = 1.23;
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) > 1.501); // M2
+    assert_true(starfish_wait_seconds(&d, 1, 1, false) == 1);
+    d.rate = 2.13;
+    d.received_rate = 1.90;
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) <= 1.335); // L1
+    d.rate = 1.09;
+    d.received_rate = 0.62;
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) <= 2.502); // L2
+    d.rate = 0.84;
+    d.received_rate = 0.52;
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) <= 2.336); // M1
+    d.rate = 0.5;
+    d.received_rate = 0.5;
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 5);
+    d.reordered = 0;
+    d.rate = 1.23;
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 1);
+    // A burst unlocks two seconds of old data but the line has stopped.
+    // A trickle then resumes while the next gap grows. Only real forward
+    // progress can use the received rate, and never to reduce a replay.
+    d = (struct starfish_delivery){0};
+    starfish_sample(&d, 0, 0, 1, 0, 3500, 8000);
+    starfish_sample(&d, 1, 1.5, 1, 2000, 1500, 8000);
+    assert_true(d.rate == 2 && d.received_rate == 0);
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 2);
+    starfish_sample(&d, 2, 1.5, 1, 2000, 2600, 8000);
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 10);
+    starfish_sample(&d, 3, 2, 1, 2100, 3500, 8000);
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 2);
+    assert_true(starfish_wait_seconds(&d, 1, 1, false) == 9);
+    starfish_sample(&d, 4, 2.1, 1, 2200, 3900, 8000);
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 5);
     d = (struct starfish_delivery){0};
     for (int i = 0; i <= 40; i++)
-        starfish_sample(&d, i * 0.25, 0, 1, 0, 8000);
+        starfish_sample(&d, i * 0.25, 0, 1, 0, 0, 8000);
     assert_true(d.rate == 0);
     // A full second at 120% after a long gap is sufficient. Do not
     // include another half-second of the preceding outage in that rate.
     for (int i = 1; i <= 4; i++)
-        starfish_sample(&d, 10 + i * 0.25, 0.5, 1, i * 300, 8000);
+        starfish_sample(&d, 10 + i * 0.25, 0.5, 1, i * 300, 0, 8000);
     assert_true(starfish_refill(4, 1, d.rate) == 1);
-    starfish_sample(&d, 12, 1, 2, 0, 0);
+    starfish_sample(&d, 12, 1, 2, 0, 0, 0);
     assert_true(d.rate < 0);
-    starfish_sample(&d, 13, 1.5, 2, 0, 0);
+    starfish_sample(&d, 13, 1.5, 2, 0, 0, 0);
     assert_true(d.rate == 0.5);
-    starfish_sample(&d, 16, 2, 2, 0, 0);
+    starfish_sample(&d, 16, 2, 2, 0, 0, 0);
     assert_true(d.rate < 0);
     // Preroll, user pause, seek and idle/EOF can't initiate a hold.
     assert_true(starfish_cache_action(false, false, false, false, false, 0, 1, 1) == SF_RUN);

@@ -505,7 +505,9 @@ static bool undo_refill(struct mp_curl_controller *c, const struct mp_curl_obser
     double rate = c->step_sum / c->step_samples;
     int before = c->step_from;
     c->step_from = 0;
-    if (rate >= o->demand_bps / 8 || rate >= 1.1 * c->step_rate)
+    // Covering playback is a gain only if the old count did not.
+    double demand = o->demand_bps / 8;
+    if ((c->step_rate < demand && rate >= demand) || rate >= 1.1 * c->step_rate)
         return false;
     c->line_rate = fmax(rate, c->step_rate); // more connections can carry less
     c->line_requests = before;
@@ -531,10 +533,12 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
         (received <= .67 * c->line_rate || received >= 1.5 * c->line_rate);
     if (c->line_rate && (changed || o->now_ns - c->refill_ns >= 600 * SECOND))
         c->line_rate = 0;
-    // One late range can make ordered delivery look slow. Only widen
-    // across a gap when even all the arriving bytes miss the demand.
-    bool measured = o->received_per_second > 0 && o->profile.connections > 1 &&
-        o->received_per_second < o->demand_bps / 8 && c->buffer_slope <= 0;
+    // Count arrivals across a gap. Just covering playback can leave
+    // the reader a second from a stop for many seconds.
+    double demand = o->demand_bps / 8;
+    bool thin = o->buffer_seconds < 2 || o->waiting_for_cache;
+    bool measured = received > 0 && o->profile.connections > 1 &&
+        ((received < demand && c->buffer_slope <= 0) || (thin && received < 1.25 * demand));
     // A fixed request count can still use independent connections
     // when the protocol is automatic. No extra slots are needed.
     bool shared = o->requests > 1 && !o->profile.http_mode && o->profile.http_version == 20 &&

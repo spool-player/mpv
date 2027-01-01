@@ -584,7 +584,7 @@ struct priv {
     bool cancelled_peer;
     bool long_request;
     bool slow_origin;
-    bool checked_history;
+    bool checked_history[2]; // for HTTP/1.1, for a shared connection
     bool primary_done;
     int selected_requests;
     int64_t stream_id;
@@ -4045,15 +4045,17 @@ static size_t dynamic_header_callback(char *buffer, size_t size, size_t nitems,
 }
 
 // Playback evidence has a real protocol and range size. Before the first
-// response neither the destination nor the negotiated profile is known.
-static void restore_samples(struct priv *p)
+// response neither the destination nor the negotiated profile is known. Look
+// again when automatic leaves HTTP/2, as that starts a new controller.
+static void restore_samples(struct priv *p, int version)
 {
     const struct mp_curl_control *policy = &p->ctx->configured;
-    int version = p->primary_ref.http_version;
-    if (p->checked_history || !policy->num_samples || !matches_primary_origin(p) || version == 30)
+    bool *checked = &p->checked_history[version != 11];
+    if (*checked || !policy->num_samples || !matches_primary_origin(p) || version == 30)
         return;
     // A seek must not resurrect a hint contradicted by this playback.
-    p->checked_history = true;
+    *checked = true;
+    p->controller.preferred = 0;
     p->controller.active_profile = (struct mp_curl_profile){
         .http_version = version, .http_mode = p->http_mode,
         .connections = 1, .range_bytes = p->segment_size,
@@ -4065,7 +4067,11 @@ static void restore_samples(struct priv *p)
         const struct mp_curl_sample *sample = &policy->samples[n];
         if (sample->requests < 1 || sample->requests > policy->max_requests
             || sample->updated_ms > wall_ms + 5000 || wall_ms - sample->updated_ms > INT64_C(604800000)
-            || (sample->http_version && sample->http_version != version)
+            // A count of streams on one connection must not open as many
+            // connections. The reverse is a harmless first guess, but only
+            // the winning count: other rates are no evidence here.
+            || (sample->http_version && sample->http_version != version &&
+                (version == 11 || sample->source != 2))
             || sample->range_bytes > p->opts->max_request_size)
             continue;
         if (sample->source == 2) {
@@ -4082,8 +4088,11 @@ static void restore_samples(struct priv *p)
             p->controller.preferred = sample->requests;
             p->controller.preferred_demand = sample->demand_bps;
             p->controller.active_profile.range_bytes = p->segment_size = sample->range_bytes;
+            p->segment_lanes = sample->requests;
         }
         struct mp_curl_count_evidence *e = &p->controller.counts[sample->requests - 1];
+        if (e->profile.http_version && e->profile.http_version != version)
+            *e = (struct mp_curl_count_evidence){0};
         if (e->source > sample->source || (e->source == sample->source && e->updated_ms >= sample->updated_ms))
             continue;
         e->capacity = sample->ordered_bps;
@@ -4097,7 +4106,7 @@ static void restore_samples(struct priv *p)
         e->profile = p->controller.active_profile;
         e->profile.requests = sample->requests;
         e->profile.connections = version == 11 ? sample->requests : 1;
-        e->profile.http_version = sample->http_version;
+        e->profile.http_version = sample->http_version ? version : 0;
         e->profile.range_bytes = sample->range_bytes;
         p->ttfb_ms = MPMAX(p->ttfb_ms, sample->ttfb_ms);
     }
@@ -4254,7 +4263,7 @@ static void probe_http(struct priv *p, struct bstr line)
     if (schedule_dynamic) {
         p->primary_response_ns = mp_time_ns();
         refresh_handle(&p->primary_ref);
-        restore_samples(p);
+        restore_samples(p, p->primary_ref.http_version);
     }
 done:
     finalize_probe(p);
@@ -4874,6 +4883,18 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
                                     bool h2_prefix_shortfall)
 {
     struct curl_ctx *ctx = p->ctx;
+    if (p->http_mode == 0 && p->auto_prefer_h1 && !p->pool_transition &&
+        !p->transitioning && !p->checked_history[0])
+    {
+        restore_samples(p, 11);
+        p->checked_history[0] = true;
+        // Startup asks for the count itself.
+        int count = MPMIN(p->controller.preferred, p->lane_limit);
+        if (!p->startup && count > p->selected_requests) {
+            p->selected_requests = count;
+            p->phase_invalid = true;
+        }
+    }
     double tcp_rtt_ms = -1;
     int tcp_conns = 0;
     inspect_tcp_sockets(p, &tcp_rtt_ms, NULL, &tcp_conns);

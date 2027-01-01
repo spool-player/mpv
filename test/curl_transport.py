@@ -737,6 +737,33 @@ def make_certificate(directory):
     )
 
 
+@contextlib.contextmanager
+def http2_proxy(directory, origin):
+    """Offer an origin over TLS, as HTTP/2 and as HTTP/1.1."""
+    make_certificate(directory)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    proxy = subprocess.Popen(["nghttpx", "--conf=/dev/null", "--log-level=ERROR", "--workers=1",
+                              f"--frontend=127.0.0.1,{port}", f"--backend=127.0.0.1,{origin.server.server_port}",
+                              str(directory / "key.pem"), str(directory / "cert.pem")],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                if time.monotonic() > deadline or proxy.poll() is not None:
+                    raise
+                time.sleep(.02)
+        yield f"https://127.0.0.1:{port}/fixture.wav"
+    finally:
+        proxy.terminate()
+        proxy.wait()
+
+
 def slow_lan_playback(library):
     demand = 65_000_000
     with tempfile.TemporaryDirectory() as directory:
@@ -2286,6 +2313,44 @@ class CurlTransport(unittest.TestCase):
             while player.get("curl-transport-metrics")["stream-id"] == first:
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.02)
+
+    def test_a_shared_connections_count_opens_no_connections(self):
+        with Origin(size=2 << 20, latency=.06, per_lane=1 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            sample = {"requests": 16, "http-version": 20, "range-bytes": 64 << 10,
+                      "ordered-bytes-per-second": 5000000, "ttfb-ms": 60.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3,
+                      "demand-bps": 2000000, "winner": 1}
+            player.configure(1, max_requests=16, delivery_bitrate=2000000.,
+                             primary_origin=origin.url.rsplit("/", 1)[0], transport_samples=[sample])
+            counts = [m["selected-requests"] for _, m in player.play(origin.url)["samples"]]
+            self.assertLess(next((n for n in counts if n > 1), 1), 16)
+
+    def test_an_http2_answer_keeps_the_count_http1_learned(self):
+        # Automatic begins with HTTP/2. The server answers late and its first
+        # piece is too slow for the film, so it goes on with HTTP/1.1.
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=24 << 20, latency=.15, per_lane=1 << 20) as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url, \
+                contextlib.closing(Player(LIBRARY, **{
+                    "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes",
+                })) as player:
+            sample = {"requests": 6, "http-version": 11, "range-bytes": 256 << 10,
+                      "ordered-bytes-per-second": 5000000, "ttfb-ms": 60.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3,
+                      "demand-bps": 20000000, "winner": 1}
+            player.configure(1, max_requests=8, delivery_bitrate=20000000.,
+                             primary_origin=url.rsplit("/", 1)[0], transport_samples=[sample])
+            samples = player.play(url)["samples"]
+            self.assertIn(20, [c["http-version"] for _, m in samples for c in m["connections"]])
+            counts = [m["selected-requests"] for _, m in samples]
+            self.assertEqual(next((n for n in counts if n > 1), 1), 6, counts[:40])
+            parallel = [m["selected-requests"] for _, m in samples
+                        if sum(c["http-version"] == 11 for c in m["connections"]) > 1]
+            self.assertTrue(parallel, "did not leave HTTP/2")
+            self.assertEqual(parallel[0], 6, parallel[:40])
 
     def test_only_a_recent_winner_for_this_demand_can_seed_the_count(self):
         day = 86400000

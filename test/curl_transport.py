@@ -628,8 +628,9 @@ class Origin:
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 finally:
-                    with origin.lock:
+                    with origin.admission:
                         origin.active -= 1
+                        origin.admission.notify_all()
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
@@ -1179,7 +1180,8 @@ class CurlTransport(unittest.TestCase):
             refused = []
 
             def reject(path, start):
-                if origin.active >= 2:
+                # A reply counts until its handler has returned.
+                if not origin.admission.wait_for(lambda: origin.active < 2, timeout=.005):
                     refused.append(start)
                     return 429, None
 
@@ -1230,7 +1232,7 @@ class CurlTransport(unittest.TestCase):
 
             def reject(path, start):
                 # A reply counts until its handler has returned.
-                if not origin.admission.wait_for(lambda: origin.active < 2, timeout=.02):
+                if not origin.admission.wait_for(lambda: origin.active < 2, timeout=.05):
                     refused.append(start)
                     return 429, 10
 
@@ -1632,15 +1634,18 @@ class CurlTransport(unittest.TestCase):
                 if start >= 256 << 10 and (not outage or now - outage[0] < 3):
                     outage.append(now)
                     return 500, None
-                if outage and now - outage[0] > 17:
-                    if origin.single_use and not silent:
-                        silent.append(start)
-                        return 0, None
-                    origin.single_use = True
+                # From here on no connection is used twice, so that a new one
+                # stays silent. A used one would be replaced instead.
+                origin.single_use = bool(outage) and now - outage[0] > 14
+                if outage and now - outage[0] > 17 and not silent:
+                    silent.append(start)
+                    return 0, None
 
             origin.reject = reject
-            player.play(origin.url, timeout=40)
+            result = player.play(origin.url, timeout=40)
             self.assertEqual(len(silent), 1)
+            # It was taken for a queue, which makes its range pending.
+            self.assertEqual(result["metrics"]["selected-requests"], 1)
 
     def test_seek_stop_and_quit_interrupt_retry_after(self):
         for command in ("seek", "stop", "quit"):

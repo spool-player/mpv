@@ -2747,6 +2747,45 @@ class CurlTransport(unittest.TestCase):
                     kept = {peer for (start, _), peer in zip(origin.requests, origin.peers)
                             if start >= target and peer in held}
 
+    def test_a_distant_reply_that_falls_silent_is_finished_by_an_open_connection(self):
+        # When the last packets of a reply are lost, nothing behind them tells
+        # the server. Its timer takes seconds, and so does a new connection.
+        if self.repeated_far_away(300):
+            return
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000", "ao-null-untimed": "no",
+                   "curl-parallel-requests": "16", "curl-buffer-size": "4MiB",
+                   "curl-max-request-size": "1MiB", "demuxer-max-bytes": "128MiB"}
+        # Before the first picture every second of it is a second longer to wait.
+        with Origin(size=176 << 20, latency=.005, etag='"film"', per_lane=6 << 20,
+                    nagle=False) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            piece, known = [], set()
+
+            def cut_short(handler, start, end):
+                with origin.lock:
+                    again = origin.peers.count(handler.client_address) > 1
+                    if not piece and again and start > 4 << 20:
+                        piece.extend((start, end))
+                        known.update(origin.peers)
+                        origin.pause = (end - (48 << 10), 1.2)
+                return False
+
+            origin.range_response = cut_short
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 40
+            second = []
+            while not second:
+                self.assertIsNone(origin.pause_window, "the server had to repair it")
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+                with origin.lock:
+                    second = [peer for (start, _), peer in zip(origin.requests, origin.peers)
+                              if piece and piece[0] < start < piece[1]]
+            self.assertIn(second[0], known)
+
     def test_quick_distant_skips_keep_the_connections_for_the_last(self):
         # The second skip comes before the first has a single reply. What it
         # asked for is on grown connections, and the last place needs those.

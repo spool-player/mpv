@@ -118,8 +118,11 @@ static void read_tcp_info(curl_socket_t fd, struct mp_curl_tcp_state *s)
     // tcpi_rxbytes also counts what came twice or past a hole, so it does not
     // tell how much arrived in order.
     r->segments = tcp.tcpi_rxpackets;
-    r->mss = tcp.tcpi_maxseg;
-    r->window = tcp.tcpi_rcv_wnd;
+    // Zero is what a socket says before it knows. Later a full one means it.
+    if (tcp.tcpi_maxseg)
+        r->mss = tcp.tcpi_maxseg;
+    if (tcp.tcpi_rcv_wnd || tcp.tcpi_rxpackets)
+        r->window = tcp.tcpi_rcv_wnd;
     r->out_of_order = tcp.tcpi_rxoutoforderbytes;
     // Whole milliseconds, rounded down: zero is no reading. This average also
     // holds the queue, so the caller keeps the least of them.
@@ -127,18 +130,25 @@ static void read_tcp_info(curl_socket_t fd, struct mp_curl_tcp_state *s)
         s->rtt_us = tcp.tcpi_srtt * INT64_C(1000);
         r->base_delay_us = s->rtt_us;
     }
-#elif defined(_WIN32) && defined(SIO_TCP_INFO)
+#elif defined(_WIN32)
+#ifndef SIO_TCP_INFO
+#error "Windows headers hide SIO_TCP_INFO: NTDDI_VERSION must be at least 0x0A000003"
+#endif
     ULONG version = 0;
     TCP_INFO_v0 tcp = {0};
     DWORD returned = 0;
     if (WSAIoctl(fd, SIO_TCP_INFO, &version, sizeof(version), &tcp, sizeof(tcp),
                  &returned, NULL, NULL) || returned < sizeof(tcp))
         return;
-    s->rtt_us = tcp.RttUs;
+    if (tcp.RttUs && tcp.RttUs != UINT32_MAX)
+        s->rtt_us = tcp.RttUs;
     s->received = tcp.BytesIn;
-    r->mss = tcp.Mss;
-    r->window = tcp.RcvWnd;
-    r->rcvbuf = tcp.RcvBuf;
+    if (tcp.Mss)
+        r->mss = tcp.Mss;
+    if (tcp.RcvWnd || tcp.BytesIn)
+        r->window = tcp.RcvWnd;
+    if (tcp.RcvBuf)
+        r->rcvbuf = tcp.RcvBuf;
     r->out_of_order = tcp.BytesReordered;
     if (tcp.MinRttUs && tcp.MinRttUs != UINT32_MAX)
         r->base_delay_us = tcp.MinRttUs;
@@ -285,6 +295,9 @@ bool mp_curl_probe_address(struct sockaddr *local, const struct sockaddr *peer, 
     u_long nonblocking = 1;
     bool ok = !ioctlsocket(fd, FIONBIO, &nonblocking);
 #else
+#ifndef SOCK_CLOEXEC
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
     bool ok = fcntl(fd, F_SETFL, O_NONBLOCK) == 0;
 #endif
     // From the same address, or it may leave through another network.
@@ -310,7 +323,10 @@ bool mp_curl_probe_address(struct sockaddr *local, const struct sockaddr *peer, 
 #if defined(_WIN32)
             // There is no descriptor for the cancel, so look at it often.
             WSAPOLLFD fds[] = {{.fd = fd, .events = POLLOUT}};
-            WSAPoll(fds, 1, MPMIN(wait, 20));
+            if (WSAPoll(fds, 1, MPMIN(wait, 20)) < 0) {
+                ok = false;
+                break;
+            }
 #else
             struct pollfd fds[] = {
                 {.fd = fd, .events = POLLOUT},

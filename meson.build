@@ -347,7 +347,8 @@ features += {'darwin': darwin}
 features += {'posix': posix}
 features += {'dos-paths': win32, 'win32': win32}
 
-mswin_flags = ['-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00', '-DUNICODE',
+# NTDDI 0x0A000003 is Windows 10 1703. Without it the headers hide SIO_TCP_INFO.
+mswin_flags = ['-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00', '-DNTDDI_VERSION=0x0A000003', '-DUNICODE',
                '-DCOBJMACROS', '-DINITGUID', '-DNOMINMAX',
                '-D_USE_MATH_DEFINES', '-DWIN32_LEAN_AND_MEAN',
                '-D_CRT_DECLARE_NONSTDC_NAMES', '-D_CRT_NONSTDC_NO_WARNINGS',
@@ -695,6 +696,9 @@ libcurl = dependency('libcurl', version: '>= 8.21.0',
 features += {'libcurl': libcurl.found()}
 if features['libcurl']
     dependencies += [libcurl]
+    if win32
+        dependencies += cc.find_library('ws2_32')
+    endif
     sources += files('demux/avio_crypto.c',
                      'stream/stream_curl.c', 'stream/curl_controller.c', 'stream/curl_budget.c', 'stream/curl_policy.c', 'stream/curl_link.c')
 endif

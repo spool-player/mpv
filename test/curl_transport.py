@@ -5537,7 +5537,7 @@ class CurlTransport(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_server_that_ignores_other_connections_plays_over_the_first(self):
-        self.check_one_connection_server("silent", 7)
+        self.check_one_connection_server("silent", 5)
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_server_that_drops_the_older_connection_plays_over_one(self):
@@ -5614,6 +5614,98 @@ class CurlTransport(unittest.TestCase):
                 self.assertLess(result["first-progress-seconds"], 2)
                 # The one that asks can still be on its way.
                 self.assertLessEqual(len(extra) - tried, 2)
+
+    @contextlib.contextmanager
+    def relay_one_connection(self, port, way):
+        """In front of a server: one connection at a time. Yields its port and when each other one came."""
+        lock, inside, kept, extra = threading.Lock(), [], [], []
+
+        def pump(source, sink, pair):
+            with contextlib.suppress(OSError):
+                while data := source.recv(1 << 16):
+                    sink.sendall(data)
+            with lock:
+                if pair in inside:
+                    inside.remove(pair)
+            for end in pair:
+                with contextlib.suppress(OSError):
+                    end.shutdown(socket.SHUT_RDWR)
+
+        def accept():
+            while True:
+                try:
+                    client, _ = listener.accept()
+                except OSError:
+                    return
+                with lock:
+                    if inside:
+                        extra.append(time.monotonic())
+                        if way == "silent":
+                            kept.append(client)
+                            continue
+                        if way == "reset":
+                            self.drop(client)
+                            client.close()
+                            continue
+                        for end in inside.pop():
+                            self.drop(end)
+                    pair = client, socket.create_connection(("127.0.0.1", port))
+                    for end in pair:
+                        end.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    inside.append(pair)
+                    kept.extend(pair)
+                for ends in (pair, pair[::-1]):
+                    threading.Thread(target=pump, args=(*ends, pair), daemon=True).start()
+
+        with socket.create_server(("127.0.0.1", 0), backlog=64) as listener:
+            threading.Thread(target=accept, daemon=True).start()
+            try:
+                yield listener.getsockname()[1], extra
+            finally:
+                with contextlib.suppress(OSError):
+                    listener.shutdown(socket.SHUT_RDWR)
+                for end in kept:
+                    self.drop(end)
+                    end.close()
+
+    def check_one_http2_connection(self, way, seconds):
+        # The film begins over HTTP/2 and would move to several HTTP/1.1
+        # connections. All requests can share the one that is let in.
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        if self.repeated_far_away(120):
+            return
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=12 << 20, latency=.005, per_lane=4 << 20, etag='"film"') as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url, \
+                self.relay_one_connection(int(url.split(":")[2].split("/")[0]), way) as (port, extra):
+            origin.payload = origin.pcm
+            url = f"https://127.0.0.1:{port}/fixture.wav"
+            with contextlib.closing(Player(LIBRARY, **{
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000", "curl-parallel-requests": "8",
+                    "curl-max-request-size": "1MiB", "curl-buffer-size": "4MiB",
+                    "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes"})) as player:
+                player.configure(1, max_requests=8, delivery_bitrate=60000000.)
+                result = player.play(url, timeout=40)
+                self.assertTrue(extra, "only one connection was ever tried")
+                self.assertLess(result["first-progress-seconds"], seconds)
+                self.assertLessEqual(len(extra), 24)
+                tried = len(extra)
+                player.configure(2, max_requests=8, delivery_bitrate=60000000.)
+                player.play(url, timeout=40)
+                self.assertLessEqual(len(extra) - tried, 1)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_an_http2_server_that_resets_other_connections_plays_over_the_first(self):
+        self.check_one_http2_connection("reset", 5)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_an_http2_server_that_ignores_other_connections_plays_over_the_first(self):
+        self.check_one_http2_connection("silent", 6)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_an_http2_server_that_drops_the_older_connection_plays_over_one(self):
+        self.check_one_http2_connection("older", 6)
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_connections_ignored_for_a_moment_are_no_connection_limit(self):
@@ -6662,6 +6754,9 @@ SECONDS = {
     "a_server_that_resets_other_connections_plays_over_the_first": 12,
     "a_server_that_ignores_other_connections_plays_over_the_first": 14,
     "a_server_that_drops_the_older_connection_plays_over_one": 14,
+    "an_http2_server_that_drops_the_older_connection_plays_over_one": 27,
+    "an_http2_server_that_ignores_other_connections_plays_over_the_first": 13,
+    "an_http2_server_that_resets_other_connections_plays_over_the_first": 13,
     "a_film_closed_early_still_teaches_the_next_one": 9,
 }
 # On a busy machine a fast server looks slow, and the player is right to open

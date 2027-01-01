@@ -6368,9 +6368,11 @@ static void leave_unanswered_connections(struct priv *p, int64_t now)
         started = MPMAX(started, r->ref.started_ns);
         waiting = true;
     }
-    // Connected ones may only wait for a slow disk.
-    int64_t wait = MP_TIME_MS_TO_NS(MPMAX(connected ? 4000 : 1500,
-                                          6 * MPMAX(p->ttfb_ms, p->connect_rtt_ms)));
+    // Connected ones may only wait for a slow disk. Opening a connection takes
+    // round trips alone, and one packet of it may be lost.
+    double rtt = MPMAX(p->connect_rtt_ms, shortest_rtt_ms(p));
+    int64_t wait = MP_TIME_MS_TO_NS(connected ? MPMAX(4000, 6 * MPMAX(p->ttfb_ms, rtt))
+                                              : 1000 + 6 * rtt);
     if (!waiting || now - started < wait)
         return;
     for (int n = 0; n < p->num_requests; n++) {

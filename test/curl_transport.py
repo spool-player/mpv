@@ -3203,6 +3203,23 @@ class CurlTransport(unittest.TestCase):
                 self.assertGreater(row["receive-effective-bytes"], 0)
                 self.assertEqual(row["receive-status"], 0)
 
+    def test_a_larger_ceiling_alone_does_not_open_more_connections(self):
+        with Origin(size=6 << 20, latency=.02, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-parallel-requests": "32"})) as player:
+            player.configure(1, max_requests=32, delivery_bitrate=23000000)
+            result = player.play(origin.url, timeout=20)
+            self.assertLessEqual(result["metrics"]["peak-active-requests"], 16)
+
+    def test_a_refusal_above_sixteen_keeps_the_server_limit(self):
+        with Origin(size=12 << 20, latency=.04, per_lane=4 << 20, etag='"file"',
+                    connection_limit=16, excess=429) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-http-mode": "http1",
+                    "curl-parallel-requests": "32", "curl-fixed-requests": "20"})) as player:
+            player.configure(1, max_requests=32, fixed_requests=20, http_mode=2)
+            result = player.play(origin.url, timeout=30)
+            self.assertTrue(origin.limited.is_set())
+            self.assertLessEqual(result["metrics"]["selected-requests"], 16)
+
     def test_transport_restrictions_are_validated_atomically(self):
         player = Player(LIBRARY)
         try:
@@ -3211,7 +3228,7 @@ class CurlTransport(unittest.TestCase):
                 primary_origin="https://example.invalid:443", transport_samples=[])
             invalid_controls: tuple[dict[str, object], ...] = (
                 {"max-requests": 0},
-                {"max-requests": 17},
+                {"max-requests": 33},
                 {"max-requests": 2, "fixed-requests": 3},
                 {"receive-mode": 2},
                 {"receive-bytes": 4 << 20},

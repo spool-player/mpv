@@ -150,8 +150,8 @@ const struct m_sub_options curl_conf = {
             M_RANGE(CURL_MAX_WRITE_SIZE, CURL_MAX_READ_SIZE)},
         {"max-request-size", OPT_BYTE_SIZE(max_request_size),
             M_RANGE(0, M_MAX_MEM_BYTES)},
-        {"parallel-requests", OPT_INT(parallel_requests), M_RANGE(1, 16)},
-        {"fixed-requests", OPT_INT(fixed_requests), M_RANGE(0, 16)},
+        {"parallel-requests", OPT_INT(parallel_requests), M_RANGE(1, MP_CURL_MAX_LANES)},
+        {"fixed-requests", OPT_INT(fixed_requests), M_RANGE(0, MP_CURL_MAX_LANES)},
         {"spare-connections", OPT_INT(spare_connections), M_RANGE(-1, 4)},
         {"spare-seconds", OPT_INT(spare_seconds), M_RANGE(0, 300)},
         {"explore", OPT_BOOL(explore)},
@@ -444,6 +444,7 @@ struct preconnect {
 };
 
 #define MP_CURL_INITIAL_RANGES 32
+#define MAX_HOST_CONNECTIONS (MP_CURL_MAX_LANES + 2L)
 
 // One server, one backoff. Keep the deadline until all rejected requests
 // have delivered new bytes, even if other lanes are still succeeding.
@@ -586,6 +587,7 @@ struct priv {
     int64_t next_spare_ns;
     int spares_opened;
     int recover_requests;
+    int before_widen;
     bool response_ok;          // current response matches the requested bytes
     bool reply_ranged;         // current response is a 206 byte range
     bool whole_file;           // ask for the file without a range
@@ -1489,6 +1491,10 @@ static void limit_lanes(struct priv *p, int limit, int64_t now)
 {
     if (p->lane_limit == p->opts->parallel_requests)
         p->recover_requests = p->selected_requests;
+    // A refusal of one socket in the new group ends the whole step.
+    if (p->before_widen >= 16 && p->selected_requests > p->before_widen)
+        limit = MPMIN(limit, p->before_widen);
+    p->before_widen = 0;
     p->lane_limit = MPCLAMP(limit, 1, p->lane_limit);
     p->selected_requests = MPMIN(p->selected_requests, p->lane_limit);
     p->probe_wait_ns = mp_curl_probe_wait(p->probe_wait_ns, p->lane_probed, p->probe_held);
@@ -1786,7 +1792,7 @@ static bool select_stream_pool(struct priv *p)
             curl_multi_setopt(ctx->trial, CURLMOPT_PIPELINING,
                               effective_http_mode == 2 || p->split_h2 ? CURLPIPE_NOTHING : CURLPIPE_MULTIPLEX);
             curl_multi_setopt(ctx->trial, CURLMOPT_MAXCONNECTS, 64L);
-            curl_multi_setopt(ctx->trial, CURLMOPT_MAX_HOST_CONNECTIONS, 18L);
+            curl_multi_setopt(ctx->trial, CURLMOPT_MAX_HOST_CONNECTIONS, MAX_HOST_CONNECTIONS);
         }
         selected = ctx->trial;
         id = ctx->trial_id;
@@ -1802,8 +1808,6 @@ static bool select_stream_pool(struct priv *p)
     p->http_mode = http_mode;
     return true;
 }
-
-#define MAX_HOST_CONNECTIONS 18L
 
 static struct preconnect *find_preconnect(struct curl_ctx *ctx, const char *origin)
 {
@@ -4535,7 +4539,7 @@ static void restore_samples(struct priv *p, int version)
     double demand = p->ctx->media_bitrate;
     for (int n = 0; n < policy->num_samples; n++) {
         const struct mp_curl_sample *sample = &policy->samples[n];
-        if (sample->requests < 1 || sample->requests > policy->max_requests
+        if (sample->requests < 1 || sample->requests > MPMIN(policy->max_requests, 16)
             || sample->updated_ms > wall_ms + 5000 || wall_ms - sample->updated_ms > INT64_C(604800000)
             // A count of streams on one connection must not open as many
             // connections. The reverse is a harmless first guess, but only
@@ -5287,7 +5291,7 @@ static void size_ranges(struct priv *p)
 {
     if (p->control_phase || p->transitioning || p->opts->max_request_size <= 0 || p->paused)
         return;
-    int lanes = MPCLAMP(p->selected_requests, 1, 16);
+    int lanes = MPCLAMP(p->selected_requests, 1, MP_CURL_MAX_LANES);
     struct curl_ctx *ctx = p->ctx;
     const struct mp_curl_budget *b = &ctx->budget;
     uint64_t budget = b->baseline + b->desired_extra;
@@ -5428,7 +5432,7 @@ static void begin_http1(struct priv *p, int64_t now)
     p->checked_history[0] = true;
     follow_origin_limit(p, now);
     // Startup asks for the count itself.
-    int count = MPMIN(p->controller.preferred, p->lane_limit);
+    int count = MPMIN(p->controller.preferred, MPMIN(p->lane_limit, 16));
     if (!p->startup && count > p->selected_requests) {
         p->selected_requests = count;
         p->phase_invalid = true;
@@ -5636,6 +5640,12 @@ static void update_adaptation(struct priv *p)
         reset_phase(p, now);
         return;
     }
+    if (o.max_requests > 16 && !o.fixed_requests) {
+        bool independent = (film_version(p) == 11 || p->split_h2) && !ctx->configured.app_hidden &&
+            !p->seek_pending && atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) == 1;
+        o.max_requests = mp_curl_playback_limit(o.max_requests, o.requests, o.demand_bps,
+                                                shortest_rtt_ms(p), independent);
+    }
     mp_curl_controller_tick(&p->controller, &o);
     bool refill = p->controller.refill_ns == now;
     bool complete = p->control_phase && p->control_started_ns && p->ordered_pos >= p->control_end;
@@ -5722,6 +5732,7 @@ static void update_adaptation(struct priv *p)
     if (selected != p->selected_requests) {
         MP_INFO(p, "streaming requests: %d -> %d (reason %d)\n",
                 p->selected_requests, selected, p->last_reason);
+        p->before_widen = selected > 16 && selected > p->selected_requests ? p->selected_requests : 0;
         p->selected_requests = selected;
         if (refill) {
             // No trial owns these bytes. Keep the existing transfers going
@@ -7258,7 +7269,7 @@ static void start_dynamic(struct priv *p)
         p->dynamic_supported = false;
         return;
     }
-    int ranges = MP_CURL_INITIAL_RANGES;
+    int ranges = MPMAX(MP_CURL_INITIAL_RANGES, 2 * count);
     uint64_t limit = dynamic_limit(p);
     p->primary_end = MPMIN(p->primary_end, limit);
     p->next_schedule = p->primary_end;

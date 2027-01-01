@@ -70,8 +70,6 @@ bool mp_curl_has_streams(struct mpv_global *global);
 // Seconds of media to keep behind the first picture after a distant TCP gap.
 double mp_curl_restart_guard(struct mpv_global *global);
 
-#define MP_CURL_MAX_LANES 16
-
 struct mp_curl_lane_metrics {
     int64_t received_bytes;
     double active_seconds;

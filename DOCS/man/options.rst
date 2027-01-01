@@ -6113,13 +6113,14 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     full speed but a single long-lived connection is rate-limited. Ignored for
     non-seekable streams.
 
-``--curl-parallel-requests=<1-16>``
+``--curl-parallel-requests=<1-32>``
     Hard maximum concurrent requests per stream (default: 4). Requests share one
     worker; HTTP/2 and HTTP/3 can multiplex them over one physical connection.
-    All streams share the core's raw-memory allowance. Up to 32 independent
-    range descriptors retain only admitted bytes, including across seeks.
+    All streams share the core's raw-memory allowance. Automatic selection
+    above 16 requires high playback demand on a long path and independent
+    connections. A server refusal limits further requests.
 
-``--curl-fixed-requests=<0-16>``
+``--curl-fixed-requests=<0-32>``
     Fix the request-count target, capped by the maximum above (default: 0,
     automatic). Memory, EOF and protocol safety can reduce the effective count.
     Count restrictions do not disable safety, range or protocol measurements.

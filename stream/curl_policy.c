@@ -129,6 +129,16 @@ bool mp_curl_single_request_too_slow(uint64_t bytes, double seconds, double rtt_
     return seconds > ramp + bytes / target_bytes_per_second;
 }
 
+int mp_curl_accepted_buffer(int bytes, int least, bool (*ask)(void *opaque, int bytes), void *opaque)
+{
+    while (bytes > 0 && !ask(opaque, bytes)) {
+        if (bytes <= least)
+            return 0;
+        bytes = bytes / 2 > least ? bytes / 2 : least;
+    }
+    return bytes > 0 ? bytes : 0;
+}
+
 uint64_t mp_curl_udp_receive_bytes(double demand_bps, double scheduling_lateness_p99_ms)
 {
     double stall = positive(scheduling_lateness_p99_ms) ? 2 * scheduling_lateness_p99_ms / 1000 : 0;

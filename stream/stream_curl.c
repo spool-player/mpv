@@ -29,6 +29,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #define HAVE_SOCKET_PROBES 1
 #elif defined(_WIN32)
@@ -520,6 +521,7 @@ struct priv {
     bool split_h2;
     bool auto_prefer_h1;
     bool auto_h3_active;
+    bool auto_h3_refused; // no buffer for it, until more memory is granted
     struct mp_curl_h3_watch h3_watch;
     bool udp_limited;
     int64_t udp_requested, udp_effective;
@@ -875,6 +877,22 @@ static mp_once capabilities_once = MP_STATIC_ONCE_INITIALIZER;
 static struct mp_curl_capabilities capabilities;
 static const char *const *supported_protocols;
 
+#if defined(MP_CURL_QUIC_BATCHING) && MP_CURL_QUIC_BATCHING
+// The build knows the library and the headers, not the kernel it runs on.
+static bool kernel_batches_udp(void)
+{
+#if defined(__linux__)
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), on = 1;
+    bool ok = fd >= 0 && !setsockopt(fd, IPPROTO_UDP, 104 /* UDP_GRO, Linux 5.0 */, &on, sizeof(on));
+    if (fd >= 0)
+        close(fd);
+    return ok;
+#else
+    return true;
+#endif
+}
+#endif
+
 static void query_capabilities(void)
 {
     const curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
@@ -887,7 +905,7 @@ static void query_capabilities(void)
         // No public libcurl API proves backend GSO/GRO. Keep the automatic
         // H3 gate closed until the build supplies verified batching evidence.
 #if defined(MP_CURL_QUIC_BATCHING) && MP_CURL_QUIC_BATCHING
-        .quic_batching = true,
+        .quic_batching = kernel_batches_udp(),
 #else
         .quic_batching = false,
 #endif
@@ -2401,6 +2419,11 @@ static int receive_buffer(curl_socket_t fd)
     return getsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&value, &len) ? -1 : value;
 }
 
+static bool ask_receive_buffer(void *opaque, int bytes)
+{
+    return !setsockopt(*(curl_socket_t *)opaque, SOL_SOCKET, SO_RCVBUF, (void *)&bytes, sizeof(bytes));
+}
+
 // Leave TCP autotuning enabled. Only QUIC needs a socket reservation.
 static curl_socket_t open_socket(struct curl_ctx *ctx, struct priv *p,
                                  struct curl_sockaddr *address)
@@ -2417,6 +2440,9 @@ static curl_socket_t open_socket(struct curl_ctx *ctx, struct priv *p,
     curl_socket_t fd = socket(address->family, type, address->protocol);
     if (fd == CURL_SOCKET_BAD)
         return fd;
+#if !defined(SOCK_CLOEXEC) && !defined(_WIN32)
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
 
     ctx->open_socket_count++;
     ctx->sockets_opened++;
@@ -2435,12 +2461,18 @@ static curl_socket_t open_socket(struct curl_ctx *ctx, struct priv *p,
 
     int status = 0;
     uint64_t charge = 0;
+    double least = ctx->media_bitrate / 8 * 1.75 * .025;
     if (requested) {
         status = 3;
         if (info && mp_curl_budget_reserve_socket(&ctx->budget, MP_CURL_RMEM_FACTOR * requested)) {
             charge = MP_CURL_RMEM_FACTOR * requested;
-            if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (void *)&requested, sizeof(requested)) == 0)
+            int accepted = mp_curl_accepted_buffer(requested, MPMAX(64 << 10, ceil(least)),
+                                                   ask_receive_buffer, &fd);
+            if (accepted) {
                 status = 1;
+                mp_curl_budget_release_socket(&ctx->budget, charge - MP_CURL_RMEM_FACTOR * accepted);
+                charge = MP_CURL_RMEM_FACTOR * accepted;
+            }
         }
     }
 
@@ -2452,9 +2484,12 @@ static curl_socket_t open_socket(struct curl_ctx *ctx, struct priv *p,
 #endif
     if (status == 1 && usable < requested)
         status = 2;
+    // Android hides the limit. It shows in what was granted.
+    if (status == 2 && ctx->host_rmem_max < 0)
+        ctx->host_rmem_max = usable;
     if (p && udp) {
         p->udp_effective = effective;
-        if (status == 3 || usable < ctx->media_bitrate / 8 * 1.75 * .025) {
+        if (status == 3 || usable < least) {
             mp_curl_budget_release_socket(&ctx->budget, charge);
             p->last_reason = MP_CURL_REASON_H3_BUFFER;
             p->udp_limited = true;
@@ -2753,6 +2788,25 @@ static bool woke_from_sleep(int64_t *offset)
     return woke;
 }
 
+// A phone freezes an app it has put away while the clocks go on, and Windows
+// counts its sleep. All that is left to see is a loop back far too late.
+// *due is when it should have been here again at the latest.
+#define FROZEN_NS MP_TIME_S_TO_NS(5)
+static bool was_frozen(int64_t *due, int64_t now)
+{
+    bool frozen = *due && now - *due >= FROZEN_NS;
+    *due = now;
+    return frozen;
+}
+
+// Nobody had the chance to answer meanwhile: a retry gets its full time.
+static void resume_frozen(struct curl_ctx *ctx, int64_t now)
+{
+    for (struct priv *p = ctx->streams; p; p = p->metric_next)
+        p->retry.deadline_ns = 0;
+    resume_network(ctx, now);
+}
+
 // curl checks the age of a connection only when it looks for one to reuse.
 // In a long pause close what by then it would not reuse any more.
 static int64_t close_idle_connections(struct curl_ctx *ctx, int64_t now)
@@ -2806,6 +2860,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
         ctx->share = acquire_share();
 
     int64_t sleep_offset = INT64_MIN;
+    int64_t due = 0;
     while (!ctx->exit) {
         // libcurl is unusable, but commands are still sent to this thread, so
         // keep serving them until shutdown, or their senders would wait forever.
@@ -2817,8 +2872,12 @@ static MP_THREAD_VOID curl_thread(void *arg)
         ctx->iterations++;
         int64_t dispatch_start = mp_time_ns();
         // A queued seek or open must not pick a pre-sleep connection.
-        if (woke_from_sleep(&sleep_offset))
+        bool slept = woke_from_sleep(&sleep_offset);
+        if (was_frozen(&due, dispatch_start)) {
+            resume_frozen(ctx, dispatch_start);
+        } else if (slept) {
             resume_network(ctx, dispatch_start);
+        }
         mp_dispatch_queue_process(ctx->dispatch, 0);
         apply_playback_state(ctx);
         ctx->dispatch_ns += mp_time_ns() - dispatch_start;
@@ -2927,6 +2986,8 @@ static MP_THREAD_VOID curl_thread(void *arg)
         ctx->in_completions = false;
         int64_t service_now = mp_time_ns();
         int64_t next_retry = INT64_MAX;
+        if (was_frozen(&due, service_now))
+            resume_frozen(ctx, service_now);
         release_overdue_preconnects(ctx, service_now);
         for (struct priv *p = ctx->streams; p; p = p->metric_next) {
             if ((p->retry.pending || p->retry.resume_ns) &&
@@ -3012,6 +3073,10 @@ static MP_THREAD_VOID curl_thread(void *arg)
         }
         int64_t poll_start = mp_time_ns();
         int64_t next = MPMIN(idle_end, next_retry);
+        // While old connections wait for a next request, look often enough to
+        // notice that the process was frozen meanwhile.
+        if (idle_end != INT64_MAX)
+            next = MPMIN(next, poll_start + FROZEN_NS);
         if (!resting) {
             next = MPMIN(next, ctx->next_tick_ns);
 #if HAVE_SOCKET_PROBES
@@ -3042,11 +3107,12 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 timeout = MPMIN(timeout, 10);
             }
         }
+        due = deadline;
         curl_multi_poll(ctx->multi, trial_fds, trial_count, timeout, &ready);
         int64_t poll_end = mp_time_ns();
         ctx->poll_ns += poll_end - poll_start;
         int64_t late = poll_end - deadline;
-        if (!ready && late >= 0) {
+        if (!ready && late >= 0 && late < FROZEN_NS) {
             int bucket = 0;
             int64_t upper_ns = 0;
             while (late > upper_ns && bucket < MP_ARRAY_SIZE(ctx->lateness_bins) - 1) {
@@ -3699,7 +3765,7 @@ static void set_control(void *arg)
         // A larger allowance can make a rejected UDP buffer affordable.
         if ((uint64_t)c->joint_extra_grant > ctx->budget.desired_extra) {
             for (struct priv *p = ctx->streams; p; p = p->metric_next)
-                p->udp_limited = false;
+                p->udp_limited = p->auto_h3_refused = false;
         }
         ctx->budget.desired_extra = c->joint_extra_grant;
         set_background_network(ctx, c->background_network);
@@ -5268,6 +5334,16 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
     double effective_rtt_ms = mp_curl_path_rtt_ms(tcp_rtt_ms, p->connect_rtt_ms, p->ttfb_ms);
     bool tls = !strncmp(p->url, "https://", 8);
 
+    // curl answers a refused UDP socket with one HTTP/2 connection. Without
+    // HTTP/3 the choice below is open again. A new pool clears udp_limited.
+    if (p->http_mode == 0 && p->auto_h3_active && p->udp_limited) {
+        MP_INFO(p, "no receive buffer for automatic HTTP/3\n");
+        p->auto_h3_active = false;
+        p->auto_h3_refused = true;
+        p->pool_transition = true;
+        p->last_reason = MP_CURL_REASON_H3_BUFFER;
+    }
+
     // 1. Guard active automatic HTTP/3 with mp_curl_h3_revert().
     if (p->http_mode == 0 && p->auto_h3_active) {
         uint64_t udp_drops = 0;
@@ -5312,7 +5388,8 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
             requests, effective_rtt_ms, ctx->media_bitrate, path_window(p), h2_hol);
 
         // Check whether Alt-Svc HTTP/3 is eligible via curl_policy.
-        if (multi_socket_needed && !p->http_limit && !p->auto_h3_active && p->h3_advertised && !p->udp_limited) {
+        if (multi_socket_needed && !p->http_limit && !p->auto_h3_active && p->h3_advertised &&
+            !p->udp_limited && !p->auto_h3_refused) {
             struct mp_curl_capabilities cap;
             mp_curl_get_capabilities(&cap);
             int64_t cooldown_until = 0;
@@ -6590,7 +6667,10 @@ static bool retain_warm_request(struct dynamic_request *request)
     struct warm_request *warm = ta_znew(NULL, struct warm_request);
     if (!warm)
         return false;
-    for (struct curl_slist *header = p->range_headers; header; header = header->next) {
+    // Without a validator the ranges go out with the film's own headers.
+    for (struct curl_slist *header = p->range_headers ? p->range_headers : p->headers;
+         header; header = header->next)
+    {
         struct curl_slist *next = curl_slist_append(warm->headers, header->data);
         if (!next) {
             curl_slist_free_all(warm->headers);

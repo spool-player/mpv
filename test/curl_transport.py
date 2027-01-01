@@ -23,6 +23,7 @@ import platform
 import random
 import re
 import shutil
+import signal
 import socket
 import ssl
 import statistics
@@ -30,6 +31,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -117,11 +119,18 @@ def encode(value, keep):
 
 
 class Player:
+    folders = []
+
     def __init__(self, library, **options):
         self.initial_requests = int(options.pop("initial_requests", 0))
         self.delivery_bitrate = float(options.pop("delivery_bitrate", 0))
         self.prior_ttfb_ms = float(options.pop("prior_ttfb_ms", 0))
         self.maximum_requests = int(options.get("curl-parallel-requests", 4))
+        if sys.platform == "win32" and not self.folders:
+            # Python does not look along PATH for what the library itself needs.
+            for folder in os.environ["PATH"].split(os.pathsep):
+                if os.path.isdir(folder):
+                    self.folders.append(os.add_dll_directory(os.path.abspath(folder)))
         self.lib = ctypes.CDLL(library)
         self.lib.mpv_create.restype = ctypes.c_void_p
         signatures = {
@@ -215,8 +224,10 @@ class Player:
             self.lib.mpv_wait_event(self.handle, 0.01)
             # Opening a file reads its header on a connection of its own.
             link = self.readings() if self.get("time-pos") else None
-            if link and "path" in link and link["readings"][-1].get("segments", 0) > 0 and \
-                    link["readings"][-1]["idle-reason"] != "closed":
+            # Windows counts no segments.
+            last = link["readings"][-1] if link else {}
+            if link and "path" in link and last.get("segments", last.get("bytes", 0)) > 0 and \
+                    last["idle-reason"] != "closed":
                 return link["socket-generation"]
         raise AssertionError("no connection carried anything")
 
@@ -756,13 +767,13 @@ def make_certificate(directory):
 
 
 @contextlib.contextmanager
-def http2_proxy(directory, origin):
+def http2_proxy(directory, origin, *extra):
     """Offer an origin over TLS, as HTTP/2 and as HTTP/1.1."""
     make_certificate(directory)
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    proxy = subprocess.Popen(["nghttpx", "--conf=/dev/null", "--log-level=ERROR", "--workers=1",
+    proxy = subprocess.Popen(["nghttpx", "--conf=/dev/null", "--log-level=ERROR", "--workers=1", *(text.format(port=port) for text in extra),
                               f"--frontend=127.0.0.1,{port}", f"--backend=127.0.0.1,{origin.server.server_port}",
                               str(directory / "key.pem"), str(directory / "cert.pem")],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -3635,7 +3646,6 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual({end - start for start, end in origin.requests if start > 256 << 10}
                              - {len(origin.payload) % (64 << 10)}, {64 << 10})
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux drops who finds the queue full")
     def test_one_late_seek_reply_does_not_turn_off_parallel_requests(self):
         # A burst on a shared connection can delay the next headers
         # and then deliver the entire primary body at once. That says
@@ -3667,6 +3677,7 @@ class CurlTransport(unittest.TestCase):
             self.assertGreater(len(following), 1)
             self.assertLessEqual(max(following), 256 << 10)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux drops who finds the queue full")
     def test_a_lost_handshake_is_not_a_long_path(self):
         # The film starts in its middle, so the first answer is cut off. The next
         # connection loses its first packet, which is sent again after a second.
@@ -3800,6 +3811,58 @@ class CurlTransport(unittest.TestCase):
             # One look can fall between the two passes.
             between = [n for n in counts[:counts.index(8)] if n > 1]
             self.assertLessEqual(len(between), 1, counts[:40])
+
+    def batching(self):
+        with contextlib.closing(Player(LIBRARY)) as player:
+            facts = player.get("curl-transport-capabilities")
+        return facts["http3"] and facts["quic-batching"] and facts["hw-aes"] == 1
+
+    def test_http3_needs_a_kernel_that_batches(self):
+        if self.run_with_network_hook():
+            return
+        ctypes.CDLL(None).limit_udp(0, 1)
+        self.assertFalse(self.batching())
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_no_buffer_for_http3_leaves_the_other_ways_open(self):
+        # The server offers HTTP/3, but the system gives its socket no room.
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        if "CURL_TRANSPORT_FAR" not in os.environ and not self.batching():
+            self.skipTest("this build never chooses HTTP/3 by itself")
+        if self.repeated_far_away(100) or self.run_with_network_hook():
+            return
+        ctypes.CDLL(None).limit_udp(4096, 0)
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=96 << 20, latency=0, per_lane=2 << 20) as origin, \
+                http2_proxy(pathlib.Path(directory), origin, "--http2-altsvc=h3,{port}") as url, \
+                contextlib.closing(Player(LIBRARY, **{
+                    "curl-buffer-size": "32MiB", "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                    "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes"})) as player:
+            origin.payload = origin.pcm
+            # One connection was enough last time. Today it is too slow.
+            player.configure(1, max_requests=8, delivery_bitrate=60000000.,
+                             primary_origin=url.rsplit("/", 1)[0], transport_samples=[{
+                                 "requests": 1, "http-version": 20, "range-bytes": 256 << 10,
+                                 "ordered-bytes-per-second": 9000000, "ttfb-ms": 105.0, "source": 2,
+                                 "samples": 3, "winner": 1, "demand-bps": 60000000,
+                                 "updated-at-ms": int(time.time() * 1000)}])
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 32 << 20}), 0)
+            refused = ctypes.CDLL(None).udp_sockets_limited
+            looks = []
+
+            def look(metrics):
+                if refused():
+                    looks.append((time.monotonic(), refused(),
+                                  sum(c["http-version"] == 11 for c in metrics["connections"])))
+                return looks and looks[-1][0] - looks[0][0] > 5
+
+            player.play(url, timeout=60, until=look)
+            self.assertTrue(looks, "HTTP/3 was never tried")
+            self.assertGreaterEqual(looks[-1][2], 4)
+            halfway = next(count for when, count, _ in looks if when - looks[0][0] > 2.5)
+            self.assertEqual(refused(), halfway, "tried again and again")
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_the_front_is_asked_for_before_what_lies_behind(self):
@@ -4090,6 +4153,68 @@ class CurlTransport(unittest.TestCase):
                 {"format": 2, "op": 1, "playback-epoch": 1, "app-hidden": True}), 0)
             player.play(origin.url, timeout=10)
             self.assertEqual(origin.connections, 2)
+
+    @unittest.skipUnless(hasattr(signal, "SIGSTOP"), "needs a process that can be stopped")
+    def test_a_frozen_player_goes_on_with_new_connections(self):
+        # A phone stops an app it has put away, while every clock goes on. The
+        # player runs in a process of its own, the server stays awake.
+        def player(name, options, body):
+            code = (f"import sys, time; sys.path.insert(0, {str(pathlib.Path(__file__).parent)!r})\n"
+                    f"import curl_transport as t; player = t.Player({LIBRARY!r}, **{options!r})\n"
+                    f"def loaded(player):\n{textwrap.indent(textwrap.dedent(body), '    ')}\n"
+                    f"player.play(sys.argv[1], loaded=loaded, timeout=60); player.close()")
+            return subprocess.Popen([sys.executable, "-B", "-c", code, name], text=True,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        paused = """
+            player.set("pause", "yes")
+            while player.get("curl-transport-metrics")["active-requests"]:
+                time.sleep(.05)
+            time.sleep(1)
+            print("ready", flush=True)
+            sys.stdin.readline()
+            player.set("pause", "no")
+        """
+        playing = """
+            while (player.get("time-pos") or 0) < 1:
+                time.sleep(.05)
+            print("ready", flush=True)
+        """
+        raw = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+        film = {"ao-null-untimed": "no", "curl-fixed-requests": "2"}
+        with Origin(size=24 << 20, latency=.01, per_lane=16 << 20) as pause, \
+                Origin(size=48 << 20, latency=.01, per_lane=8 << 20, wav=HEAVY_WAV) as play, \
+                Origin(size=32 << 20, latency=.01, per_lane=8 << 20, wav=HEAVY_WAV) as outage:
+            pause.payload = pause.pcm
+            origins = {"pause": pause, "play": play, "outage": outage}
+            players = {"pause": player(pause.url, raw, paused), "play": player(play.url, film, playing),
+                       "outage": player(outage.url, film, playing)}
+            try:
+                for process in players.values():
+                    self.assertEqual(process.stdout.readline(), "ready\n")
+                # This film has run dry when the time stops.
+                outage.reject = lambda path, start: (503, None)
+                time.sleep(4)
+                for process in players.values():
+                    self.assertIsNone(process.poll())
+                    process.send_signal(signal.SIGSTOP)
+                time.sleep(20)
+                before = {name: len(origin.peers) for name, origin in origins.items()}
+                for process in players.values():
+                    process.send_signal(signal.SIGCONT)
+                time.sleep(2)
+                outage.reject = None
+                for name, process in players.items():
+                    with self.subTest(frozen=name):
+                        _, error = process.communicate("go\n", timeout=40)
+                        self.assertEqual(process.returncode, 0, error)
+                        peers = origins[name].peers
+                        self.assertGreater(len(peers), before[name])
+                        self.assertFalse(set(peers[:before[name]]) & set(peers[before[name]:]))
+            finally:
+                for process in players.values():
+                    process.kill()
+                    process.wait()
 
     def test_sleep_expires_the_pool_and_restarts_a_silent_request(self):
         if self.run_with_network_hook():
@@ -5235,6 +5360,8 @@ SECONDS = {
     "an_episode_prepared_long_before_takes_its_settings": 39,
     "adapts_per_lane_limit_and_reverts_serialization": 37,
     "cache_pause_bounds_busy_server_with_media_in_hand": 37,
+    "the_front_is_asked_for_before_what_lies_behind": 37,
+    "a_frozen_player_goes_on_with_new_connections": 36,
     "rejected_downshift_does_not_repeat_below_demand": 32,
     "sound_alone_still_needs_the_whole_film_file": 31,
     "used_up_traffic_ends_the_film": 30,

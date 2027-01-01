@@ -10,6 +10,28 @@
 #define MIB UINT64_C(1048576)
 #define SECOND INT64_C(1000000000)
 
+static int limit, asked;
+
+static bool refuse_above_limit(void *opaque, int bytes)
+{
+    asked++;
+    return bytes <= limit;
+}
+
+static void receive_buffer(void)
+{
+    int bytes[][3] = { // limit, accepted, asked: of 8 MiB, at least 1 MiB
+        {8 << 20, 8 << 20, 1}, {7 << 20, 4 << 20, 2}, {3 << 20, 2 << 20, 3},
+        {1 << 20, 1 << 20, 4}, {(1 << 20) - 1, 0, 4},
+    };
+    for (int n = 0; n < 5; n++) {
+        limit = bytes[n][0];
+        asked = 0;
+        assert(mp_curl_accepted_buffer(8 << 20, 1 << 20, refuse_above_limit, NULL) == bytes[n][1]);
+        assert(asked == bytes[n][2]);
+    }
+}
+
 static struct mp_curl_h3_input remote(void)
 {
     return (struct mp_curl_h3_input) {
@@ -225,6 +247,7 @@ int main(void)
     // A local proxy hiding a 140 ms window-capped path: the TCP hop is near.
     assert(mp_curl_single_request_too_slow(256 << 10, .700, .05, target));
     assert(!mp_curl_single_request_too_slow(0, 1, 1, target));
+    receive_buffer();
     h3_eligibility();
     h3_adoption();
     puts("curl HTTP/3 and TCP policy passed");

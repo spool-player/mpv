@@ -74,6 +74,9 @@ struct mp_curl_h3_comparison {
     uint64_t udp_drops_before, udp_drops_after;
 };
 
+// Some systems refuse a receive buffer above their limit instead of lowering it.
+// Halves `bytes` until `ask` accepts, never below `least`. 0: all refused.
+int mp_curl_accepted_buffer(int bytes, int least, bool (*ask)(void *opaque, int bytes), void *opaque);
 uint64_t mp_curl_udp_receive_bytes(double demand_bps, double scheduling_lateness_p99_ms);
 bool mp_curl_use_multiple_tcp_connections(int requests, double rtt_ms, double demand_bps,
                                           uint64_t receive_window, bool h2_head_of_line);

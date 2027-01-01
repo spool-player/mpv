@@ -3,6 +3,8 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <netinet/in.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -21,6 +23,38 @@ int clock_gettime(clockid_t clock, struct timespec *ts)
     if (!result && clock == CLOCK_BOOTTIME)
         ts->tv_sec += atomic_load(&suspended);
     return result;
+}
+
+static atomic_int udp_limit, no_batching, limited;
+
+int udp_sockets_limited(void)
+{
+    return atomic_load(&limited);
+}
+
+void limit_udp(int bytes, int refuse_batching)
+{
+    atomic_store(&udp_limit, bytes);
+    atomic_store(&no_batching, refuse_batching);
+}
+
+int setsockopt(int fd, int level, int name, const void *value, socklen_t len)
+{
+    int (*real_setsockopt)(int, int, int, const void *, socklen_t) =
+        dlsym(RTLD_NEXT, "setsockopt");
+    int type = 0, limit = atomic_load(&udp_limit);
+    socklen_t size = sizeof(type);
+    if (level == IPPROTO_UDP && name == 104 && atomic_load(&no_batching)) {
+        errno = ENOPROTOOPT;
+        return -1;
+    }
+    if (limit && level == SOL_SOCKET && name == SO_RCVBUF && *(const int *)value > limit &&
+        !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) && type == SOCK_DGRAM)
+    {
+        value = &limit;
+        atomic_fetch_add(&limited, 1);
+    }
+    return real_setsockopt(fd, level, name, value, len);
 }
 
 static atomic_int remaining = -1;

@@ -5458,6 +5458,120 @@ class CurlTransport(unittest.TestCase):
                 self.assertGreaterEqual(len(origin.heads), 7)
                 self.assertGreaterEqual(len(set(origin.peers[1:9]) & set(origin.heads)), 7)
 
+    @contextlib.contextmanager
+    def distant_tls_film(self, size, **options):
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            make_certificate(tls)
+            options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                       "curl-parallel-requests": "8", "curl-max-request-size": "1MiB",
+                       "curl-buffer-size": "4MiB", "tls-ca-file": tls / "cert.pem",
+                       "tls-verify": "yes"} | options
+            with Origin(size=size, latency=.005, per_lane=4 << 20, tls=tls, etag='"film"',
+                        handshake_delay=.001, nagle=False) as origin:
+                origin.payload = origin.pcm
+                yield origin, options
+
+    @staticmethod
+    def drop(connection):
+        # A reset, also before the TLS handshake.
+        with contextlib.suppress(OSError, ValueError):
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        with contextlib.suppress(OSError, ValueError):
+            connection.shutdown(socket.SHUT_RDWR)
+
+    def serve_one_connection(self, origin, way):
+        """Let in one connection at a time. Returns when each other one came."""
+        lock, inside, kept, extra = threading.Lock(), [], [], []
+        serve = origin.server.process_request
+
+        def process(request, address):
+            with lock:
+                inside[:] = [s for s in inside if s.fileno() >= 0]
+                if inside:
+                    extra.append(time.monotonic())
+                    if way == "silent":
+                        kept.append(request)
+                        return
+                    if way == "reset":
+                        self.drop(request)
+                        request.close()
+                        return
+                    for older in inside:
+                        self.drop(older)
+                    inside.clear()
+                inside.append(request)
+            serve(request, address)
+
+        origin.server.process_request = process
+        origin.server.handle_error = lambda *_: None
+        return extra
+
+    def check_one_connection_server(self, way, seconds):
+        # The first connection serves. The separate ones opened beside it for
+        # a distant film must not cost the film what one alone can play.
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        if self.repeated_far_away(120):
+            return
+        with self.distant_tls_film(12 << 20) as (origin, options):
+            extra = self.serve_one_connection(origin, way)
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.configure(1, max_requests=8, delivery_bitrate=60000000.)
+                result = player.play(origin.url, timeout=40)
+                self.assertTrue(extra, "only one connection was ever tried")
+                self.assertLess(result["first-progress-seconds"], seconds)
+                self.assertEqual(result["metrics"]["selected-requests"], 1)
+                # At most three batches: the opening one, one to tell a limit
+                # from an outage, and what was under way.
+                self.assertLessEqual(len(extra), 24)
+                # The next film on this server begins with what this one learned.
+                tried = len(extra)
+                player.configure(2, max_requests=8, delivery_bitrate=60000000.)
+                player.play(origin.url, timeout=40)
+                self.assertLessEqual(len(extra) - tried, 1)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_server_that_resets_other_connections_plays_over_the_first(self):
+        self.check_one_connection_server("reset", 4)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_server_that_ignores_other_connections_plays_over_the_first(self):
+        self.check_one_connection_server("silent", 7)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_connections_ignored_for_a_moment_are_no_connection_limit(self):
+        # A line that was silent for some seconds loses what was being opened,
+        # while the first connection survives it. Then all of them return.
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        if self.repeated_far_away(120):
+            return
+        with self.distant_tls_film(40 << 20, **{"ao-null-untimed": "no"}) as (origin, options):
+            serve, ignored, began = origin.server.process_request, [], []
+
+            def process(request, address):
+                began.append(time.monotonic())
+                if len(began) > 1 and began[-1] - began[0] < 2:
+                    ignored.append(request)
+                    return
+                serve(request, address)
+
+            origin.server.process_request = process
+
+            def count(metrics):
+                return len(began) - len(ignored) >= 8 and metrics["selected-requests"] == 8
+
+            try:
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    player.configure(1, max_requests=8, fixed_requests=8, delivery_bitrate=60000000.)
+                    player.play(origin.url, timeout=25, until=count)
+                    self.assertGreaterEqual(len(ignored), 4)
+                    self.assertLess(time.monotonic() - began[0], 8)
+            finally:
+                for request in ignored:
+                    request.close()
+
     def test_a_preconnect_carries_the_first_request(self):
         # The app knows the server before it knows the file. The connection it
         # asks for then must be the one the load's first request goes out on,
@@ -6436,6 +6550,8 @@ SECONDS = {
     "silent_reuse_while_another_range_waits_to_retry": 11,
     "sustained_per_connection_limit_refills_in_one_step": 11,
     "old_path_closes_while_the_new_one_serves": 10,
+    "a_server_that_resets_other_connections_plays_over_the_first": 12,
+    "a_server_that_ignores_other_connections_plays_over_the_first": 14,
 }
 # On a busy machine a fast server looks slow, and the player is right to open
 # more connections.

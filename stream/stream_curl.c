@@ -4057,6 +4057,35 @@ bool mp_curl_has_streams(struct mpv_global *global)
                                 memory_order_relaxed) > 0;
 }
 
+struct ordered_snapshot {
+    struct curl_ctx *ctx;
+    struct mp_curl_ordered value;
+};
+
+static void read_ordered(void *arg)
+{
+    struct ordered_snapshot *s = arg;
+    struct curl_ctx *ctx = s->ctx;
+    for (struct priv *p = ctx->streams; p; p = p->metric_next) {
+        if (p->stream_id == ctx->stream_id) {
+            s->value = (struct mp_curl_ordered) {
+                .stream_id = p->stream_id,
+                .bytes = p->total_ordered,
+                .bitrate = ctx->declared_bitrate,
+            };
+            break;
+        }
+    }
+}
+
+struct mp_curl_ordered mp_curl_get_ordered(struct mpv_global *global)
+{
+    struct ordered_snapshot s = {.ctx = global->curl};
+    if (mp_curl_has_streams(global))
+        mp_dispatch_run(s.ctx->dispatch, read_ordered, &s);
+    return s.value;
+}
+
 double mp_curl_restart_guard(struct mpv_global *global)
 {
     struct curl_ctx *ctx = global->curl;

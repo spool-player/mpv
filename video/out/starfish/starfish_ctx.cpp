@@ -234,6 +234,10 @@ struct starfish_ctx {
   /* playback timeline */
   int64_t current_pts_ns = 0;
 
+  // With pauseAtDecodeTime the SDK can show the trim frame before Play.
+  // This is separate from both user pause and a running clock.
+  bool hold_preroll = false;
+  int64_t preview_target_ns = INT64_MIN;
   /* first displayed frame */
   bool play_after_preroll_pending = false;
   int64_t play_after_preroll_target_ns = INT64_MIN;
@@ -670,6 +674,7 @@ static void prepare_segment_timeline_locked(starfish_ctx *ctx,
                                             int64_t start_pts_ns,
                                             const char *reason) {
   ctx->started = false;
+  ctx->preview_target_ns = INT64_MIN;
   ctx->frame_advanced = false;
   ctx->cache_anchor_ns = INT64_MIN;
   ctx->fed_video_pts_ns = INT64_MIN;
@@ -836,6 +841,20 @@ static bool try_start_load(starfish_ctx *ctx,
 
 enum class feed_result { NO_PACKET, SUBMITTED, BLOCKED };
 
+static bool queue_preview_locked(starfish_ctx *ctx, int64_t pts_ns) {
+  if (ctx->preview_target_ns == INT64_MIN || pts_ns < ctx->preview_target_ns ||
+      ctx->started || ctx->flush_requested || ctx->unload_requested)
+    return false;
+  double duration = ctx->fps > 0 ? 1 / ctx->fps : 0.05;
+  if (pts_ns - ctx->preview_target_ns > duration * 1e9 + 1000000)
+    return false;
+  ctx->preview_target_ns = INT64_MIN;
+  ctx->ready_frames.push_back({pts_ns / 1e9, pts_ns / 1e9, duration});
+  mp_info(ctx->log, "Starfish preroll frame ready pts=%.3f %s Play\n", pts_ns / 1e9,
+          ctx->play_after_preroll_pending ? "before" : "after");
+  return true;
+}
+
 static void queue_first_displayed_frame_locked(starfish_ctx *ctx, int64_t pts_ns)
 {
     if (ctx->started)
@@ -853,6 +872,7 @@ static void queue_first_displayed_frame_locked(starfish_ctx *ctx, int64_t pts_ns
 
 static bool delayed_play_ready_locked(starfish_ctx *ctx) {
   if (!ctx->play_after_preroll_pending || !ctx->play_requested ||
+      (ctx->hold_preroll && !ctx->eos_pending) ||
       ctx->fed_video_pts_ns == INT64_MIN)
     return false;
 
@@ -1030,6 +1050,8 @@ static feed_result try_drain(starfish_ctx *ctx,
     ctx->pending_seek_target = false;
     ctx->seek_target_ns = segment_pts_ns;
     prepare_segment_timeline_locked(ctx, segment_pts_ns, "segment-packet");
+    if (ctx->hold_preroll)
+      ctx->preview_target_ns = segment_pts_ns;
     if (requested_pts_ns != segment_pts_ns) {
       mp_verbose(ctx->log,
                  "Starfish segment start adjusted packet=%.3f requested=%.3f start=%.3f\n",
@@ -1266,7 +1288,7 @@ static int64_t accept_clock_sample_locked(starfish_ctx *ctx, int64_t pts_ns,
 
 static void sample_clock_if_due(starfish_ctx *ctx,
                                 std::unique_lock<std::mutex> &lk) {
-    if (ctx->state != pipeline_state::PLAYING)
+    if (ctx->state != pipeline_state::PLAYING || ctx->play_after_preroll_pending)
         return;
     const int64_t now = mp_time_ns();
     if (ctx->last_clock_attempt_ns && now - ctx->last_clock_attempt_ns < CLOCK_SAMPLE_PERIOD_NS)
@@ -1359,7 +1381,10 @@ static void sample_clock_if_due(starfish_ctx *ctx,
     ctx->clock_stability_probe_pts_ns = new_ns;
     ctx->clock_stability_probe_host_ns = sample.host_time_ns;
   }
-  ctx->frame_advanced |= had_clock && new_ns > old_ns;
+  if (!ctx->frame_advanced && had_clock && new_ns > old_ns) {
+    ctx->frame_advanced = true;
+    mp_info(ctx->log, "Starfish first picture advance pts=%.3f\n", sample.pts);
+  }
   new_ns = accept_clock_sample_locked(ctx, new_ns, sample.host_time_ns, true);
   if (ctx->rate_call_ns) {
     // After Play there may be no pre-call sample. Start with the first
@@ -1385,8 +1410,15 @@ static void sample_clock_if_due(starfish_ctx *ctx,
       ctx->play_rate_dirty = ctx->rate_attempts < MAX_RATE_ATTEMPTS;
     }
   }
+  // Some SDK versions do not deliver FRAMEREADY before Play. The first
+  // measured picture change is enough to publish the frame, even though
+  // the clock still needs a full observation window before projection.
   if (ctx->clock_export_ready && !ctx->started) {
       queue_first_displayed_frame_locked(ctx, new_ns);
+      lk.unlock();
+      wake_stream(ctx, STARFISH_STREAM_VIDEO);
+      lk.lock();
+  } else if (ctx->frame_advanced && queue_preview_locked(ctx, new_ns)) {
       lk.unlock();
       wake_stream(ctx, STARFISH_STREAM_VIDEO);
       lk.lock();
@@ -1760,11 +1792,20 @@ static void backend_event_cb(void *opaque, enum sf_backend_event_type type,
     type = SF_EVENT_ERROR;
 
   switch (type) {
-  case SF_EVENT_FRAME_READY:
-      if (!ctx->flush_requested && !ctx->unload_requested && ctx->state != pipeline_state::UNLOADING
-          && !ctx->need_segment && ctx->state != pipeline_state::IDLE && ctx->state != pipeline_state::FAILED)
-          note_bufferlow_progress_locked(ctx, num_value, event_host_ns);
+  case SF_EVENT_FRAME_READY: {
+    if (ctx->flush_requested || ctx->unload_requested || ctx->need_segment ||
+        !is_loaded_state(ctx->state))
       break;
+    note_bufferlow_progress_locked(ctx, num_value, event_host_ns);
+    // A callback can race Feed or belong to the old segment. Only surface
+    // the requested picture. Never derive a running clock from FRAMEREADY.
+    int64_t fed = ctx->fed_video_pts_ns;
+    if (ctx->feed_inflight && ctx->feed_inflight_stream == STARFISH_STREAM_VIDEO)
+      fed = std::max(fed, ctx->feed_inflight_media_pts_ns);
+    if (num_value <= fed && !ctx->frame_advanced)
+      wake_video = queue_preview_locked(ctx, num_value);
+    break;
+  }
   case SF_EVENT_LOAD_COMPLETED: {
     mp_info(ctx->log, "Starfish StateUpdate: LOADCOMPLETED\n");
     ctx->state = pipeline_state::LOADED;
@@ -1788,7 +1829,7 @@ static void backend_event_cb(void *opaque, enum sf_backend_event_type type,
     ctx->state = pipeline_state::PLAYING;
     // PLAYING is only a pipeline state notification. getCurrentPlaytime()
     // reports the frame actually on screen; the clock sampler publishes the
-    // first mpv frame only after that clock advances stably.
+    // pacing frames only after that clock advances stably.
     if (ctx->acb) {
       sf_backend_acb *acb = ctx->acb;
       lk.unlock();
@@ -2356,8 +2397,7 @@ bool starfish_ctx_pop_video_frame(struct starfish_ctx *ctx,
     ctx->video_clock_base_host_ns = mp_time_ns();
     return true;
   }
-  // The first frame is published only after Starfish's on-screen clock is
-  // advancing. From then on, synthesize mpv pacing frames from that clock.
+  // A still preroll frame doesn't start synthetic pacing. Wait for motion.
   if (ctx->state != pipeline_state::PLAYING || !ctx->started)
     return false;
   const double fps = ctx->fps > 0.0 ? ctx->fps : 30.0;
@@ -2414,6 +2454,21 @@ bool starfish_ctx_resume(struct starfish_ctx *ctx) {
     ctx->play_requested = true;
   }
   ctx->cv.notify_all();
+  return true;
+}
+
+void starfish_ctx_set_preroll(struct starfish_ctx *ctx, bool hold) {
+  std::lock_guard<std::mutex> lk(ctx->lock);
+  ctx->hold_preroll = hold;
+  ctx->cv.notify_all();
+}
+
+bool starfish_ctx_get_preroll(struct starfish_ctx *ctx, double *target) {
+  std::lock_guard<std::mutex> lk(ctx->lock);
+  if (!ctx->hold_preroll || !ctx->play_after_preroll_pending ||
+      ctx->flush_requested || ctx->need_segment || !is_loaded_state(ctx->state))
+    return false;
+  *target = ctx->play_after_preroll_target_ns / 1e9;
   return true;
 }
 
@@ -2617,15 +2672,16 @@ int64_t starfish_ctx_take_dropped_frames(struct starfish_ctx *ctx) {
 
 bool starfish_ctx_get_video_clock(struct starfish_ctx *ctx, double *pts,
                                   int64_t *host_time_ns, bool *provisional,
-                                  bool *buffering) {
-  if (!ctx || !pts || !host_time_ns || !provisional || !buffering)
+                                  bool *buffering, bool *advanced) {
+  if (!ctx || !pts || !host_time_ns || !provisional || !buffering || !advanced)
     return false;
   std::lock_guard<std::mutex> lk(ctx->lock);
   if (ctx->state != pipeline_state::PLAYING || ctx->need_segment ||
-      ctx->flush_requested || !ctx->play_requested)
+      ctx->play_after_preroll_pending || ctx->flush_requested || !ctx->play_requested)
     return false;
   *provisional = !ctx->started || !ctx->clock_export_ready;
   *buffering = ctx->bufferlow_active;
+  *advanced = ctx->frame_advanced;
 
   const int64_t now = mp_time_ns();
   if (ctx->clock_sample_valid) {

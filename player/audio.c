@@ -43,6 +43,7 @@
 #include "command.h"
 #include "core.h"
 #include "starfish_sync.h"
+#include "starfish_cache.h"
 
 enum {
     AD_OK = 0,
@@ -568,7 +569,7 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
     ao_c->ao_resume_time = opts->audio_wait_open > 0 ? mp_time_sec() + opts->audio_wait_open : 0;
 
     bool eof = mpctx->audio_status == STATUS_EOF;
-    ao_set_paused(mpctx->ao, get_internal_paused(mpctx), eof, mpctx->starfish_cache_hold);
+    ao_set_paused(mpctx->ao, get_internal_paused(mpctx), eof);
 
     ao_chain_set_ao(ao_c, mpctx->ao);
 
@@ -1090,6 +1091,19 @@ static bool get_sync_pts(struct MPContext *mpctx, double *pts, bool require_live
             return true;
         }
 
+        // A buffered start and a cache replay both have a known trim
+        // target. Start sound on a real advance, before rate estimation.
+        if (require_live_starfish_clock && mpctx->starfish_trimmed_start && split_clock) {
+            struct voctrl_external_video_clock clock = {0};
+            bool valid = vo_control(mpctx->video_out, VOCTRL_GET_EXTERNAL_VIDEO_CLOCK,
+                                    &clock) == VO_TRUE;
+            if (starfish_audio_ready(valid && clock.advanced, clock.pts, mpctx->starfish_cache_pts)) {
+                *pts = clock.pts - audio_start_delay;
+                return true;
+            }
+            mp_set_timeout(mpctx, 0.010);
+        }
+
         if (!require_live_starfish_clock || !split_clock) {
             if (mpctx->hrseek_active && mpctx->hrseek_pts != MP_NOPTS_VALUE) {
                 *pts = mpctx->hrseek_pts - audio_start_delay;
@@ -1246,6 +1260,11 @@ void audio_start_ao(struct MPContext *mpctx)
         }
     }
 
+    if (mpctx->starfish_audio_replay && split_clock)
+        MP_INFO(mpctx, "Starfish cache audio release picture=%.3f audio=%.3f\n",
+                desired_pts + mpctx->opts->audio_delay, apts);
+    mpctx->starfish_audio_replay = false;
+    mpctx->starfish_trimmed_start = false;
     MP_VERBOSE(mpctx, "starting audio playback after live video clock\n");
     ao_c->delaying_audio_start = false;
     ao_start(ao_c->ao);

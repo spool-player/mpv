@@ -2350,7 +2350,8 @@ static int mp_property_paused_for_cache(void *ctx, struct m_property *prop,
     MPContext *mpctx = ctx;
     if (!mpctx->playback_initialized)
         return M_PROPERTY_UNAVAILABLE;
-    return m_property_bool_ro(action, arg, mpctx->paused_for_cache);
+    return m_property_bool_ro(action, arg, mpctx->paused_for_cache ||
+                              mpctx->starfish_preroll_wait || mpctx->starfish_replay_wait);
 }
 
 static int mp_property_cache_buffering(void *ctx, struct m_property *prop,

@@ -793,6 +793,11 @@ static int control(struct vo *vo, uint32_t request, void *data)
     case VOCTRL_PAUSE:
         vo->want_redraw = true;
         return starfish_ctx_pause(p->ctx) ? VO_TRUE : VO_ERROR;
+    case VOCTRL_SET_STARFISH_PREROLL:
+        starfish_ctx_set_preroll(p->ctx, *(bool *)data);
+        return VO_TRUE;
+    case VOCTRL_GET_STARFISH_PREROLL:
+        return starfish_ctx_get_preroll(p->ctx, data) ? VO_TRUE : VO_FALSE;
     case VOCTRL_ARM_STARFISH_CACHE_HOLD: {
         struct voctrl_starfish_cache *cache = data;
         return starfish_ctx_arm_cache_hold(p->ctx, cache->audio_empty, &cache->pts) ? VO_TRUE : VO_FALSE;
@@ -808,7 +813,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
             return VO_FALSE;
         return starfish_ctx_get_video_clock(p->ctx, &clock->pts,
                                             &clock->host_time_ns, &clock->provisional,
-                                            &clock->buffering)
+                                            &clock->buffering, &clock->advanced)
                    ? VO_TRUE
                    : VO_FALSE;
     }

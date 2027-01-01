@@ -370,7 +370,7 @@ bool demux_read_interrupted(struct demuxer *demuxer);
 void demux_flush(struct demuxer *demuxer);
 // Rewind selected readers in the current range, including its unfinished GOP.
 // On success readers remain blocked until demux_block_reading(d, false).
-bool demux_replay_cached(struct demuxer *d, double pts, bool video_only);
+bool demux_replay_cached(struct demuxer *d, double pts);
 int demux_seek(struct demuxer *demuxer, double rel_seek_secs, int flags);
 void demux_set_ts_offset(struct demuxer *demuxer, double offset);
 

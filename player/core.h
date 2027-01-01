@@ -31,6 +31,7 @@
 #include "osdep/als.h"
 #include "osdep/threads.h"
 #include "starfish_rate.h"
+#include "starfish_cache.h"
 #include "sub/osd.h"
 #include "video/mp_image.h"
 #include "video/out/vo.h"
@@ -467,9 +468,13 @@ typedef struct MPContext {
 
     bool paused_for_cache;
     bool starfish_cache_hold;
-    double starfish_cache_start;
+    struct starfish_delivery starfish_delivery;
+    bool starfish_preroll;
+    bool starfish_preroll_wait;
     double starfish_cache_pts;
-    bool starfish_audio_wait;
+    bool starfish_audio_replay;
+    bool starfish_trimmed_start;
+    bool starfish_replay_wait;
     bool paused_for_subtitle;
     bool demux_underrun;
     double cache_stop_time;
@@ -551,6 +556,7 @@ struct mp_abort_entry {
 // audio.c
 void reset_audio_state(struct MPContext *mpctx);
 void clear_starfish_rates(struct MPContext *mpctx);
+void set_starfish_preroll(struct MPContext *mpctx, bool enable);
 void mark_starfish_audio_sync_seek(struct MPContext *mpctx);
 void prepare_starfish_audio_resume(struct MPContext *mpctx);
 void reinit_audio_chain(struct MPContext *mpctx);

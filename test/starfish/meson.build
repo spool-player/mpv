@@ -7,7 +7,7 @@ session = executable('starfish-session', 'session.cpp',
                      dependencies: [libavcodec, libavutil, libplacebo, pthreads],
                      link_with: test_utils)
 foreach scenario : [
-    'dry', 'dry-control', 'dry-stale', 'dry-start', 'dry-debt', 'dry-sdk', 'dry-seek', 'dry-audio-empty',
+    'still', 'dry', 'dry-control', 'dry-stale', 'dry-start', 'dry-debt', 'dry-sdk', 'dry-seek', 'dry-audio-empty',
     'rate', 'refused', 'ignored', 'ignored-always', 'superseded', 'rate-play', 'rate-seek',
     'rate-error',
     'no-audio', 'audio-open-failed',

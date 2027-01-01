@@ -5540,6 +5540,60 @@ class CurlTransport(unittest.TestCase):
         self.check_one_connection_server("silent", 7)
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_server_that_drops_the_older_connection_plays_over_one(self):
+        self.check_one_connection_server("older", 5)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_distant_outage_during_the_handshake_is_no_connection_limit(self):
+        # Every connection is lost and new ones break in the TLS handshake,
+        # as through a tunnel that is down. Afterwards all of them return.
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        if self.repeated_far_away(120):
+            return
+        with self.distant_tls_film(40 << 20, **{"ao-null-untimed": "no"}) as (origin, options):
+            serve, down, times = origin.server.process_request, threading.Event(), []
+
+            def process(request, address):
+                if down.is_set():
+                    self.drop(request)
+                    request.close()
+                    return
+                serve(request, address)
+
+            def outage():
+                down.set()
+                with origin.lock:
+                    for connection in list(origin.sockets):
+                        self.drop(connection)
+                time.sleep(.8)
+                times.append(len(origin.requests))
+                times.append(time.monotonic())
+                down.clear()
+
+            cut = threading.Thread(target=outage)
+
+            def headers(path, values):
+                if len(origin.requests) >= 14 and not down.is_set() and cut.ident is None:
+                    cut.start()
+                return True
+
+            origin.server.process_request = process
+            origin.server.handle_error = lambda *_: None
+            origin.allow_headers = headers
+
+            # Served again on as many connections as before.
+            def count(metrics):
+                return len(times) == 2 and len(origin.requests) > times[0] + 8 and \
+                    metrics["selected-requests"] == 8
+
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.configure(1, max_requests=8, fixed_requests=8, delivery_bitrate=60000000.)
+                player.play(origin.url, timeout=25, until=count)
+                self.assertLess(time.monotonic() - times[1], 3)
+            cut.join()
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_connections_ignored_for_a_moment_are_no_connection_limit(self):
         # A line that was silent for some seconds loses what was being opened,
         # while the first connection survives it. Then all of them return.
@@ -6552,6 +6606,7 @@ SECONDS = {
     "old_path_closes_while_the_new_one_serves": 10,
     "a_server_that_resets_other_connections_plays_over_the_first": 12,
     "a_server_that_ignores_other_connections_plays_over_the_first": 14,
+    "a_server_that_drops_the_older_connection_plays_over_one": 14,
 }
 # On a busy machine a fast server looks slow, and the player is right to open
 # more connections.

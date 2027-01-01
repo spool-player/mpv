@@ -1595,8 +1595,10 @@ static void forget_outage(struct priv *p, int64_t now)
     retry->outage = false;
     // Refused again at once: then it was a limit after all, unless even the
     // last connection failed again.
-    if (!proven && p->restored_ns && now - p->restored_ns < MP_TIME_S_TO_NS(10))
+    if (!proven && p->restored_ns && now - p->restored_ns < MP_TIME_S_TO_NS(10)) {
+        origin_connections(p, p->lane_limit, now);
         return;
+    }
     p->restored_ns = now;
     p->probe_wait_ns = 0;
     p->lane_probed = p->probe_held = false;
@@ -8097,8 +8099,10 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     int64_t now = mp_time_ns();
+    // A firewall or server can also cut it before the TLS handshake ends.
     bool closed = !status && (code == CURLE_GOT_NOTHING || code == CURLE_RECV_ERROR ||
-                              code == CURLE_SEND_ERROR || code == CURLE_COULDNT_CONNECT);
+                              code == CURLE_SEND_ERROR || code == CURLE_COULDNT_CONNECT ||
+                              code == CURLE_SSL_CONNECT_ERROR);
     bool served = p->last_body_ns >= ref->started_ns;
     int *attempts = range ? &range->retry_count : &p->retry_count;
     // The refusals of one batch arrive one by one. Meanwhile an admitted

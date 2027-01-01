@@ -725,9 +725,17 @@ static int origin_limit(const char *key, int failed)
 
 // Share confirmed connection limits, never the number of streams on a
 // multiplexed socket. After a minute allow just one more connection.
+// The version this film uses now. Its first request can have been answered by
+// HTTP/2 before automatic, or a failure, moved the film to HTTP/1.1.
+static int film_version(const struct priv *p)
+{
+    return (p->http_mode == 0 && p->auto_prefer_h1) || p->http_limit == 11
+        ? 11 : p->primary_ref.http_version;
+}
+
 static int origin_connections(struct priv *p, int limit, int64_t now)
 {
-    if (!p->origin[0] || (p->primary_ref.http_version != 11 && !p->split_h2))
+    if (!p->origin[0] || (film_version(p) != 11 && !p->split_h2))
         return 0;
     int connections = 0;
     mp_mutex_lock(&origin_lock);
@@ -1495,8 +1503,7 @@ static CURLMcode start_transfer(struct curl_handle_ref *ref)
     if ((p->opts->spare_connections >= 0 || p->lane_limit < p->opts->parallel_requests) &&
         atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) <= 1)
     {
-        int active = !p->split_h2 && p->primary_ref.http_version >= 20 &&
-                     !p->auto_prefer_h1 ? 1 : p->selected_requests;
+        int active = !p->split_h2 && film_version(p) >= 20 ? 1 : p->selected_requests;
         connections = MPMAX(1, MPMIN(active + spare_connections(p), p->lane_limit));
     }
     curl_multi_setopt(p->pool, CURLMOPT_MAXCONNECTS, connections);
@@ -4823,7 +4830,7 @@ static void size_ranges(struct priv *p)
     // With no more connections available, amortize the measured wait
     // over eight round trips of body data. Keep two batches within the
     // budget and never ask ahead for more than a second of demand here.
-    if (p->primary_ref.http_version == 11 && p->etag &&
+    if (film_version(p) == 11 && p->etag &&
         p->lane_limit < p->opts->parallel_requests && p->primary_done &&
         demand > 0 && p->body_rate > 0)
     {
@@ -4888,6 +4895,10 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
     {
         restore_samples(p, 11);
         p->checked_history[0] = true;
+        // So does what the origin taught about its connections.
+        int connections = origin_connections(p, 0, now);
+        if (connections && connections < p->lane_limit)
+            limit_lanes(p, connections, now);
         // Startup asks for the count itself.
         int count = MPMIN(p->controller.preferred, p->lane_limit);
         if (!p->startup && count > p->selected_requests) {
@@ -5196,7 +5207,7 @@ static bool start_range_transfer(struct dynamic_request *request,
 // connection which did deliver can pick them up in order.
 static void release_queued_connections(struct priv *p, int64_t now)
 {
-    if (p->primary_ref.http_version != 11 || p->selected_requests < 2 ||
+    if (film_version(p) != 11 || p->selected_requests < 2 ||
         p->ctx->playback_paused || p->retry.pending || p->stream_error)
         return;
     int64_t wait = MP_TIME_MS_TO_NS(MPMAX(1500, 6 * MPMAX(p->ttfb_ms, p->connect_rtt_ms)));
@@ -5256,7 +5267,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     // evidence that other ranges finished while this one was waiting.
     // One that has served before is admitted. A router may have dropped
     // it while it was idle, so replace it well before that timeout.
-    if (p->primary_ref.http_version == 11 && !request->ref.first_byte_ns) {
+    if (film_version(p) == 11 && !request->ref.first_byte_ns) {
         long opened = 0;
         if (curl_easy_getinfo(request->ref.handle, CURLINFO_NUM_CONNECTS, &opened) || opened)
             return;
@@ -5449,7 +5460,7 @@ static bool open_spare(struct priv *p, int64_t now)
     const struct mp_curl_playback_state *state = &ctx->playback_state;
     int target = MPMIN(spare_connections(p), p->lane_limit - p->selected_requests);
     if (target <= 0 || p->recover_lane_ns || now < p->next_spare_ns ||
-        p->primary_ref.http_version != 11 || p->startup || p->seek_pending ||
+        film_version(p) != 11 || p->startup || p->seek_pending ||
         p->control_phase || !state->restart_complete || state->seeking ||
         state->user_paused || state->paused_for_cache || state->underrun || state->eof ||
         ctx->configured.app_hidden || ctx->configured.suspend_retries ||
@@ -5525,7 +5536,7 @@ static uint64_t next_flight(struct priv *p, int64_t now, int64_t rtt, int lanes,
 // lanes once the old ones fall behind demand or the cache wait expires.
 static bool wait_for_reuse(struct priv *p, int scheduled, int64_t now)
 {
-    if (!scheduled || p->primary_ref.http_version != 11 || !p->learning_active ||
+    if (!scheduled || film_version(p) != 11 || !p->learning_active ||
         p->retry.pending || p->next_schedule >= p->restart_end)
         return false;
     int used = 0;
@@ -5551,7 +5562,7 @@ static bool wait_for_reuse(struct priv *p, int scheduled, int64_t now)
 static bool rescue_restart(struct priv *p, struct dynamic_request *spare, int64_t now)
 {
     if (p->restart_rescued || !p->etag || p->retry.pending ||
-        p->control_phase || (p->primary_ref.http_version != 11 && !p->split_h2) ||
+        p->control_phase || (film_version(p) != 11 && !p->split_h2) ||
         p->recover_lane_ns || p->ctx->playback_paused || p->ctx->background_network ||
         p->lane_limit < p->opts->parallel_requests || p->selected_requests < 2)
         return false;

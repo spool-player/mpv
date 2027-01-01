@@ -2314,6 +2314,40 @@ class CurlTransport(unittest.TestCase):
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.02)
 
+    def test_a_film_that_left_http2_learns_the_connection_limit(self):
+        # Two HTTP/1.1 connections are served, others wait without a word.
+        # The next film begins with HTTP/2 too and keeps to two from the start.
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=12 << 20, latency=.15, per_lane=1 << 20, etag='"file"') as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url:
+            via = threading.local()
+            silent = []
+
+            def remember(path, headers):
+                via.version = headers.get("Via", "")
+                return True
+
+            def reject(path, start):
+                if via.version.startswith("1.1") and origin.active - len(silent) >= 2:
+                    silent.append(start)
+                    return 0, None
+
+            origin.payload = origin.pcm
+            origin.allow_headers = remember
+            origin.reject = reject
+            counts = []
+            for _ in range(2):
+                # A WAV file would seek back to its start, over HTTP/1.1.
+                with contextlib.closing(Player(LIBRARY, **{
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                        "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes"})) as player:
+                    player.configure(1, max_requests=4, delivery_bitrate=20000000.)
+                    counts.append(player.play(url, timeout=30)["metrics"]["selected-requests"])
+            self.assertTrue(silent)
+            self.assertEqual(counts, [2, 2])
+
     def test_a_shared_connections_count_opens_no_connections(self):
         with Origin(size=2 << 20, latency=.06, per_lane=1 << 20) as origin, \
                 contextlib.closing(Player(LIBRARY)) as player:

@@ -5738,7 +5738,7 @@ static void rescue_primary(struct priv *p, int64_t now)
 // prefix verification rules still govern the suffix. Never publish a duplicate.
 static void rescue_stalled_range(struct priv *p, int64_t now)
 {
-    if (p->ctx->playback_paused || !p->dynamic_started || p->retry.pending ||
+    if (p->ctx->playback_paused || !p->dynamic_started || p->retry.resume_ns ||
         p->stream_error || atomic_load(&p->aborted))
         return;
     mp_mutex_lock(&p->mtx);
@@ -5765,7 +5765,10 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
         start_range_transfer(request, head);
         return;
     }
-    if (p->selected_requests < 2 || (film_version(p) == 11 && !request->ref.first_byte_ns))
+    // Replacing a silent socket above needs no extra lane. A waiting
+    // retry may itself need that socket to finish before it can run.
+    if (p->retry.pending || p->selected_requests < 2 ||
+        (film_version(p) == 11 && !request->ref.first_byte_ns))
         return;
     double rates[MP_CURL_MAX_LANES];
     int count = 0;
@@ -6188,6 +6191,7 @@ static void fill_dynamic(struct priv *p)
     }
     if (p->retry.resume_ns || p->stream_error || atomic_load(&p->aborted))
         return;
+    int64_t now = mp_time_ns();
     if (p->pool_transition) {
         if (p->learning_active)
             return;
@@ -6202,11 +6206,18 @@ static void fill_dynamic(struct priv *p)
         struct mp_curl_controller fresh = {0};
         memcpy(fresh.counts, p->controller.counts, sizeof(fresh.counts));
         p->controller = fresh;
-        reset_phase(p, mp_time_ns());
-        if (p->http_limit == 11)
-            begin_http1(p, mp_time_ns());
+        reset_phase(p, now);
+        if (p->http_limit == 11) {
+            // Neither the stream count nor the wait on a broken HTTP/2
+            // connection belongs to the first batch of HTTP/1.1 sockets.
+            if (!p->opts->fixed_requests) {
+                p->selected_requests = 1;
+                p->startup = true;
+                p->startup_ns = now;
+            }
+            begin_http1(p, now);
+        }
     }
-    int64_t now = mp_time_ns();
     if (p->lane_limit < p->opts->parallel_requests && now >= p->recover_lane_ns &&
         !p->retry.pending && !p->ctx->playback_paused && p->ctx->buffer_seconds >= 8)
     {
@@ -6867,9 +6878,12 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
         p->cancelled_peer = false;
     // A busy peer can refuse just the extra connection. Only a request
     // alone can show that the redirect was spent on the opening GET.
+    // A lookup or connection can time out before we send any request.
+    long sent = 0;
+    if (!status && *attempts && is_recoverable_error(code))
+        curl_easy_getinfo(curl, CURLINFO_REQUEST_SIZE, &sent);
     if (p->plain_target && p->probed && !p->refreshing && !p->target_reused &&
-        !overlap && !extra && !p->learning_active &&
-        (expired_link(status) || (!status && is_recoverable_error(code) && *attempts)))
+        !overlap && !extra && !p->learning_active && (expired_link(status) || sent > 0))
     {
         p->single_use = true;
         if (range)

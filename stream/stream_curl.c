@@ -459,7 +459,8 @@ struct preconnect {
     bool inherited; // a stream rode it while its own reply was still due
     struct curl_ctx *ctx;
     bool allow_home;
-    struct priv *check; // asks for this stream whether a further connection is let in
+    bool check; // only asks whether the server lets in a further connection
+    bool refused; // it did not
 };
 
 #define MP_CURL_INITIAL_RANGES 32
@@ -655,8 +656,7 @@ struct priv {
     int64_t serving_connection; // newest curl connection that delivered a body
     int64_t rejoined;           // the same, when the film went back to it alone
     bool unanswered;            // and the others had given no sign at all
-    bool checking;              // see struct preconnect
-    int lanes_before, requests_before; // rejoined
+    bool check_due;             // see struct preconnect
     char serving_local[64];
     double connect_rtt_ms;
     bool preconnect_inherited;
@@ -1163,8 +1163,6 @@ static void refresh_link(struct priv *p);
 static void request_failed(struct priv *p, int error);
 static bool select_stream_pool(struct priv *p);
 static void check_connections(struct priv *p);
-static void finish_connection_check(struct priv *p, bool connected);
-static void finish_preconnect(struct curl_ctx *ctx, struct preconnect *pre, bool connected);
 static void update_adaptation(struct priv *p);
 static bool connection_idle(struct priv *p, int64_t now);
 static void clear_warm_requests(struct priv *p, int64_t now);
@@ -1643,8 +1641,6 @@ static void rejoin_first_connection(struct priv *p, int64_t now)
     for (int n = 0; n < p->num_requests; n++)
         p->requests[n].ref.fresh_connection = false;
     p->rejoined = p->serving_connection;
-    p->lanes_before = retry->lanes;
-    p->requests_before = retry->requests;
     MP_VERBOSE(p, "no separate connection served, back to the first one\n");
 }
 
@@ -1659,11 +1655,8 @@ static void retry_succeeded(struct priv *p, bool *pending)
             if (p->rejoined == p->serving_connection) {
                 p->retry.refusal_ns = 0;
                 p->retry.outage = false;
-                if (p->unanswered) {
-                    p->checking = true; // not from within a callback of curl
-                } else {
-                    origin_count(p, 1, mp_time_ns());
-                }
+                origin_count(p, 1, mp_time_ns());
+                p->check_due = p->unanswered; // not from within a callback of curl
                 // Requests can share this one.
                 if (p->primary_ref.http_version >= 20) {
                     p->lane_limit = p->retry.lanes;
@@ -1787,7 +1780,8 @@ static CURLMcode start_transfer(struct curl_handle_ref *ref)
     {
         int active = !p->split_h2 && film_version(p) >= 20 ? 1 : p->selected_requests;
         connections = MPMAX(1, MPMIN(active + spare_connections(p), p->lane_limit));
-        connections += p->checking;
+        for (struct preconnect *pre = ctx->preconnects; pre; pre = pre->next)
+            connections += pre->check;
     }
     curl_multi_setopt(p->pool, CURLMOPT_MAXCONNECTS, connections);
     curl_easy_setopt(ref->handle, CURLOPT_FRESH_CONNECT, (long)ref->fresh_connection);
@@ -2192,12 +2186,6 @@ static void remove_stream(void *arg)
     struct curl_ctx *ctx = p->ctx;
     clear_warm_requests(p, 0);
     drop_tail(p);
-    for (struct preconnect *pre = ctx->preconnects; pre; pre = pre->next) {
-        if (pre->check == p) {
-            finish_preconnect(ctx, pre, false);
-            break;
-        }
-    }
     if (p->pool && p->pool == ctx->trial) {
         ctx->trial_users--;
         p->pool = NULL;
@@ -2993,6 +2981,24 @@ static void measurement_tick(struct curl_ctx *ctx, int64_t now)
         rate_current(&ctx->lanes[n], now);
 }
 
+// The limit was none, or nobody knows any more. Each film on this server
+// then begins anew with what it used before.
+static void withdraw_limit(struct curl_ctx *ctx, const char *origin)
+{
+    mp_mutex_lock(&origin_lock);
+    for (int n = 0; n < MP_ARRAY_SIZE(origins); n++) {
+        if (!strcmp(origins[n].key, origin))
+            origins[n].connections = origins[n].close_limit_ns = 0;
+    }
+    mp_mutex_unlock(&origin_lock);
+    for (struct priv *p = ctx->streams; p; p = p->metric_next) {
+        if (p->close_limit_ns && !strcmp(p->origin, origin)) {
+            p->close_limit_ns = mp_time_ns();
+            MP_VERBOSE(p, "further connections work again\n");
+        }
+    }
+}
+
 static void finish_preconnect(struct curl_ctx *ctx, struct preconnect *pre, bool connected)
 {
     struct preconnect **link = &ctx->preconnects;
@@ -3000,8 +3006,8 @@ static void finish_preconnect(struct curl_ctx *ctx, struct preconnect *pre, bool
         link = &(*link)->next;
     if (*link)
         *link = pre->next;
-    if (pre->check)
-        pre->check->checking = false;
+    if (pre->check && !pre->refused)
+        withdraw_limit(ctx, pre->origin);
     curl_off_t connect = 0, resolved = 0, ready = 0;
     if (connected && !pre->inherited && !pre->check &&
         curl_easy_getinfo(pre->ref.handle, CURLINFO_CONNECT_TIME_T, &connect) == CURLE_OK &&
@@ -3215,8 +3221,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
             curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &ref);
             if (ref && ref->kind == CURL_HANDLE_PRECONNECT) {
                 struct preconnect *pre = (struct preconnect *)ref;
-                if (pre->check)
-                    finish_connection_check(pre->check, pre->ready_ns);
+                pre->refused = !pre->ready_ns;
                 finish_preconnect(ctx, pre, msg->data.result == CURLE_OK);
                 continue;
             }
@@ -3369,7 +3374,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
                     fail_tail(p);
                 if (p->dynamic_started) {
                     if (!doubt) {
-                        if (p->checking)
+                        if (p->check_due)
                             check_connections(p);
                         leave_unanswered_connections(p, service_now);
                         release_queued_connections(p, service_now);
@@ -3465,8 +3470,10 @@ static MP_THREAD_VOID curl_thread(void *arg)
         }
     }
 
-    while (ctx->preconnects)
+    while (ctx->preconnects) {
+        ctx->preconnects->refused = true; // or nobody learned it: the next player may
         finish_preconnect(ctx, ctx->preconnects, false);
+    }
     if (ctx->trial)
         curl_multi_cleanup(ctx->trial);
     MP_THREAD_RETURN();
@@ -4270,7 +4277,7 @@ struct preconnect_call {
     struct mpv_global *global;
     char origin[512];
     bool allow_home;
-    struct priv *check;
+    double check_ms; // how long to wait for a further connection, if only for that
 };
 
 static int preconnect_ready_cb(void *clientp, char *primary_ip, char *local_ip,
@@ -4291,7 +4298,7 @@ static void start_preconnect(void *arg)
     if (ctx->exit || !ctx->multi || atomic_load_explicit(&ctx->failed, memory_order_relaxed))
         return;
     // The first request of a load can use one connection, so one is opened.
-    if (!call->check && find_preconnect(ctx, call->origin))
+    if (!call->check_ms && find_preconnect(ctx, call->origin))
         return;
     struct preconnect *pre = talloc_zero(NULL, struct preconnect);
     struct mp_network_opts *net = mp_get_config_group(pre, call->global, &mp_network_conf);
@@ -4308,7 +4315,7 @@ static void start_preconnect(void *arg)
     pre->allow_home = call->allow_home && opts->allow_home;
     snprintf(pre->origin, sizeof(pre->origin), "%s", call->origin);
     pre->started_ns = mp_time_ns();
-    pre->check = call->check;
+    pre->check = call->check_ms > 0;
 
     // libcurl never reuses a connection made by CURLOPT_CONNECT_ONLY, so this
     // is a real request: a HEAD for the origin's root, whose reply is dropped.
@@ -4327,8 +4334,7 @@ static void start_preconnect(void *arg)
     // than a load would: the load then connects for itself, with its own limits.
     double patience = MPMIN(opts->connect_timeout, 10) * 1000;
     if (pre->check) {
-        // The line works now, so this is a matter of round trips.
-        patience = MPMIN(patience, MPMAX(3000, 12 * pre->check->connect_rtt_ms));
+        patience = MPMIN(patience, call->check_ms);
         curl_easy_setopt(c, CURLOPT_FRESH_CONNECT, 1L);
     }
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, (long)patience);
@@ -4351,42 +4357,28 @@ static void start_preconnect(void *arg)
     ctx->idle_since_ns = 0;
     pre->next = ctx->preconnects;
     ctx->preconnects = pre;
-    if (pre->check)
-        pre->check->checking = true;
 }
 
 // A line that was silent for a few seconds looks like a server that lets in
 // one connection. So open one more, without a request for the film, while the
-// first one delivers.
+// first one delivers. The film may end meanwhile.
 static void check_connections(struct priv *p)
 {
-    for (struct preconnect *pre = p->ctx->preconnects; pre; pre = pre->next) {
-        if (pre->check == p)
+    struct curl_ctx *ctx = p->ctx;
+    p->check_due = false;
+    for (struct preconnect *pre = ctx->preconnects; pre; pre = pre->next) {
+        if (pre->check && !strcmp(pre->origin, p->origin))
             return;
     }
     struct preconnect_call call = {
-        .ctx = p->ctx, .global = p->global, .allow_home = p->opts->allow_home, .check = p,
+        .ctx = ctx, .global = p->global, .allow_home = p->opts->allow_home,
+        // The line works now, so this is a matter of round trips.
+        .check_ms = MPMAX(3000, 12 * p->connect_rtt_ms),
     };
     snprintf(call.origin, sizeof(call.origin), "%s", p->origin);
-    p->checking = false;
     // Room beside the first one, or curl closes that to make some.
-    curl_multi_setopt(p->ctx->multi, CURLMOPT_MAXCONNECTS, 64L);
+    curl_multi_setopt(ctx->multi, CURLMOPT_MAXCONNECTS, 64L);
     start_preconnect(&call);
-}
-
-static void finish_connection_check(struct priv *p, bool connected)
-{
-    if (!connected) {
-        origin_count(p, 1, mp_time_ns());
-        return;
-    }
-    p->lane_limit = p->lanes_before;
-    p->selected_requests = p->requests_before;
-    p->close_limit_ns = p->recover_lane_ns = 0;
-    if (p->ctx->stream_id == p->stream_id)
-        p->ctx->selected_requests = p->selected_requests;
-    p->phase_invalid = true;
-    MP_VERBOSE(p, "further connections work again, %d requests\n", p->selected_requests);
 }
 
 bool mp_curl_preconnect(struct mpv_global *global, const char *url, bool allow_home)
@@ -5907,7 +5899,7 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
         int requests = h2_prefix_shortfall ? p->lane_limit : p->selected_requests;
         bool multi_socket_needed = mp_curl_use_multiple_tcp_connections(
             requests, effective_rtt_ms, ctx->media_bitrate, path_window(p), h2_hol) &&
-            !p->checking && origin_count(p, 0, now) != 1;
+            origin_count(p, 0, now) != 1;
 
         // Check whether Alt-Svc HTTP/3 is eligible via curl_policy.
         if (multi_socket_needed && !p->http_limit && !p->auto_h3_active && p->h3_advertised &&

@@ -5594,6 +5594,28 @@ class CurlTransport(unittest.TestCase):
             cut.join()
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_film_closed_early_still_teaches_the_next_one(self):
+        # Closed before anybody knows whether it was a limit or a silent line.
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        if self.repeated_far_away(120):
+            return
+        with self.distant_tls_film(12 << 20) as (origin, options):
+            extra = self.serve_one_connection(origin, "silent")
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.configure(1, max_requests=8, delivery_bitrate=60000000.)
+                # One request at a time again, and the first piece is there.
+                player.play(origin.url, timeout=40, until=lambda metrics:
+                            extra and metrics["selected-requests"] == 1 and metrics["received-bytes"] > 1 << 20)
+            tried = len(extra)
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.configure(1, max_requests=8, delivery_bitrate=60000000.)
+                result = player.play(origin.url, timeout=40)
+                self.assertLess(result["first-progress-seconds"], 2)
+                # The one that asks can still be on its way.
+                self.assertLessEqual(len(extra) - tried, 2)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_connections_ignored_for_a_moment_are_no_connection_limit(self):
         # A line that was silent for some seconds loses what was being opened,
         # while the first connection survives it. Then all of them return.
@@ -6640,6 +6662,7 @@ SECONDS = {
     "a_server_that_resets_other_connections_plays_over_the_first": 12,
     "a_server_that_ignores_other_connections_plays_over_the_first": 14,
     "a_server_that_drops_the_older_connection_plays_over_one": 14,
+    "a_film_closed_early_still_teaches_the_next_one": 9,
 }
 # On a busy machine a fast server looks slow, and the player is right to open
 # more connections.

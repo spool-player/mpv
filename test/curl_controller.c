@@ -529,8 +529,40 @@ static void sixteen_cold_sockets_can_cover_a_distant_remux(void)
         int room = rooms[i];
         struct mp_curl_range_plan plan = mp_curl_playback_range(
             150e6 / 8, .4, 16, 4 * MIB, room * MIB);
-        assert(plan.batch == 64 * MIB);
-        assert(plan.piece * 16 == (room < 64 ? room : 64) * MIB);
+        assert(plan.batch == 32 * MIB && plan.piece == 2 * MIB);
+    }
+}
+
+static void widen_only_for_independent_sockets_on_a_distant_path(void)
+{
+    struct mp_curl_startup_input in = {
+        .max_requests = 32, .independent = true,
+        .demand_bps = 150e6, .rtt_ms = 400, .receive_window_bytes = 256 * 1024,
+    };
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 28);
+    assert(mp_curl_playback_limit(32, 8, 150e6, 400, true) == 16);
+    assert(mp_curl_playback_limit(32, 16, 150e6, 400, false) == 16);
+    assert(mp_curl_playback_limit(32, 16, 150e6, 100, true) == 16);
+    assert(mp_curl_playback_limit(32, 16, 23e6, 400, true) == 16);
+    assert(mp_curl_playback_limit(17, 16, 150e6, 400, true) == 17);
+    assert(mp_curl_playback_limit(12, 12, 150e6, 400, true) == 12);
+    for (int sockets = 16; sockets <= 32; sockets += 4) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(sockets);
+        o.demand_bps = 150e6;
+        o.rtt_ms = 400;
+        o.capacity = o.received_per_second = 10e6;
+        o.buffer_seconds = 1;
+        o.max_requests = mp_curl_playback_limit(32, sockets, o.demand_bps, o.rtt_ms, true);
+        assert(o.max_requests == (sockets < 32 ? sockets + 4 : 32));
+        mp_curl_controller_tick(&c, &o);
+        if (sockets < 32)
+            assert(c.action == MP_CURL_RESTORE && c.target_requests == sockets + 4);
+        else
+            assert(c.action == MP_CURL_HOLD);
+        struct mp_curl_range_plan plan = mp_curl_playback_range(
+            150e6 / 8, .4, sockets, 4 * MIB, 128 * MIB);
+        assert(plan.piece == 2 * MIB && plan.batch == sockets * plan.piece);
     }
 }
 
@@ -1408,6 +1440,53 @@ static void a_short_reserve_needs_at_least_one_full_step(void)
     assert(c.target_requests == 16 && c.refill_floor == 16);
 }
 
+static void a_cache_stop_hides_the_deficit_in_the_buffer_slope(void)
+{
+    // Eight sockets at 6 Mbit/s on a 60 Mbit/s film. The cache is
+    // growing only because the picture is stopped. Later pieces have
+    // overtaken the front, but even all arrivals are short of demand.
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(8);
+    o.max_requests = 16;
+    o.demand_bps = 60e6;
+    o.capacity = 5e6;
+    o.buffer_seconds = .25;
+    o.waiting_for_cache = o.prefix_incomplete = o.reorder_growing = true;
+    mp_curl_controller_tick(&c, &o);
+    o.now_ns += SECOND;
+    o.ordered_bytes += 5000000;
+    o.buffer_seconds += 5.0 / 7.5;
+    o.received_per_second = 8 * 750000;
+    mp_curl_controller_tick(&c, &o);
+    assert(c.buffer_slope > 0);
+    assert(c.target_requests == 16 && c.action == MP_CURL_RESTORE && !c.experiment);
+}
+
+static void a_thin_cache_needs_more_than_playback_rate(void)
+{
+    enum { THIN, WAITING, NO_GAIN, FAST, ENOUGH };
+    for (int kind = THIN; kind <= ENOUGH; kind++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(8);
+        o.max_requests = 16;
+        o.demand_bps = 96000000;
+        o.buffer_seconds = kind == WAITING || kind == ENOUGH ? 3 : 1;
+        o.waiting_for_cache = kind == WAITING;
+        o.reorder_growing = o.prefix_incomplete = true;
+        int steps = 0;
+        double line = kind == NO_GAIN ? 13200000 : 1e9;
+        double lane = kind == FAST ? 2000000 : 1650000;
+        int count = play_on_line(&c, &o, line, lane, 16, &steps);
+        if (kind == FAST || kind == ENOUGH) {
+            assert(count == 8 && !steps);
+        } else if (kind == NO_GAIN) {
+            assert(count == 8 && steps == 2 && c.line_rate > 0);
+        } else {
+            assert(count == 16 && steps == 1);
+        }
+    }
+}
+
 static void a_rising_reserve_is_not_yet_full(void)
 {
     struct mp_curl_observation o = observation(16);
@@ -1606,12 +1685,15 @@ int main(void)
     a_refill_does_not_need_another_copy_of_the_old_batch();
     a_restored_count_can_refill_before_the_next_trial();
     a_short_reserve_needs_at_least_one_full_step();
+    a_thin_cache_needs_more_than_playback_rate();
     a_rising_reserve_is_not_yet_full();
     recovery_cannot_restore_a_smaller_burst_count();
     interrupted_trial_must_serve_the_reader();
     seek_leaves_the_old_trial_behind();
     seeks_bound_speculative_bytes();
     a_refill_divides_the_same_bytes_across_more_lanes();
+    a_cache_stop_hides_the_deficit_in_the_buffer_slope();
+    widen_only_for_independent_sockets_on_a_distant_path();
     sixteen_cold_sockets_can_cover_a_distant_remux();
     distant_playback_needs_more_than_the_opening_batch();
     a_raised_count_leaves_room_behind_a_gap();

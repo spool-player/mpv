@@ -2796,7 +2796,7 @@ Property list
         Actual speculative segment sizes also obey the memory ceiling.
 
     ``requested-range-grant-bytes``
-        Total extra allowance requested for two batches of playback ranges
+        Total extra allowance requested for up to eight batches of playback ranges
         and charged socket buffers on a distant path, or zero when not
         needed. The host can supply less through ``joint-extra-grant-bytes``.
         The request itself does not allocate memory.

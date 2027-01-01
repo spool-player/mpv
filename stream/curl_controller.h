@@ -3,6 +3,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define MP_CURL_MAX_LANES 32
+
 // Pure transport policy. Curl, clocks, admission and publication stay with the
 // worker. A decision describes bytes the worker must reserve before applying it.
 enum mp_curl_controller_state {
@@ -76,7 +78,7 @@ struct mp_curl_trial {
     double before, during, after; // bytes/s
 };
 struct mp_curl_controller {
-    struct mp_curl_count_evidence counts[16];
+    struct mp_curl_count_evidence counts[MP_CURL_MAX_LANES];
     struct mp_curl_trial last_trial;
     int state, reason, baseline, candidate, action, target_requests;
     int64_t epoch, profile_generation, last_trial_ns, started_ns, last_now_ns;
@@ -146,6 +148,9 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
 int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl_observation *o);
 int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum);
 double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb_ms);
+// Additional independent sockets are for long paths that need them.
+int mp_curl_playback_limit(int maximum, int serving, double demand_bps, double rtt_ms,
+                           bool independent);
 // Keep the batch volume when the same path uses a different lane count.
 uint64_t mp_curl_range_share(uint64_t size, int before, int after);
 // The piece for this many requests. before is the count that the size belongs

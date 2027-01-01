@@ -2639,6 +2639,109 @@ class CurlTransport(unittest.TestCase):
                      if start >= target - (1 << 20)][:16]
             self.assertGreaterEqual(len(set(after) & before), 5)
 
+    def test_a_distant_opening_goes_out_before_the_file_is_open(self):
+        # The player lends once a second, here after the first answer. No
+        # packet has been read by then, for the head of the file is still
+        # on its way. The rest of the opening must not wait for it.
+        if self.repeated_far_away(300):
+            return
+        options = {"ao-null-untimed": "no", "curl-parallel-requests": "16", "curl-buffer-size": "4MiB",
+                   "curl-max-request-size": "1MiB", "demuxer-max-bytes": "128MiB"}
+        with Origin(size=64 << 20, latency=.005, etag='"film"', wav=(8, 192000, 32),
+                    nagle=False) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
+            answered, asked = threading.Event(), []
+
+            def hold(start):
+                if start or asked:
+                    return
+                answered.set()
+                deadline = time.monotonic() + 4
+                while len(origin.requests) < 16 and time.monotonic() < deadline:
+                    time.sleep(.01)
+                asked.append(len(origin.requests))
+
+            origin.before_body = hold
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            player.command("loadfile", origin.url)
+            self.assertTrue(answered.wait(10))
+            time.sleep(.5)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
+            deadline = time.monotonic() + 10
+            while not asked:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            self.assertGreaterEqual(asked[0], 16)
+            # Not in crumbs either.
+            self.assertGreaterEqual(max(end for _, end in origin.requests[:16]), 5 << 20)
+
+    def test_a_distant_jump_from_a_full_cache_asks_for_a_whole_batch(self):
+        # The packets of the old place fill the cache that the pieces of the
+        # new one are allowed to use.
+        if self.repeated_far_away(300):
+            return
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000", "ao-null-untimed": "no",
+                   "curl-parallel-requests": "16", "curl-buffer-size": "4MiB",
+                   "curl-max-request-size": "1MiB", "demuxer-max-bytes": "32MiB",
+                   "demuxer-max-back-bytes": "8MiB", "cache": "yes", "demuxer-readahead-secs": "1000"}
+        with Origin(size=176 << 20, latency=.005, etag='"film"', nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            target = 200 * 192000 * 4
+            early = []
+
+            def hold(handler, start, end):
+                if start < target - (1 << 20) or early:
+                    return False
+                with origin.lock:
+                    early.append(None)
+                    seen = len(origin.requests)
+                deadline = time.monotonic() + 3
+                while len(origin.requests) < seen + 11 and time.monotonic() < deadline:
+                    time.sleep(.01)
+                early.append(len(origin.requests) - seen)
+                return False
+
+            origin.range_response = hold
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 30
+            while ((player.get("demuxer-cache-state") or {}).get("fw-bytes") or 0) < 31 << 20 or \
+                    player.get("curl-transport-metrics")["active-requests"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.05)
+            player.command("seek", 200, "absolute+exact")
+            while len(early) < 2:
+                self.assertLess(time.monotonic(), deadline + 20)
+                time.sleep(.02)
+            self.assertGreaterEqual(early[1], 11)
+
+    def test_a_new_distant_connection_gets_a_small_piece(self):
+        # It starts with ten packets, and a large piece on it holds up the
+        # film for many round trips. Here every reply needs a new one.
+        if self.repeated_far_away(300):
+            return
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000", "ao-null-untimed": "no",
+                   "curl-parallel-requests": "16", "curl-buffer-size": "4MiB",
+                   "curl-max-request-size": "2MiB", "demuxer-max-bytes": "128MiB"}
+        with Origin(size=64 << 20, latency=.005, etag='"film"', nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            origin.single_use = True
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 30
+            # Behind the opening, which shares its pieces out.
+            while sum(start >= 9 << 20 for start, _ in origin.requests) < 10:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            later = [end - start for start, end in origin.requests if start >= 9 << 20]
+            self.assertLessEqual(max(later), 512 << 10)
+
     def test_sixteen_connections_do_not_wait_for_one_trickling_range(self):
         # One admitted connection takes about two seconds for a piece.
         # Further data arriving every 20 ms keeps its inactivity clock fresh.

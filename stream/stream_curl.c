@@ -7199,7 +7199,10 @@ static void fill_dynamic(struct priv *p)
             int64_t rtt = MP_TIME_MS_TO_NS(MPMAX(1, shortest_rtt_ms(p)));
             fresh = scheduled + 1 == p->selected_requests && open_spare(p, now);
             uint64_t flight = next_flight(p, now, rtt, 1, NULL, NULL);
-            bytes = MPMIN(mp_curl_window_piece(bytes, fresh ? 0 : flight),
+            // How long the film takes to get there, in round trips.
+            double due = (p->next_schedule - p->ordered_pos) * 8.0 / MPMAX(1, p->ctx->media_bitrate) +
+                         p->ctx->buffer_seconds;
+            bytes = MPMIN(mp_curl_window_piece(bytes, fresh ? 0 : flight, due / MP_TIME_NS_TO_S(rtt)),
                           (uint64_t)p->opts->max_request_size);
         }
         bool restart = p->restart_end && !p->retry.pending && !p->control_phase &&

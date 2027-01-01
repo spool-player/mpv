@@ -561,12 +561,15 @@ static void a_race_goes_to_a_connection_that_has_shown_more(void)
 
 static void a_piece_fits_the_window_of_its_connection(void)
 {
-    assert(mp_curl_window_piece(2 * MIB, 0) == MIB / 4);
-    assert(mp_curl_window_piece(2 * MIB, 14600) == MIB / 4);
-    assert(mp_curl_window_piece(2 * MIB, 128 * 1024) == 896 * 1024);
-    assert(mp_curl_window_piece(2 * MIB, 512 * 1024) == 2 * MIB);
-    assert(mp_curl_window_piece(2 * MIB, 2 * MIB) == 4 * MIB);
-    assert(mp_curl_window_piece(64 * 1024, 14600) == 64 * 1024);
+    assert(mp_curl_window_piece(2 * MIB, 0, 9) == MIB / 4);
+    assert(mp_curl_window_piece(2 * MIB, 14600, 9) == MIB / 4);
+    assert(mp_curl_window_piece(2 * MIB, 128 * 1024, 9) == 896 * 1024);
+    assert(mp_curl_window_piece(2 * MIB, 512 * 1024, 9) == 2 * MIB);
+    assert(mp_curl_window_piece(2 * MIB, 2 * MIB, 9) == 4 * MIB);
+    assert(mp_curl_window_piece(64 * 1024, 14600, 9) == 64 * 1024);
+    // Close to the front a narrow one must not hold the picture up.
+    assert(mp_curl_window_piece(2 * MIB, 192 * 1024, 0) == 384 * 1024);
+    assert(mp_curl_window_piece(2 * MIB, 192 * 1024, 3) == 576 * 1024);
 }
 
 static void the_count_covers_the_densest_scenes(void)

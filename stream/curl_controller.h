@@ -175,7 +175,7 @@ bool mp_curl_second_way(const struct mp_curl_flight *flight, int64_t now, int64_
                         uint64_t remaining, uint64_t idle);
 bool mp_curl_drain_loser(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
                          uint64_t remaining);
-uint64_t mp_curl_window_piece(uint64_t limit, uint64_t flight);
+uint64_t mp_curl_window_piece(uint64_t limit, uint64_t flight, double rounds);
 int mp_curl_restart_guard_ms(int64_t rtt_us, int64_t before, int64_t after);
 uint64_t mp_curl_restart_bytes(double rate, double wait, double fps,
                                uint64_t decoder, uint64_t room);

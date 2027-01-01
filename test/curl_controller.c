@@ -887,6 +887,48 @@ static int play_on_line(struct mp_curl_controller *c, struct mp_curl_observation
     return o->requests;
 }
 
+static void a_pause_does_not_hold_back_a_refill(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(2);
+    o.max_requests = 16;
+    o.demand_bps = 20000000;
+    o.buffer_seconds = 9;
+    int steps = 0;
+    assert(play_on_line(&c, &o, 1e9, 2000000, 8, &steps) == 2);
+    mp_curl_controller_decide(&c, &o);
+    o.paused = true;
+    for (int n = 0; n < 40; n++) {
+        o.now_ns += SECOND / 4;
+        mp_curl_controller_tick(&c, &o);
+    }
+    // The evening came meanwhile: a quarter of the rate on each connection.
+    o.paused = false;
+    o.buffer_seconds = 6;
+    play_on_line(&c, &o, 1e9, 500000, 3, &steps);
+    assert(steps && o.requests > 2);
+}
+
+static void a_jump_after_a_pause_keeps_its_own_count(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(2);
+    o.max_requests = 16;
+    o.demand_bps = 20000000;
+    o.buffer_seconds = 9;
+    o.capacity = 6000000;
+    assert(mp_curl_controller_decide(&c, &o) == 2);
+    o.paused = true;
+    o.now_ns += SECOND;
+    mp_curl_controller_tick(&c, &o);
+    // The viewer jumps, and the start finds that eight are needed.
+    o.paused = false;
+    o.requests = o.profile.requests = o.profile.connections = 8;
+    o.now_ns += 2 * SECOND;
+    o.capacity = 3000000;
+    assert(mp_curl_controller_decide(&c, &o) >= 8);
+}
+
 static void a_fixed_count_can_still_leave_a_slow_shared_connection(void)
 {
     for (int forced = 0; forced < 2; forced++) {
@@ -1401,6 +1443,8 @@ int main(void)
     a_single_lane_can_report_a_changed_line();
     a_small_device_reuses_one_trial_batch();
     a_tie_against_one_baseline_goes_to_fewer();
+    a_pause_does_not_hold_back_a_refill();
+    a_jump_after_a_pause_keeps_its_own_count();
     a_secondary_stream_does_not_inherit_the_film_demand();
     a_safe_reserve_allows_a_cheaper_count_before_the_cache_is_full();
     a_full_line_gets_its_connections_back();

@@ -588,6 +588,13 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
         c->prefix_progress_ns = o->now_ns;
     }
     c->last_now_ns = o->now_ns;
+    // Play again with the count in use now. A jump may have changed it, and
+    // a line that became slower meanwhile cannot wait for a whole phase.
+    if (c->state == MP_CURL_PAUSED && !o->paused) {
+        c->state = MP_CURL_OBSERVE;
+        c->action = MP_CURL_HOLD;
+        c->target_requests = o->requests;
+    }
     if (c->preferred && (o->underrun || o->demand_bps < c->preferred_demand * .67 ||
                          o->demand_bps > c->preferred_demand * 1.5)) {
         struct mp_curl_count_evidence *e = &c->counts[c->preferred - 1];

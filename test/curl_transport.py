@@ -2443,6 +2443,59 @@ class CurlTransport(unittest.TestCase):
             # One connection is left, and the slow range needs it for 3 s.
             self.assertLess(again[0] - failed[0][1], 6)
 
+    def test_fast_nearby_film_starts_on_one_connection(self):
+        options = {"curl-buffer-size": "4MiB", "curl-parallel-requests": "16"}
+        with Origin(size=16 << 20, latency=.003, etag='"film"', per_lane=30 << 20,
+                    nagle=False, wav=HEAVY_WAV) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            result = player.play(origin.url)
+            self.assertEqual(result["metrics"]["peak-active-requests"], 1)
+            self.assertGreaterEqual(max(b - a for a, b in origin.requests), 256 << 10)
+
+    def test_sixteen_connections_do_not_wait_for_one_trickling_range(self):
+        # One admitted connection takes about two seconds for a piece.
+        # Further data arriving every 20 ms keeps its inactivity clock fresh.
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "curl-parallel-requests": "16", "curl-buffer-size": "8MiB"}
+        with Origin(size=24 << 20, latency=.025, etag='"film"', per_lane=4 << 20,
+                    nagle=False) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            late = []
+            copies = []
+
+            def trickle(handler, start, end):
+                if late:
+                    a, b = late[0]
+                    if a < start < b == end:
+                        copies.append((start, handler.client_address))
+                    return False
+                if start < 8 << 20:
+                    return False
+                late.append((start, end))
+                handler.send_response(206)
+                handler.send_header("ETag", origin.etag)
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                handler.send_header("Content-Length", str(end - start))
+                handler.end_headers()
+                chunk = (end - start + 99) // 100
+                for offset in range(start, end, chunk):
+                    handler.wfile.write(origin.payload[offset:min(offset + chunk, end)])
+                    time.sleep(.02)
+                return True
+
+            origin.range_response = trickle
+            player.configure(1, max_requests=16, fixed_requests=16, http_mode=2, delivery_bitrate=6144000)
+            result = player.play(origin.url, timeout=20)
+            self.assertTrue(late)
+            a, b = late[0]
+            self.assertEqual(len(copies), 1, (late, copies))
+            offset, peer = copies[0]
+            # Judge progress in chunks, not the wall clock. Even a quarter
+            # of the slow body would take several normal replies.
+            self.assertLess(offset - a, (b - a) // 4)
+            self.assertIn(peer, origin.peers[:origin.requests.index((offset, b))])
+            self.assertLessEqual(result["metrics"]["peak-active-requests"], 16)
+
     def test_slow_front_with_an_idle_connection_below_the_server_limit(self):
         # A third socket is refused. Once the other admitted socket has
         # finished later ranges, it can take the missing suffix as well.

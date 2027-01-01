@@ -157,8 +157,8 @@ uint64_t mp_curl_range_for_count(uint64_t size, int before, int lanes,
 struct mp_curl_range_plan {
     uint64_t batch, piece;
 };
-struct mp_curl_range_plan mp_curl_playback_range(double demand, double rtt, double body,
-    int lanes, uint64_t window, uint64_t delivered, uint64_t maximum, uint64_t room);
+struct mp_curl_range_plan mp_curl_playback_range(double demand, double rtt, int lanes,
+                                                uint64_t maximum, uint64_t room);
 // Recent body delivery in two successive round trips on one socket.
 struct mp_curl_flight {
     int64_t start_ns, last_ns;

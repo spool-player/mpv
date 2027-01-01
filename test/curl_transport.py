@@ -4004,6 +4004,29 @@ class CurlTransport(unittest.TestCase):
             finally:
                 player.close()
 
+    def test_a_refreshed_link_soon_gets_its_other_connections(self):
+        with Origin(size=4096) as entry, \
+                Origin(size=32 * 192000, latency=.01, per_lane=512 << 10) as media, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",
+                    "curl-max-request-size": "16MiB", "demuxer-max-bytes": "4MiB",
+                    "http-header-fields": "X-Fixture-Token: secret",
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+            media.payload = media.pcm
+            entry.redirects["/fixture.wav"] = media.url + "?old"
+            asked = []
+
+            def expire(path, start):
+                if path.endswith("?new"):
+                    asked.append(time.monotonic())
+                elif start >= 1 << 20:
+                    entry.redirects["/fixture.wav"] = media.url + "?new"
+                    return 403, None
+
+            media.reject = expire
+            player.play(entry.url, timeout=25)
+            self.assertGreater(len(asked), 1)
+            self.assertLess(asked[1] - asked[0], 2)
+
     def test_home_redirect(self):
         # A local proxy stands in for the public origin. The redirect
         # bypasses it, so curl must check the direct connection again.

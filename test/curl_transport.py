@@ -3968,6 +3968,40 @@ class CurlTransport(unittest.TestCase):
             sizes = [end - start for start, end in origin.requests if start == silent[0]]
             self.assertEqual(sizes, [256 << 10, 256 << 10])
 
+    def test_silent_reuse_while_another_range_waits_to_retry(self):
+        options = {"curl-fixed-requests": 2, "curl-http-mode": "http1",
+                   "demuxer": "rawaudio", "network-timeout": 15, "curl-max-request-size": "128KiB"}
+        for after in (None, 5):
+            with self.subTest(after=after), Origin(size=2 << 20, latency=.02) as origin, \
+                    contextlib.closing(Player(LIBRARY, **options)) as player:
+                # Both connections have served data. Leave the earlier
+                # range silent and refuse the later one, cutting the limit to
+                # one. Its retry must wait for the silent socket to be freed.
+                head = []
+                refused = []
+
+                def fail(path, start):
+                    if start == 512 << 10:
+                        head.append(time.monotonic())
+                        if len(head) == 1:
+                            return 0, None
+                    if start == 640 << 10 and not refused:
+                        refused.append(time.monotonic())
+                        return 509, after
+
+                origin.reject = fail
+                player.play(origin.url, timeout=9)
+                self.assertEqual(len(refused), 1)
+                self.assertEqual(len(head), 2)
+                peers = [peer for (start, _), peer in zip(origin.requests, origin.peers)
+                         if start == 512 << 10]
+                self.assertIn(peers[0], origin.peers[:2])
+                self.assertNotIn(peers[1], origin.peers[:2])
+                self.assertGreaterEqual(head[1] - head[0], 2.9)
+                if after:
+                    self.assertGreaterEqual(head[1] - refused[0], after)
+                self.assertLess(head[1] - head[0], (after or 3) + 2)
+
     def test_a_seek_avoids_the_other_silent_spares(self):
         self.check_silent_seek()
 

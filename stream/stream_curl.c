@@ -5738,7 +5738,7 @@ static void rescue_primary(struct priv *p, int64_t now)
 // prefix verification rules still govern the suffix. Never publish a duplicate.
 static void rescue_stalled_range(struct priv *p, int64_t now)
 {
-    if (p->ctx->playback_paused || !p->dynamic_started || p->retry.pending ||
+    if (p->ctx->playback_paused || !p->dynamic_started || p->retry.resume_ns ||
         p->stream_error || atomic_load(&p->aborted))
         return;
     mp_mutex_lock(&p->mtx);
@@ -5765,7 +5765,10 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
         start_range_transfer(request, head);
         return;
     }
-    if (p->selected_requests < 2 || (film_version(p) == 11 && !request->ref.first_byte_ns))
+    // Replacing a silent socket above needs no extra lane. A waiting
+    // retry may itself need that socket to finish before it can run.
+    if (p->retry.pending || p->selected_requests < 2 ||
+        (film_version(p) == 11 && !request->ref.first_byte_ns))
         return;
     double rates[MP_CURL_MAX_LANES];
     int count = 0;

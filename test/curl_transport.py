@@ -2350,6 +2350,25 @@ class CurlTransport(unittest.TestCase):
                 metrics = player.get("curl-transport-metrics")
                 self.assertGreater(metrics["playback-demand-bits-per-second"], rate / 2)
 
+    def test_a_conversion_ceiling_is_not_a_playback_floor(self):
+        # A server can allow 20 Mbit/s but actually deliver 1.536 Mbit/s.
+        # Only an average of the delivered bytes or a direct file's rate
+        # should survive several seconds of lower measured demand.
+        for facts, expected in (({}, 1536000), ({"direct_file": True}, 20000000),
+                                ({"delivery_size_bytes": 5000000, "delivery_duration_seconds": 10.}, 4000000)):
+            with self.subTest(facts=facts), Origin(size=2 << 20, latency=.005, unknown_size=True) as origin, \
+                    contextlib.closing(Player(LIBRARY, demuxer="rawaudio", **{
+                        "demuxer-rawaudio-rate": "48000", "ao-null-untimed": "no"})) as player:
+                origin.payload = origin.pcm
+                player.configure(1, max_requests=4, delivery_bitrate=20000000, **facts)
+                player.command("loadfile", origin.url)
+                deadline = time.monotonic() + 15
+                while (player.get("time-pos") or 0) < 4:
+                    self.assertLess(time.monotonic(), deadline)
+                    player.lib.mpv_wait_event(player.handle, .05)
+                demand = player.get("curl-transport-metrics")["playback-demand-bits-per-second"]
+                self.assertAlmostEqual(demand, expected, delta=expected * .05)
+
     def test_the_next_file_starts_without_the_rate_of_the_last(self):
         with Origin(size=12 << 20, latency=.01) as first, Origin(size=4 << 20, latency=.5) as second, \
                 contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio", "ao-null-untimed": "no",
@@ -2625,7 +2644,8 @@ class CurlTransport(unittest.TestCase):
                 return False
 
             origin.range_response = trickle
-            player.configure(1, max_requests=16, fixed_requests=16, http_mode=2, delivery_bitrate=150000000.)
+            player.configure(1, max_requests=16, fixed_requests=16, http_mode=2, direct_file=True,
+                             delivery_bitrate=150000000.)
             self.assertGreaterEqual(player.transport_control(
                 {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
             player.play(origin.url, until=observe, timeout=35)
@@ -2662,7 +2682,7 @@ class CurlTransport(unittest.TestCase):
                 return False
 
             origin.range_response = hold
-            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=90000000.)
             self.assertGreaterEqual(player.transport_control(
                 {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
             player.command("loadfile", origin.url)
@@ -2717,7 +2737,7 @@ class CurlTransport(unittest.TestCase):
                 return True
 
             origin.range_response = nearly_done
-            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=90000000.)
             self.assertGreaterEqual(player.transport_control(
                 {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
             player.command("loadfile", origin.url)
@@ -2768,7 +2788,7 @@ class CurlTransport(unittest.TestCase):
                 return False
 
             origin.range_response = late
-            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=90000000.)
             self.assertGreaterEqual(player.transport_control(
                 {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
             player.command("loadfile", origin.url)
@@ -2816,7 +2836,7 @@ class CurlTransport(unittest.TestCase):
                 return False
 
             origin.range_response = cut_short
-            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=90000000.)
             self.assertGreaterEqual(player.transport_control(
                 {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
             player.command("loadfile", origin.url)
@@ -2843,7 +2863,7 @@ class CurlTransport(unittest.TestCase):
                     nagle=False) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
             origin.payload = origin.pcm
             first, last = (seconds * 192000 * 4 - (1 << 20) for seconds in (120, 200))
-            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=90000000.)
             self.assertGreaterEqual(player.transport_control(
                 {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
             player.command("loadfile", origin.url)
@@ -2891,7 +2911,7 @@ class CurlTransport(unittest.TestCase):
                 asked.append(len(origin.requests))
 
             origin.before_body = hold
-            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=90000000.)
             player.command("loadfile", origin.url)
             self.assertTrue(answered.wait(10))
             time.sleep(.5)
@@ -2933,7 +2953,7 @@ class CurlTransport(unittest.TestCase):
                 return False
 
             origin.range_response = hold
-            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=90000000.)
             self.assertGreaterEqual(player.transport_control(
                 {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
             player.command("loadfile", origin.url)
@@ -2975,7 +2995,7 @@ class CurlTransport(unittest.TestCase):
                 return False
 
             origin.range_response = hold
-            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=90000000.)
             self.assertGreaterEqual(player.transport_control(
                 {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
             player.command("loadfile", origin.url)
@@ -3015,7 +3035,7 @@ class CurlTransport(unittest.TestCase):
                 return False
 
             second.range_response = hold
-            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=90000000.)
             self.assertGreaterEqual(player.transport_control(
                 {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
             player.command("loadfile", first.url)
@@ -3047,7 +3067,7 @@ class CurlTransport(unittest.TestCase):
                 contextlib.closing(Player(LIBRARY, **options)) as player:
             origin.payload = origin.pcm
             origin.single_use = True
-            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=90000000.)
             self.assertGreaterEqual(player.transport_control(
                 {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
             player.command("loadfile", origin.url)

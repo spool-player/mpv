@@ -319,7 +319,7 @@ struct curl_ctx {
     int64_t experiment_stream;
     int64_t raw_epoch;
     double worker_cpu, demand_ewma, recent_demand;
-    int64_t cpu_window_ns, demand_window_ns;
+    int64_t cpu_window_ns, demand_started_ns, demand_window_ns;
     bool worker_cpu_available;
     struct mp_curl_playback_state playback_state;
     struct mp_curl_budget budget;
@@ -1968,7 +1968,7 @@ static void forget_playback(struct curl_ctx *ctx)
     ctx->playback_seeking = false;
     ctx->buffer_seconds = 0;
     ctx->state_updates = 0;
-    ctx->demand_window_ns = 0;
+    ctx->demand_started_ns = ctx->demand_window_ns = 0;
     ctx->demand_ewma = ctx->recent_demand = 0;
     ctx->observed_bitrate = ctx->video_bitrate = 0;
     ctx->file_bitrate = 0;
@@ -3977,6 +3977,18 @@ static double declared_demand(const struct mp_curl_control *c)
     return 0;
 }
 
+// A conversion can advertise its ceiling. Only the size and duration
+// of the delivered file tell us what it actually costs on average.
+static double file_average(const struct curl_ctx *ctx)
+{
+    const struct mp_curl_control *c = &ctx->configured;
+    if (c->direct_file && ctx->declared_bitrate > 0)
+        return ctx->declared_bitrate;
+    if (c->delivery_size > 0 && c->delivery_duration > 0)
+        return c->delivery_size * 8.0 / c->delivery_duration;
+    return ctx->file_bitrate;
+}
+
 // Only the host knows when unrelated traffic should invalidate a sample.
 // Another core may be paused with a full ring, or on a different link.
 static void set_background_network(struct curl_ctx *ctx, bool active)
@@ -4001,7 +4013,7 @@ static void set_control(void *arg)
             ctx->rejected_controls++;
         } else {
             ctx->epoch = c->epoch;
-            ctx->demand_window_ns = 0;
+            ctx->demand_started_ns = ctx->demand_window_ns = 0;
             ctx->demand_ewma = ctx->recent_demand = ctx->video_bitrate = 0;
             ctx->budget.desired_extra = 0;
             ctx->configured = *c;
@@ -4079,8 +4091,8 @@ static void apply_playback_state(struct curl_ctx *ctx)
     double observed = MPMAX(0, state.audio_bitrate) + ctx->video_bitrate * speed;
     int64_t now = mp_time_ns();
     if (observed > 0 && isfinite(observed)) {
-        if (!ctx->demand_window_ns) {
-            ctx->demand_window_ns = now;
+        if (!ctx->demand_started_ns) {
+            ctx->demand_started_ns = ctx->demand_window_ns = now;
             ctx->demand_ewma = observed;
         } else {
             ctx->demand_ewma += (1 - exp(-.25 / 5)) * (observed - ctx->demand_ewma);
@@ -4096,7 +4108,9 @@ static void apply_playback_state(struct curl_ctx *ctx)
     // Keyframe intervals measure media time even during a cache pause.
     // Use the first one immediately. A quiet scene must not erase the
     // average demand known from the host or the file header.
-    double average = ctx->declared_bitrate > 0 ? ctx->declared_bitrate : ctx->file_bitrate;
+    double average = file_average(ctx);
+    if (!average && (!ctx->demand_started_ns || now - ctx->demand_started_ns < MP_TIME_S_TO_NS(2)))
+        average = ctx->declared_bitrate;
     ctx->media_bitrate = MPMAX(average * speed, MPMAX(ctx->demand_ewma, ctx->recent_demand));
 }
 
@@ -5542,7 +5556,7 @@ static void size_ranges(struct priv *p)
     const struct mp_curl_budget *b = &ctx->budget;
     uint64_t budget = b->baseline + b->desired_extra;
     double path_rtt_ms = shortest_rtt_ms(p);
-    double demand = MPMAX(ctx->media_bitrate, ctx->declared_bitrate) / 8.0;
+    double demand = MPMAX(ctx->media_bitrate, file_average(ctx)) / 8.0;
     // A seek briefly has neither a socket nor a new reply. Keep the
     // previous loan until we know the path of the new connection.
     if (p->heavy_path && (p->seek_pending || ctx->playback_state.seeking) && path_rtt_ms <= 0)
@@ -5927,7 +5941,7 @@ static void update_adaptation(struct priv *p)
             // QUIC can keep making progress yet miss the playback deadline
             // by a wide margin. Drain once, then try TCP for this stream.
             // A slow path alone is not evidence of a broken origin.
-            double demand = MPMAX(ctx->media_bitrate, ctx->declared_bitrate) / 8;
+            double demand = MPMAX(ctx->media_bitrate, file_average(ctx)) / 8;
             if (ordinary && o.profile.http_version == 30 && !p->http_limit &&
                 ctx->capacity > 0 && ctx->capacity < demand && o.capacity < demand &&
                 !o.paused && !o.seeking && !o.cache_target_reached && o.consumer_progress)
@@ -8833,7 +8847,7 @@ static void use_file_bitrate(struct priv *p)
 {
     struct curl_ctx *ctx = p->ctx;
     if (!p->main_playback || p->nested || ctx->stream_id != p->stream_id ||
-        ctx->declared_bitrate > 0 || !p->file_bitrate)
+        file_average(ctx) > 0 || !p->file_bitrate)
         return;
     ctx->file_bitrate = p->file_bitrate;
     ctx->media_bitrate = MPMAX(ctx->media_bitrate, p->file_bitrate);

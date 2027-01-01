@@ -245,6 +245,24 @@ static void fixed_and_stall(void)
     assert(c.prefix_progress_ns == o.now_ns && c.action == MP_CURL_HOLD);
 }
 
+static void recovery_waits_for_playback(void)
+{
+    struct mp_curl_controller c = { 0 };
+    struct mp_curl_observation o = observation(4);
+    o.buffer_seconds = 0;
+    o.waiting_for_cache = true;
+    mp_curl_controller_decide(&c, &o);
+    assert(!c.experiment);
+    o.waiting_for_cache = false;
+    o.now_ns += SECOND;
+    mp_curl_controller_decide(&c, &o);
+    assert(c.experiment && c.candidate == 2);
+    o.waiting_for_cache = true;
+    o.now_ns += SECOND / 4;
+    mp_curl_controller_tick(&c, &o);
+    assert(!c.experiment && c.target_requests == 4);
+}
+
 static void playback_cost(void)
 {
     // A serial server delivers the same ordered prefix with or without
@@ -1552,6 +1570,7 @@ int main(void)
     trial_size_lasts_only_if_the_candidate_wins();
     constraints_and_invalidations();
     fixed_and_stall();
+    recovery_waits_for_playback();
     playback_cost();
     hysteresis();
     disturbed_exploration_runs_again();

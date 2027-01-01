@@ -5049,6 +5049,8 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
         .buffer_seconds = ctx->buffer_seconds,
         .buffer_valid = ctx->state_updates && isfinite(ctx->playback_state.buffer_seconds) && ctx->playback_state.buffer_seconds >= 0,
         .paused = ctx->playback_paused, .seeking = ctx->playback_seeking,
+        .waiting_for_cache = ctx->state_updates && (!ctx->playback_state.restart_complete ||
+            ctx->playback_state.paused_for_cache || ctx->buffer_seconds < ctx->playback_state.cache_wait_seconds),
         .retrying = p->retry.pending > 0,
         .underrun = ctx->playback_state.underrun, .eof = ctx->playback_state.eof,
         .foreign = ctx->background_network, .explore = p->main_playback && p->opts->explore,

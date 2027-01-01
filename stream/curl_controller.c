@@ -683,9 +683,9 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
             c->stable_since_ns = o->now_ns;
     } else
         c->stable_since_ns = 0;
-    if (c->experiment && o->reader_starved) {
-        // A comparison must not leave the reader waiting for a deadline
-        // with no transfer left to advance the prefix.
+    if (c->experiment && (o->reader_starved || o->waiting_for_cache)) {
+        // Keep a comparison's small ranges out of a cache stop, even
+        // while the prefix is still making some progress.
         retire(c, MP_CURL_REASON_DEMAND);
     } else if (o->paused || o->seeking || o->retrying || o->overlap || o->memory_pressure || o->foreign || o->blocked) {
         retire(c,
@@ -1129,7 +1129,7 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
     if (!saturated && candidate < selected && (o->building_reserve ||
         (independent && (!reserve_full(o) || c->buffer_slope < 0))))
         return selected;
-    if (candidate < c->refill_floor || candidate == selected ||
+    if (o->waiting_for_cache || candidate < c->refill_floor || candidate == selected ||
         rejected(&c->counts[candidate - 1], o))
         return selected;
     // A trial while playback runs drains with the consumer, which is what a

@@ -986,7 +986,11 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         bool accepted = rescue || ((sustainable || reference < c->trial_demand) &&
             (c->candidate_cost < baseline_cost - noise || (fewer && c->candidate_cost <= baseline_cost + noise)));
         int candidate = c->candidate;
-        if (spread > .15 || (c->baseline_comparable && (c->baseline_cost >= 3) != (cost >= 3))) {
+        // Two baselines far apart do not matter to a smaller count that
+        // delivered clearly more than either of them.
+        bool clear = fewer && c->candidate_capacity > 1.15 * fmax(c->baseline_capacity, capacity);
+        accepted |= clear;
+        if (!clear && (spread > .15 || (c->baseline_comparable && (c->baseline_cost >= 3) != (cost >= 3)))) {
             bool starves = starves_consumer(c);
             retire(c, MP_CURL_REASON_INCONCLUSIVE);
             if (starves) {

@@ -1248,6 +1248,33 @@ static void a_downshift_can_continue_after_rejecting_the_larger_counts(void)
     assert(c.experiment && c.candidate == 1);
 }
 
+// The server gets slower with every connection. The first interval still
+// holds bytes that were ordered before it, so its rate comes out too high.
+static void a_clearly_faster_smaller_count_wins_an_uneven_comparison(void)
+{
+    for (int first = 250; first <= 400; first += 50) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(4);
+        o.demand_bps = 48000000;
+        o.buffer_seconds = 0;
+        o.underrun = true;
+        o.capacity = o.received_per_second = 250 * 1024;
+        o.profile.range_bytes = 64 * 1024; // as large as those of the trial
+        for (int n = 0; n < 8 && !c.experiment; n++) {
+            o.now_ns += 2 * SECOND;
+            mp_curl_controller_decide(&c, &o);
+        }
+        assert(c.experiment);
+        assert(c.trial_range_bytes == o.profile.range_bytes && c.candidate == 2);
+        const int rates[] = {first, 480, 250};
+        for (int n = 0; n < 3; n++) {
+            complete(&c, &o, rates[n] * 1024);
+            o.buffer_seconds = 0;
+        }
+        assert(!c.experiment && c.target_requests == 2);
+    }
+}
+
 static void a_refill_that_helps_is_kept(void)
 {
     // Sixteen are not enough either, yet they deliver four times as much.
@@ -1500,6 +1527,7 @@ int main(void)
     a_safe_reserve_allows_a_cheaper_count_before_the_cache_is_full();
     a_full_line_gets_its_connections_back();
     a_line_that_suffers_from_more_connections_is_left_alone();
+    a_clearly_faster_smaller_count_wins_an_uneven_comparison();
     a_refill_that_helps_is_kept();
     a_refill_does_not_need_another_copy_of_the_old_batch();
     a_restored_count_can_refill_before_the_next_trial();

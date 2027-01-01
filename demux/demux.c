@@ -2756,9 +2756,14 @@ static void execute_seek(struct demux_internal *in)
     if (in->recorder)
         mp_recorder_mark_discontinuity(in->recorder);
 
-    if (in->distant) {
+    // One jump can take several seeks, e.g. to an index and to the place.
+    struct stream *stream = in->d_thread->stream;
+    if (stream)
+        stream_control(stream, STREAM_CTRL_JUMP, NULL);
+    if (stream && stream->distant) {
         // The new place needs its first pieces all at once. Do not wait for
         // its packets to push out the old ones.
+        in->distant = true;
         prune_old_packets(in);
         uint64_t fw_bytes = 0;
         for (int n = 0; n < in->num_streams; n++)
@@ -2769,10 +2774,6 @@ static void execute_seek(struct demux_internal *in)
     mp_mutex_unlock(&in->lock);
 
     MP_VERBOSE(in, "execute seek (to %f flags %d)\n", pts, flags);
-
-    // One jump can take several seeks, e.g. to an index and to the place.
-    if (in->d_thread->stream)
-        stream_control(in->d_thread->stream, STREAM_CTRL_JUMP, NULL);
 
     if (in->d_thread->desc->seek)
         in->d_thread->desc->seek(in->d_thread, pts, flags);

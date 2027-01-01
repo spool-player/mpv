@@ -6528,9 +6528,9 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
     // The refusals of one batch arrive one by one. Meanwhile an admitted
     // request can finish, and the last refusal finds nobody else at work.
     bool burst = p->retry.peer_served && !*attempts && ref->started_ns <= p->retry.refusal_ns &&
-                 (status == 429 || status == 503);
+                 (status == 429 || status == 503 || status == 509);
     bool extra = range && ((p->selected_requests > 1 && (served || p->learning_active)) || burst) &&
-                 (status == 403 || status == 429 || status == 503 || closed);
+                 (status == 403 || status == 429 || status == 503 || status == 509 || closed);
     if (p->retry.refusal_ns && *attempts && !served && (!status || status >= 500)) {
         p->retry.outage = true;
         p->retry.peer_served = false;
@@ -6550,7 +6550,7 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
         limit_lanes(p, MPMIN(p->learning_active, p->selected_requests - 1), now);
         p->retry.refusal_ns = now;
         p->retry.peer_served |= served && !closed;
-        p->retry.limited |= status == 403 || status == 429;
+        p->retry.limited |= status == 403 || status == 429 || status == 509;
     }
     // On a one-request server the first GET after cancellation can race
     // the old socket closing. Back off once before treating it as a refusal
@@ -6576,6 +6576,17 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
             if (!p->probed && !p->nested && (status == 404 || status == 410))
                 atomic_store(&p->global->http_missing, true);
             MP_ERR(p, "HTTP %ld, access denied\n", status);
+            request_failed(p, MPV_ERROR_LOADING_FAILED);
+        }
+        return true;
+    }
+    // Some file hosts answer 509 to too many connections, and also once
+    // the traffic of an account is used up. Then a single one gets it too.
+    if (status == 509 && !extra && *attempts >= p->opts->max_retries) {
+        if (range && p->selected_requests > 1) {
+            p->deferred = fallback_dynamic;
+        } else {
+            MP_ERR(p, "HTTP 509, bandwidth limit exceeded\n");
             request_failed(p, MPV_ERROR_LOADING_FAILED);
         }
         return true;

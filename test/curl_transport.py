@@ -1184,21 +1184,44 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(result["metrics"]["selected-requests"], 1)
 
     def test_rate_limit_keeps_two_lanes(self):
-        with Origin(size=4 << 20, latency=.02, per_lane=4 << 20) as origin:
-            refused = []
+        for status in (429, 509):
+            with self.subTest(status=status), \
+                    Origin(size=4 << 20, latency=.02, per_lane=4 << 20) as origin:
+                refused = []
 
-            def reject(path, start):
-                # A reply counts until its handler has returned.
-                if not origin.admission.wait_for(lambda: origin.active < 2, timeout=.005):
-                    refused.append(start)
-                    return 429, None
+                def reject(path, start):
+                    # A reply counts until its handler has returned.
+                    if not origin.admission.wait_for(lambda: origin.active < 2, timeout=.005):
+                        refused.append(start)
+                        return status, None
 
-            origin.reject = reject
-            with contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4"})) as player:
-                metrics = player.play(origin.url, timeout=12)["metrics"]
-            self.assertTrue(refused)
-            self.assertEqual(metrics["selected-requests"], 2)
-            self.assertGreaterEqual(metrics["consumer-delivered-bytes"], len(origin.payload))
+                origin.reject = reject
+                with contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4"})) as player:
+                    metrics = player.play(origin.url, timeout=12)["metrics"]
+                self.assertTrue(refused)
+                self.assertEqual(metrics["selected-requests"], 2)
+                self.assertGreaterEqual(metrics["consumer-delivered-bytes"], len(origin.payload))
+
+    def test_used_up_traffic_ends_the_film(self):
+        for requests in (1, 4):
+            with self.subTest(requests=requests), \
+                    Origin(size=16 << 20, latency=.02, per_lane=4 << 20) as origin, \
+                    contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": str(requests),
+                        "ao-null-untimed": "no", "demuxer": "rawaudio",
+                        "demuxer-rawaudio-rate": "48000"})) as player:
+                origin.payload = origin.pcm
+                refused = []
+
+                def reject(path, start):
+                    if start >= 4 << 20:
+                        refused.append(time.monotonic())
+                        return 509, None
+
+                origin.reject = reject
+                # No more tries although there are seconds left to play.
+                with self.assertRaisesRegex(AssertionError, "error=-13"):
+                    player.play(origin.url, timeout=45)
+                self.assertLess(refused[-1] - refused[0], 18)
 
     def test_a_long_outage_does_not_end_parallel_requests(self):
         self.outlast_outage(4)

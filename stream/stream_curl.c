@@ -364,6 +364,7 @@ struct curl_ctx {
     int64_t lane_capacity[MP_CURL_MAX_LANES];
     int64_t lane_samples[MP_CURL_MAX_LANES];
     int64_t next_stream_id;
+    int spare_seconds;          // of the stream opened last
     int64_t stream_id;
     int selected_requests;
     double ttfb_ms;
@@ -1761,6 +1762,7 @@ static void add_stream(void *arg)
     }
     p->epoch = ctx->epoch ? ctx->epoch : ++ctx->raw_epoch;
     p->stream_id = ++ctx->next_stream_id;
+    ctx->spare_seconds = p->opts->spare_seconds;
     p->metric_next = ctx->streams;
     ctx->streams = p;
     p->metric_linked = true;
@@ -2554,8 +2556,7 @@ static void close_idle_connections(struct curl_ctx *ctx, int64_t now)
     }
     if (!ctx->idle_since_ns)
         ctx->idle_since_ns = now;
-    int age = ctx->streams ? ctx->streams->opts->spare_seconds : 0;
-    if (now - ctx->idle_since_ns < MP_TIME_S_TO_NS(age > 0 ? age : 120))
+    if (now - ctx->idle_since_ns < MP_TIME_S_TO_NS(ctx->spare_seconds > 0 ? ctx->spare_seconds : 120))
         return;
     ctx->idle_since_ns = INT64_MAX;
     curl_multi_setopt(ctx->multi, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
@@ -4803,13 +4804,14 @@ static void size_ranges(struct priv *p)
     // Rebalance future ranges only. In-flight ranges keep their offsets.
     // While the first count is still being found no batch has covered
     // anything, and a near path would keep the small ranges for good.
-    if (!p->startup && p->segment_lanes && p->segment_lanes != lanes) {
+    if (p->segment_lanes && p->segment_lanes != lanes) {
         uint64_t share = mp_curl_range_share(p->segment_size, p->segment_lanes, lanes);
         uint64_t room = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
         uint64_t limit = MPMIN(p->opts->max_request_size, MPMAX(64 << 10, room / (2 * lanes)));
         p->segment_size = MPMIN(share, limit);
     }
-    p->segment_lanes = lanes;
+    // Startup can raise the count and end in the same step.
+    p->segment_lanes = p->startup ? 0 : lanes;
     // Only the requests actually starting share the ring. A ceiling of
     // eight must not cut a single active lane down to 64 KiB.
     // A refused batch leaves the surviving connections with a larger
@@ -6171,6 +6173,7 @@ static void refresh_link(struct priv *p)
     if (p->requests_before_refusal) {
         p->dynamic_supported = true;
         p->lane_limit = p->opts->parallel_requests;
+        p->recover_lane_ns = 0;
         p->selected_requests = MPMIN(p->requests_before_refusal, p->lane_limit);
         p->requests_before_refusal = 0;
         if (p->ctx->stream_id == p->stream_id)

@@ -543,6 +543,7 @@ struct priv {
     bool refreshing;
     char *redirect; // a cross-origin Location the opening request stopped at
     int redirects;
+    bool plain_target, target_reused, single_use;
 
     // Stream parameters
     bool seekable;
@@ -4064,6 +4065,7 @@ static size_t dynamic_write_callback(char *ptr, size_t size, size_t nmemb,
         return CURL_WRITEFUNC_ERROR;
     }
     int64_t now = record_received_bytes(&request->ref, bytes);
+    p->target_reused = true;
 
     // A retry without a strong validator re-reads bytes the consumer may
     // already have taken; they must be identical, or the file changed.
@@ -4173,8 +4175,8 @@ static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
         curl_url_get(u, CURLUPART_URL, &resolved, 0);
     curl_url_cleanup(u);
     talloc_free(location);
-    // Plain requests can follow redirects afresh on every range (including
-    // single-use links). Still validate each Location before curl follows it.
+    // Resolve a plain link once, through the same target change used for
+    // stripped requests. Leave cookies and URL credentials to curl.
     const struct mp_network_opts *net = p->net_opts;
     bool sensitive = (net->referrer && net->referrer[0]) ||
                      (net->http_header_fields && net->http_header_fields[0]) ||
@@ -4185,8 +4187,15 @@ static char *cross_origin_location(struct priv *p, CURL *c, struct bstr line)
     // After the first origin change, the active request already has
     // only playback headers. Still resolve the final origin while opening.
     bool stripped = p->redirects && p->probed && !p->refreshing;
-    if (!known || (sensitive && !stripped && strcmp(origin, p->origin) != 0))
+    const char *authority = strstr(p->s->url, "://");
+    const char *end = authority ? strpbrk(authority + 3, "/?#@") : NULL;
+    bool plain = !sensitive && !net->cookies_enabled && (!end || *end != '@') &&
+                 !p->single_use && c == p->curl && (!p->probed || p->refreshing);
+    if (!known || plain || (sensitive && !stripped && strcmp(origin, p->origin) != 0)) {
         target = talloc_strdup(NULL, known ? resolved : "");
+        if (plain)
+            p->plain_target = true;
+    }
     curl_free(resolved);
     return target;
 }
@@ -4201,9 +4210,10 @@ static bool set_request_target(struct priv *p, char *target, bool original)
         MP_ERR(p, "Redirect requires an HTTP(S) URL without userinfo\n");
         return false;
     }
-    if (original)
+    if (original) {
         p->redirects = 0;
-    else if (++p->redirects > p->opts->max_redirects) {
+        p->plain_target = p->target_reused = false;
+    } else if (++p->redirects > p->opts->max_redirects) {
         MP_ERR(p, "Too many redirects\n");
         return false;
     }
@@ -4578,6 +4588,8 @@ static void validate_http_response(struct priv *p, struct bstr line)
     }
     p->cancelled_peer = false;
     p->response_ok = valid;
+    if (valid && !p->refreshing)
+        p->target_reused = true;
     if (valid && resp == 206 && p->dynamic_supported && !p->dynamic_started) {
         // A seek request can be capped below its requested end. Schedule
         // later ranges only after learning the actual primary reply end;
@@ -6781,6 +6793,18 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
     bool overlap = !range && p->cancelled_peer && expired_link(status);
     if (overlap)
         p->cancelled_peer = false;
+    // A busy peer can refuse just the extra connection. Only a request
+    // alone can show that the redirect was spent on the opening GET.
+    if (p->plain_target && p->probed && !p->refreshing && !p->target_reused &&
+        !overlap && !extra && !p->learning_active &&
+        (expired_link(status) || (!status && is_recoverable_error(code) && *attempts)))
+    {
+        p->single_use = true;
+        if (range)
+            p->requests_before_refusal = MPMAX(p->recover_requests, p->selected_requests);
+        p->deferred = refresh_link;
+        return true;
+    }
     if (expired_link(status) && !overlap && !extra) {
         // Some origins refuse concurrent requests even with a valid link.
         // Only the subsequent single request can establish expiry.

@@ -3816,6 +3816,67 @@ class CurlTransport(unittest.TestCase):
                         self.assertEqual(headers.get("Accept"), "audio/aac")
                         self.assertEqual(headers.get("Accept-Language"), "en")
 
+    def test_plain_redirect_is_resolved_once_per_target(self):
+        for status in (401, 403, 404, 410):
+            with self.subTest(status=status), Origin(size=4096) as entry, \
+                    Origin(size=16 * 192000, latency=.01, per_lane=4 << 20, etag='"film"') as media, \
+                    contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                        "curl-fixed-requests": 2, "demuxer-rawaudio-rate": 48000})) as player:
+                media.payload = media.pcm
+                entry.redirects["/fixture.wav"] = media.url + "?old"
+
+                def expire(path, start):
+                    if start >= 1 << 20 and path.endswith("?old"):
+                        entry.redirects["/fixture.wav"] = media.url + "?new"
+                        return status, None
+
+                media.reject = expire
+                player.play(entry.url, timeout=10)
+                self.assertGreater(len(media.requests), 8)
+                self.assertEqual(len(entry.tokens), 2)
+
+    def test_plain_redirect_keeps_the_serving_lanes_on_403(self):
+        with Origin(size=4096) as entry, \
+                Origin(size=4 << 20, etag='"film"', connection_limit=2, excess=403) as media, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                    "curl-fixed-requests": 4, "curl-http-mode": "http1"})) as player:
+            entry.redirects["/fixture.wav"] = media.url + "?token"
+            result = player.play(entry.url, timeout=12)
+            self.assertTrue(media.limited.is_set())
+            self.assertEqual(result["metrics"]["selected-requests"], 2)
+            self.assertEqual(len(entry.tokens), 1)
+
+    def test_single_use_redirect_goes_back_for_each_range(self):
+        for count in (1, 4):
+            with self.subTest(count=count), Origin(size=4096) as entry, \
+                    Origin(size=2 << 20, etag='"film"') as media, \
+                    contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                        "curl-fixed-requests": count, "curl-parallel-requests": count})) as player:
+                # Every GET on the redirector mints its own link, including
+                # several that arrive together before the media server replies.
+                links = (media.url + f"?{n}" for n in range(1000))
+
+                class Tickets:
+                    def get(self, path):
+                        return next(links)
+
+                entry.redirects = Tickets()
+                used = set()
+                refused = []
+
+                def spend(path, start):
+                    if path in used:
+                        refused.append(path)
+                        return 403, None
+                    used.add(path)
+
+                media.reject = spend
+                result = player.play(entry.url, timeout=10)
+                self.assertGreater(len(used), 5)
+                self.assertEqual(set(refused), {"/fixture.wav?0"})
+                self.assertEqual(len(entry.tokens), len(used))
+                self.assertEqual(result["metrics"]["selected-requests"], count)
+
     def test_expired_redirect_refreshes_without_credentials(self):
         for status in (401, 403, 404, 410):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as directory, \

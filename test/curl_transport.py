@@ -2199,6 +2199,31 @@ class CurlTransport(unittest.TestCase):
             self.assertGreaterEqual(max(connections), 2)
             self.assertLessEqual(max(connections), 4)
 
+    def test_a_connection_keeps_its_protocol_between_requests(self):
+        # Read without a break, so that some readings come after a request is
+        # queued and before curl has given it a connection.
+        with Origin(size=8 << 20, latency=.01, per_lane=8 << 20, etag='"v1"') as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4"})) as player:
+            known, forgotten, ended = set(), set(), threading.Event()
+
+            def read():
+                while not ended.is_set():
+                    for row in (player.get("curl-transport-metrics") or {}).get("connections", ()):
+                        if row["http-version"]:
+                            known.add(row["connection-id"])
+                        elif row["connection-id"] in known:
+                            forgotten.add(row["connection-id"])
+
+            reader = threading.Thread(target=read)
+            reader.start()
+            try:
+                player.play(origin.url, timeout=20)
+            finally:
+                ended.set()
+                reader.join()
+            self.assertTrue(known)
+            self.assertFalse(forgotten)
+
     def test_no_validator_withholds_incomplete_range(self):
         # An exact 206 alone cannot authorize exposing a retriable prefix.
         # Later completed ranges must not make this incomplete leading one

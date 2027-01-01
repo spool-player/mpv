@@ -54,6 +54,7 @@ static void still_picture(starfish_ctx *ctx) {
             feed(ctx, i / 25.0);
         starfish_video_frame frame;
         mp_require(wait_for([&] { return SDK::feeds == target + 1; }));
+        mp_require(SDK::pauses == pass);
         mp_require(!starfish_ctx_pop_video_frame(ctx, &frame));
         starfish_ctx_show_preroll(ctx);
         mp_require(wait_for([&] { return starfish_ctx_pop_video_frame(ctx, &frame); }));
@@ -70,6 +71,8 @@ static void still_picture(starfish_ctx *ctx) {
         mp_require(SDK::plays == pass && SDK::displayed == target);
         starfish_ctx_set_preroll(ctx, false);
         mp_require(wait_for([&] { return SDK::plays == pass + 1 && SDK::displayed > target; }));
+        if (pass)
+            mp_require(SDK::first_resumed == target + 1);
         mp_require(starfish_ctx_take_dropped_frames(ctx) == 0);
     }
 }
@@ -381,6 +384,23 @@ int main(int argc, char **argv) {
         mp_require(wait_for([] { return SDK::plays == 1; }));
         mp_require(starfish_ctx_pause(ctx));
         mp_require(wait_for([&] { return starfish_ctx_is_failed(ctx); }));
+    } else if (test == "seek-pause-error") {
+        SDK::fail_pause = true;
+        feed(ctx, 0);
+        mp_require(wait_for([] { return SDK::plays == 1; }));
+        starfish_ctx_set_preroll(ctx, true);
+        mp_require(starfish_ctx_flush(ctx, 20));
+        // A refused Pause must rebuild at the seek target. Never feed
+        // the old, still-running pipeline or lose the preroll hold.
+        mp_require(wait_for([] { return SDK::unloads == 1; }));
+        mp_require(wait_for([&] {
+            return starfish_ctx_feed_video(ctx, "v", 1, 20, true) == STARFISH_FEED_OK;
+        }));
+        double target;
+        mp_require(wait_for([&] { return starfish_ctx_get_preroll(ctx, &target); }));
+        mp_require(target == 20 && SDK::loads == 2 && SDK::plays == 1);
+        starfish_ctx_set_preroll(ctx, false);
+        mp_require(wait_for([] { return SDK::plays == 2; }));
     } else if (test == "late-eos") {
         feed(ctx, 0);
         mp_require(wait_for([] { return SDK::plays == 1; }));

@@ -93,7 +93,7 @@ struct StarfishMediaAPIs {
     bool flush() {
         if (finite) {
             feeds = deadline_frame = 0;
-            running = false;
+            // Flush discards packets. Only Pause stops a playing pipeline.
             low = false;
         }
         speed = 1000;

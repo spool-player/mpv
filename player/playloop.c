@@ -929,7 +929,9 @@ static void handle_update_cache(struct MPContext *mpctx)
                 reserve = MPMAX(0, s.ts_info.end - pts);
             if (!mpctx->starfish_preroll_wait)
                 mpctx->starfish_delivery.count = 0;
-            if (mpctx->starfish_preroll_wait || reserve < target)
+            // A seek can already have the normal minimum on its first
+            // check, but still need two seconds behind a missing range.
+            if (mpctx->starfish_preroll_wait || reserve < MPMAX(target, 2 * opts->playback_speed))
                 target = starfish_wait_target(mpctx, now, reserve);
             if (reserve >= target || s.idle || s.eof || s.ts_info.end == MP_NOPTS_VALUE) {
                 struct starfish_delivery *d = &mpctx->starfish_delivery;

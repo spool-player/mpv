@@ -1171,6 +1171,63 @@ class CurlTransport(unittest.TestCase):
             self.assertIsNotNone(origin.pause_window)
             self.assertGreater(len(set(ahead)), 4)
 
+    def test_a_late_reply_on_a_used_connection_has_a_second_way(self):
+        # The first response after the barrier is missing its headers.
+        # Other connections have already served the same representation.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "curl-max-request-size": "64KiB", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "192000"}
+        with Origin(size=8 << 20, latency=.01, per_lane=4 << 20, etag='"v1"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            missing = None
+            rescued = []
+
+            def hold(path, start):
+                nonlocal missing
+                if start >= 3 << 20 and missing is None:
+                    missing = start
+                    origin.admission.wait_for(lambda: rescued, timeout=4)
+                elif start == missing:
+                    rescued.append(start)
+                    origin.admission.notify_all()
+
+            origin.reject = hold
+            player.configure(1, max_requests=4, fixed_requests=4, http_mode=2,
+                             delivery_bitrate=6144000)
+            metrics = player.play(origin.url, timeout=12)["metrics"]
+            self.assertEqual(rescued, [missing])
+            self.assertEqual(metrics["retry-attempts"], 0)
+            self.assertEqual(metrics["competing-requests"], 1)
+
+    def test_buffered_ranges_use_memory_instead_of_request_slots(self):
+        # No validator, so the reader must wait for the original. Over
+        # forty small replies fit comfortably inside the 8 MiB budget.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "curl-max-request-size": "64KiB", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "192000"}
+        with Origin(size=9 << 20, latency=.01, per_lane=4 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            missing = None
+            ahead = set()
+            reached = []
+
+            def hold(path, start):
+                nonlocal missing
+                if start >= 3 << 20 and missing is None:
+                    missing = start
+                    reached.append(origin.admission.wait_for(lambda: len(ahead) >= 40, timeout=4))
+                elif missing is not None and start > missing:
+                    ahead.add(start)
+                    origin.admission.notify_all()
+
+            origin.reject = hold
+            result = player.play(origin.url, timeout=12)
+            self.assertEqual(reached, [True])
+            self.assertLessEqual(max(m["allocated-raw-bytes"] for _, m in result["samples"]), 8 << 20)
+            self.assertEqual(result["metrics"]["competing-requests"], 0)
+
     def test_opening_refills_after_the_first_range(self):
         # A late tail must not idle the lanes that delivered the head.
         self.assertGreater(len(self.opening_requests_during_pause(384 << 10)), 4)

@@ -424,7 +424,7 @@ struct preconnect {
     bool inherited; // a stream rode it while its own reply was still due
 };
 
-#define MP_CURL_MAX_RANGES 32
+#define MP_CURL_INITIAL_RANGES 32
 
 // One server, one backoff. Keep the deadline until all rejected requests
 // have delivered new bytes, even if other lanes are still succeeding.
@@ -5110,7 +5110,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     // unanswered requests to release_queued_connections and curl's
     // transfer timeout. Reissuing on another new socket loses the
     // evidence that other ranges finished while this one was waiting.
-    if (p->primary_ref.http_version == 11 && !request->ref.first_byte_ns)
+    if ((p->primary_ref.http_version == 11 || p->auto_prefer_h1) && !request->ref.first_byte_ns)
         return;
     double rates[MP_CURL_MAX_LANES];
     int count = 0;
@@ -5177,6 +5177,33 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
         downgrade_http(p, &request->ref, CURLE_OPERATION_TIMEDOUT);
     p->ctx->retry_attempts++;
     start_range_transfer(request, head);
+}
+
+// A blocked reader can leave many finished small ranges behind the
+// missing one. Grow the descriptor ring under the same lock as the
+// reader. Only the curl thread holds pointers then, unless copying.
+static void grow_ranges(struct priv *p)
+{
+    int count = p->num_ranges;
+    if (p->copying || count >= 4096 || p->ordered_pos != p->queue_pos ||
+        mp_curl_budget_raw_available(&p->ctx->budget) <= MPMIN(1 << 20, p->ctx->budget.baseline / 4))
+        return;
+    struct range_desc *ranges = talloc_zero_array(NULL, struct range_desc, 2 * count);
+    if (!ranges)
+        return;
+    for (int n = 0; n < count; n++)
+        ranges[n] = p->ranges[(p->range_head + n) % count];
+    for (int n = 0; n < p->num_requests; n++) {
+        struct dynamic_request *request = &p->requests[n];
+        if (request->range) {
+            int index = request->range - p->ranges;
+            request->range = &ranges[(index + count - p->range_head) % count];
+        }
+    }
+    talloc_free(p->ranges);
+    p->ranges = ranges;
+    p->range_head = 0;
+    p->num_ranges = 2 * count;
 }
 
 // Queue the next range at next_schedule, or return NULL when every queue
@@ -5397,6 +5424,47 @@ static bool wait_for_reuse(struct priv *p, int scheduled, int64_t now)
     return ordered >= age * demand;
 }
 
+// A fresh connection may still be waiting for admission. Before the
+// headers arrive, require a previous reply on this very connection.
+static bool serving_http1(struct curl_handle_ref *ref)
+{
+    if (ref->first_byte_ns)
+        return ref->http_version == 11;
+    identify_connection(ref);
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        struct curl_socket_info *s = &ref->p->ctx->sockets[n];
+        if (s->fd != CURL_SOCKET_BAD && s->connection_id && s->connection_id == ref->connection_id &&
+            s->http_version == 11 && s->body_bytes && !elsewhere(ref->p, s))
+            return true;
+    }
+    return false;
+}
+
+// Give the first free lane to a missing validated prefix once other
+// replies have beaten it by a normal response time. Keep the original
+// alive so a wrong prediction never discards work.
+static bool rescue_head(struct priv *p, struct dynamic_request *spare,
+                        struct range_desc *head, int64_t now)
+{
+    struct dynamic_request *r = head->request;
+    if (!r || !r->ref.pool || r->ref.blocked || p->ctx->playback_paused ||
+        p->ctx->background_network || p->lane_limit < p->opts->parallel_requests ||
+        p->served_ranges - r->served_at_start < MPMIN(2, p->selected_requests - 1))
+        return false;
+    double response = shorter(p->least_ttfb_ms, p->least_ttfb_before_ms);
+    double wait = MPMAX(1, MPMAX(shortest_rtt_ms(p), response));
+    if (now - r->ref.last_progress_ns < MP_TIME_MS_TO_NS(wait) || !serving_http1(&r->ref))
+        return false;
+    spare->ref.fresh_connection = false;
+    if (!start_range_transfer(spare, head))
+        return false;
+    head->rescued = true;
+    p->phase_invalid = true;
+    p->last_reason = MP_CURL_REASON_HOL;
+    p->ctx->competing_requests++;
+    return true;
+}
+
 static bool rescue_restart(struct priv *p, struct dynamic_request *spare, int64_t now)
 {
     if (p->restart_rescued || !p->etag || p->retry.pending ||
@@ -5586,10 +5654,12 @@ static void fill_dynamic(struct priv *p)
     // refill a whole batch. Trickling one range per consumed range would
     // measure one transfer while reporting the selected count.
     mp_mutex_lock(&p->mtx);
+    if (!p->retry.pending && p->num_ranges - p->range_count < p->selected_requests - scheduled)
+        grow_ranges(p);
     int room = p->num_ranges - p->range_count;
     uint64_t unread = p->ordered_pos - p->queue_pos;
     bool wait_for_head = false;
-    bool reserve_lane = false;
+    struct range_desc *late = NULL;
     if (scheduled && !p->retry.pending && !p->control_phase) {
         // The probe is the first lane of the opening batch. Protect the
         // first missing range, then let free lanes build the reserve
@@ -5601,13 +5671,12 @@ static void fill_dynamic(struct priv *p)
                         p->ordered_pos - p->primary_end < MPMIN(batch, p->segment_size);
         // Only one lane can race a missing suffix. Keep the rest
         // serving the film while the reader waits behind a gap.
-        if (!unread && p->range_count &&
-            p->next_schedule - p->ordered_pos >= p->segment_size * p->selected_requests &&
-            stream_reorder(p) > 0)
+        if (!unread && p->etag && p->range_count && stream_reorder(p) > 0 &&
+            (p->primary_ref.http_version == 11 || p->auto_prefer_h1))
         {
             struct range_desc *head = &p->ranges[p->range_head];
-            reserve_lane = p->etag && !head->rescued && !head->challenger &&
-                           p->ctx->buffer_seconds < 2;
+            if (!head->complete && !head->rescued && !head->challenger)
+                late = head;
         }
     }
     mp_mutex_unlock(&p->mtx);
@@ -5625,11 +5694,17 @@ static void fill_dynamic(struct priv *p)
         struct dynamic_request *request = &p->requests[n];
         if ((p->primary_ref.pool && n == 0) || request->ref.pool)
             continue;
-        if (p->restart_end && rescue_restart(p, request, now)) {
+        if (late && rescue_head(p, request, late, now)) {
+            late = NULL;
             scheduled++;
             continue;
         }
-        if (wait_for_head || (reserve_lane && scheduled + 1 == p->selected_requests))
+        if (p->restart_end && rescue_restart(p, request, now)) {
+            late = NULL;
+            scheduled++;
+            continue;
+        }
+        if (wait_for_head || (late && scheduled + 1 == p->selected_requests))
             break;
         if (p->restart_end && wait_for_reuse(p, scheduled, now))
             break;
@@ -5906,7 +5981,7 @@ static void start_dynamic(struct priv *p)
         p->dynamic_supported = false;
         return;
     }
-    int ranges = MP_CURL_MAX_RANGES;
+    int ranges = MP_CURL_INITIAL_RANGES;
     uint64_t limit = dynamic_limit(p);
     p->primary_end = MPMIN(p->primary_end, limit);
     p->next_schedule = p->primary_end;

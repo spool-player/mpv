@@ -1330,6 +1330,40 @@ class CurlTransport(unittest.TestCase):
             result = player.play(origin.url, loaded=lose_network, timeout=30)
             self.assertEqual(result["metrics"]["selected-requests"], requests)
 
+    def test_an_outage_during_the_opening_does_not_end_the_film(self):
+        # Two requests lose the line in the middle of their first ranges.
+        # While they fail together the other one never counts as gone.
+        with Origin(size=4 << 20, latency=.02, per_lane=0, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **{
+                    "curl-fixed-requests": "2", "curl-http-mode": "http1",
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+            origin.payload = origin.pcm
+            halfway, lost = threading.Semaphore(0), threading.Event()
+
+            def stop_halfway(handler, start, end):
+                if lost.is_set():
+                    return False
+                handler.send_response(206)
+                handler.send_header("ETag", origin.etag)
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                handler.send_header("Content-Length", str(end - start))
+                handler.end_headers()
+                handler.wfile.write(origin.payload[start:(start + end) // 2])
+                halfway.release()
+                handler.close_connection = lost.wait(10)
+                return True
+
+            def lose_network(player):
+                for _ in range(2):
+                    self.assertTrue(halfway.acquire(timeout=5))
+                with origin.offline():
+                    lost.set()
+                    time.sleep(9)
+
+            origin.range_response = stop_halfway
+            result = player.play(origin.url, loaded=lose_network, timeout=30)
+            self.assertEqual(result["metrics"]["selected-requests"], 2)
+
     def test_two_outages_in_a_row_are_no_connection_limit(self):
         options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
@@ -2442,6 +2476,31 @@ class CurlTransport(unittest.TestCase):
             connections = [sample["physical-connections"] for _, sample in result["samples"]]
             self.assertGreaterEqual(max(connections), 2)
             self.assertLessEqual(max(connections), 4)
+
+    def test_a_connection_keeps_its_protocol_between_requests(self):
+        # Read without a break, so that some readings come after a request is
+        # queued and before curl has given it a connection.
+        with Origin(size=8 << 20, latency=.01, per_lane=8 << 20, etag='"v1"') as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4"})) as player:
+            known, forgotten, ended = set(), set(), threading.Event()
+
+            def read():
+                while not ended.is_set():
+                    for row in (player.get("curl-transport-metrics") or {}).get("connections", ()):
+                        if row["http-version"]:
+                            known.add(row["connection-id"])
+                        elif row["connection-id"] in known:
+                            forgotten.add(row["connection-id"])
+
+            reader = threading.Thread(target=read)
+            reader.start()
+            try:
+                player.play(origin.url, timeout=20)
+            finally:
+                ended.set()
+                reader.join()
+            self.assertTrue(known)
+            self.assertFalse(forgotten)
 
     def test_no_validator_withholds_incomplete_range(self):
         # An exact 206 alone cannot authorize exposing a retriable prefix.

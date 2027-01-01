@@ -6834,8 +6834,12 @@ static bool connection_idle(struct priv *p, int64_t now)
 // After one and a half round trips a new one would have been as good.
 static bool hold_ends(struct priv *p, int64_t since, int64_t now)
 {
-    return !warm_requests(p) || now - since >= MP_TIME_MS_TO_NS(1.5 * shortest_rtt_ms(p)) ||
-           connection_idle(p, now);
+    if (connection_idle(p, now))
+        return true;
+    // Most of them are open, so the next gets free before a new one could serve.
+    bool soon = open_connections(p) >= MPMAX(1, p->selected_requests / 2);
+    return now - since >= MP_TIME_MS_TO_NS((soon ? 3 : 1.5) * shortest_rtt_ms(p)) ||
+           (!soon && !warm_requests(p));
 }
 
 // Cut a piece off the start of a range nobody has asked for yet.

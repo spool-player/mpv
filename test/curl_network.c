@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -22,8 +23,8 @@ void simulate_sleep(void)
 
 int clock_gettime(clockid_t clock, struct timespec *ts)
 {
-    int (*real_clock)(clockid_t, struct timespec *) = dlsym(RTLD_NEXT, "clock_gettime");
-    int result = real_clock(clock, ts);
+    // ASan reads the clock inside malloc, where dlsym may not allocate.
+    int result = syscall(SYS_clock_gettime, clock, ts);
     if (!result && clock == CLOCK_BOOTTIME)
         ts->tv_sec += atomic_load(&suspended);
     return result;

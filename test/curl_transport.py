@@ -1151,7 +1151,8 @@ class CurlTransport(unittest.TestCase):
                            check=True, timeout=15)
             subprocess.run([sys.executable, "-B", __file__, "--libmpv", LIBRARY,
                             f"CurlTransport.{self._testMethodName}"],
-                           env={**os.environ, "LD_PRELOAD": str(hook)}, check=True, timeout=40)
+                           env={**os.environ, "LD_PRELOAD": f"{os.environ.get('LD_PRELOAD', '')} {hook}"},
+                           check=True, timeout=40)
         return True
 
     def test_old_path_closes_while_the_new_one_serves(self):

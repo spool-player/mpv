@@ -1117,11 +1117,13 @@ class CurlTransport(unittest.TestCase):
             player.configure(1)
             player.play(origin.url, loaded=pause, timeout=26)
 
-    def opening_requests_during_pause(self, offset):
+    def opening_requests_during_pause(self, offset, fixed=False):
         options = {"initial_requests": 4, "delivery_bitrate": 6144000,
                    "cache-pause-initial": "yes", "cache-pause-wait": "1",
                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
                    "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "5"}
+        if fixed:
+            del options["initial_requests"], options["delivery_bitrate"]
         with Origin(size=4 << 20, latency=.01, per_lane=4 << 20,
                     pause=(offset, .6)) as origin, \
                 contextlib.closing(Player(LIBRARY, **options)) as player:
@@ -1133,6 +1135,8 @@ class CurlTransport(unittest.TestCase):
                     early.append(start)
 
             origin.reject = record
+            if fixed:
+                player.configure(1, max_requests=4, fixed_requests=4, delivery_bitrate=6144000)
             player.play(origin.url, timeout=12)
             self.assertIsNotNone(origin.pause_window)
             self.assertIn(256 << 10, early)
@@ -1141,6 +1145,31 @@ class CurlTransport(unittest.TestCase):
 
     def test_opening_batch_waits_for_the_missing_head(self):
         self.assertLessEqual(len(self.opening_requests_during_pause(256 << 10)), 4)
+
+    def test_fixed_count_protects_the_opening_batch_too(self):
+        self.assertLessEqual(len(self.opening_requests_during_pause(256 << 10, fixed=True)), 4)
+
+    def test_one_late_range_does_not_idle_every_other_lane(self):
+        # Once playback is running, one lane can help the delayed head.
+        # The other lanes must be able to start the following batch.
+        offset = 3 << 20
+        options = {"initial_requests": 4, "delivery_bitrate": 6144000,
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "demuxer-max-bytes": "256KiB", "demuxer-readahead-secs": "0.2"}
+        with Origin(size=8 << 20, latency=.01, per_lane=2 << 20, etag='"v1"',
+                    pause=(offset, .8)) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            ahead = []
+
+            def record(path, start):
+                if start > offset and not origin.pause_window:
+                    ahead.append(start)
+
+            origin.reject = record
+            player.play(origin.url, timeout=12)
+            self.assertIsNotNone(origin.pause_window)
+            self.assertGreater(len(set(ahead)), 4)
 
     def test_opening_refills_after_the_first_range(self):
         # A late tail must not idle the lanes that delivered the head.
@@ -2340,22 +2369,23 @@ class CurlTransport(unittest.TestCase):
             self.assertTrue(origin.resumed[handshakes])
 
     def test_first_request_after_a_jump_uses_the_spare(self):
-        options = {"curl-spare-connections": "1", "curl-fixed-requests": "4",
-                   "curl-parallel-requests": "8", "curl-http-mode": "http1",
-                   "ao-null-untimed": "no", "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+        # Four busy lanes have not started their replies. A single
+        # spare is fast enough for sixteen 48 KiB packets of audio.
+        options = {"curl-spare-connections": "1", "cache-pause-initial": "yes",
+                   "cache-pause-wait": "4", "ao-null-untimed": "no",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
                    "demuxer-max-bytes": "8MiB", "demuxer-readahead-secs": "35"}
         with Origin(size=12 << 20, latency=.02, per_lane=768 << 10) as origin, \
                 contextlib.closing(Player(LIBRARY, **options)) as player:
             origin.payload = origin.pcm
+            player.configure(1, max_requests=8, fixed_requests=4, http_mode=2,
+                             delivery_bitrate=1536000)
             busy = set()
             target = 10 << 20
             jumped = False
-            connections = []
 
             def hold(path, start):
                 nonlocal jumped
-                # Hold all four lanes before headers. None can finish its
-                # old body in time to serve the first new request.
                 if start >= target:
                     jumped = True
                     origin.admission.notify_all()
@@ -2367,14 +2397,17 @@ class CurlTransport(unittest.TestCase):
             def jump(current):
                 with origin.admission:
                     self.assertTrue(origin.admission.wait_for(lambda: len(busy) >= 4, timeout=6))
-                    connections.append(origin.connections)
-                current.command("seek", 63, "absolute+exact")
+                    self.assertEqual(origin.connections, 5)
+                current.command("seek", 60, "absolute+exact")
 
             origin.reject = hold
             player.play(origin.url, loaded=jump, timeout=15)
             first = next(i for i, (start, _) in enumerate(origin.requests) if start >= target)
-            self.assertTrue(origin.peers[first] in origin.peers[:first])
-            self.assertEqual(connections, [5])
+            begin = origin.requests[first][0]
+            prefix = [i for i, (start, _) in enumerate(origin.requests)
+                      if begin <= start < begin + 16 * (48 << 10)]
+            self.assertGreater(len(prefix), 1)
+            self.assertTrue(all(origin.peers[i] in origin.peers[:first] for i in prefix))
             self.assertFalse(origin.heads)
 
     def test_background_audio_opens_no_spare(self):

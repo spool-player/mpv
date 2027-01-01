@@ -509,6 +509,7 @@ struct priv {
     bool seek_probe;
     bool seek_pending, restart_rescued;
     uint64_t seek_reader_start, restart_end, decoder_bytes;
+    int64_t restart_generation;
     bool keep_warm;
     int evidence_http;
     int64_t next_service_ns;
@@ -1677,7 +1678,7 @@ static void add_stream(void *arg)
     p->lane_limit = ctx->requests_per_stream = p->opts->parallel_requests;
     ctx->range_bytes = p->opts->max_request_size;
     ctx->ring_bytes = p->opts->buffer_size;
-    p->startup = !p->opts->fixed_requests && p->opts->max_request_size > 0;
+    p->startup = p->opts->max_request_size > 0;
     p->selected_requests = 1;
     if (p->opts->fixed_requests)
         p->selected_requests = MPMIN(p->opts->fixed_requests, p->lane_limit);
@@ -1771,6 +1772,7 @@ static void seek_stream(void *arg)
     p->cancelled_peer = (p->requests_before_refusal || p->lane_limit == 1) && p->learning_active;
     if (p->lane_limit == 1)
         clear_warm_requests(p);
+    p->restart_generation = p->ctx->sockets_opened;
     stop_stream(p, p->lane_limit > 1);
     mp_mutex_lock(&p->mtx);
     p->seek_reader_start = p->delivered_bytes;
@@ -1791,7 +1793,7 @@ static void seek_stream(void *arg)
     };
     reset_phase(p, mp_time_ns());
     // Keep rejection and capacity evidence across seek.
-    p->startup = !p->long_request && !p->opts->fixed_requests && p->opts->max_request_size > 0;
+    p->startup = !p->long_request && p->opts->max_request_size > 0;
     p->startup_ns = mp_time_ns();
     p->spares_opened = 0;
     p->seek_probe = true;
@@ -1799,7 +1801,7 @@ static void seek_stream(void *arg)
     p->restart_end = 0;
     p->restart_rescued = false;
     const struct mp_curl_playback_state *state = &p->ctx->playback_state;
-    if (p->seek_pending && state->speed > 0 && !p->opts->fixed_requests && !p->nested) {
+    if (p->seek_pending && state->speed > 0 && !p->nested) {
         double rate = p->ctx->media_bitrate / (8 * state->speed);
         uint64_t room = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
         uint64_t need = mp_curl_restart_bytes(rate, state->cache_wait_seconds,
@@ -4653,7 +4655,7 @@ static void size_ranges(struct priv *p)
     // With no more connections available, amortize the measured wait
     // over eight round trips of body data. Keep two batches within the
     // budget and never ask ahead for more than a second of demand here.
-    if (p->primary_ref.http_version == 11 && p->etag && !p->opts->fixed_requests &&
+    if (p->primary_ref.http_version == 11 && p->etag &&
         p->lane_limit < p->opts->parallel_requests && p->primary_done &&
         demand > 0 && p->body_rate > 0)
     {
@@ -5092,7 +5094,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     double replacement = 2 * rtt + p->ttfb_ms / 1000 + remaining / rates[count / 2];
     double quiet = MP_TIME_NS_TO_S(now - request->ref.last_progress_ns);
     double demand = p->ctx->media_bitrate / 8;
-    if (overtaken && p->etag && demand > 0 && !p->opts->fixed_requests &&
+    if (overtaken && p->etag && demand > 0 &&
         !p->control_phase && !p->transitioning && !p->pool_transition &&
         !p->ctx->background_network && !p->ctx->playback_seeking &&
         !request->ref.blocked && p->lane_limit == p->opts->parallel_requests &&
@@ -5321,6 +5323,34 @@ static uint64_t next_flight(struct priv *p, int64_t now, int64_t rtt, int lanes,
     return first ? first : cold;
 }
 
+// Give connections already used on this origin the restart prefix.
+// A slow or missing spare must not serialize the whole seek. Open more
+// lanes once the old ones fall behind demand or the cache wait expires.
+static bool wait_for_reuse(struct priv *p, int scheduled, int64_t now)
+{
+    if (!scheduled || p->primary_ref.http_version != 11 || !p->learning_active ||
+        p->retry.pending || p->next_schedule >= p->restart_end)
+        return false;
+    int used = 0;
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        const struct curl_socket_info *s = &p->ctx->sockets[n];
+        if (s->fd != CURL_SOCKET_BAD && s->tcp && s->http_version == 11 &&
+            s->generation <= p->restart_generation && !elsewhere(p, s) &&
+            (s->connection_id >> 32) == p->pool_id)
+            used++;
+    }
+    if (!used || used > scheduled)
+        return false;
+    const struct curl_handle_ref *probe = &p->primary_ref;
+    double age = MP_TIME_NS_TO_S(now - p->primary_response_ns);
+    if (!p->primary_response_ns || age >= p->ctx->playback_state.cache_wait_seconds)
+        return false;
+    if (!probe->first_byte_ns)
+        return age < MPMAX(p->ttfb_ms, shortest_rtt_ms(p)) / 1000;
+    uint64_t ordered = probe->received + (p->ordered_pos - p->primary_end);
+    return ordered >= age * p->ctx->media_bitrate / 8;
+}
+
 static bool rescue_restart(struct priv *p, struct dynamic_request *spare, int64_t now)
 {
     if (p->restart_rescued || !p->etag || p->retry.pending ||
@@ -5369,7 +5399,8 @@ static bool rescue_restart(struct priv *p, struct dynamic_request *spare, int64_
 
 static void fill_dynamic(struct priv *p)
 {
-    if (p->lane_limit < p->opts->parallel_requests && p->ctx->warm)
+    if (p->ctx->warm && (p->lane_limit < p->opts->parallel_requests ||
+        mp_time_ns() - p->startup_ns > MP_TIME_MS_TO_NS(3 * MPMAX(1, shortest_rtt_ms(p)))))
         clear_warm_requests(p);
     for (int n = 0; n < p->num_requests; n++) {
         struct dynamic_request *request = &p->requests[n];
@@ -5507,10 +5538,9 @@ static void fill_dynamic(struct priv *p)
     mp_mutex_lock(&p->mtx);
     int room = p->num_ranges - p->range_count;
     uint64_t unread = p->ordered_pos - p->queue_pos;
-    // Leave a lane free to help the missing prefix instead of repeatedly
-    // loading later batches while playback is about to run dry.
     bool wait_for_head = false;
-    if (scheduled && !p->retry.pending && !p->control_phase && !p->opts->fixed_requests) {
+    bool reserve_lane = false;
+    if (scheduled && !p->retry.pending && !p->control_phase) {
         // The probe is the first lane of the opening batch. Protect the
         // first missing range, then let free lanes build the reserve
         // before the player restarts.
@@ -5519,9 +5549,16 @@ static void fill_dynamic(struct priv *p)
         bool opening = !p->seek_pending && (!state->restart_complete || state->paused_for_cache);
         wait_for_head = opening && p->next_schedule - p->primary_end >= batch &&
                         p->ordered_pos - p->primary_end < MPMIN(batch, p->segment_size);
-        wait_for_head |= p->ctx->buffer_seconds < 2 && !unread &&
+        // Only one lane can race a missing suffix. Keep the rest
+        // serving the film while the reader waits behind a gap.
+        if (!unread && p->range_count &&
             p->next_schedule - p->ordered_pos >= p->segment_size * p->selected_requests &&
-            stream_reorder(p) > 0;
+            stream_reorder(p) > 0)
+        {
+            struct range_desc *head = &p->ranges[p->range_head];
+            reserve_lane = p->etag && !head->rescued && !head->challenger &&
+                           p->ctx->buffer_seconds < 2;
+        }
     }
     mp_mutex_unlock(&p->mtx);
 
@@ -5542,7 +5579,9 @@ static void fill_dynamic(struct priv *p)
             scheduled++;
             continue;
         }
-        if (wait_for_head)
+        if (wait_for_head || (reserve_lane && scheduled + 1 == p->selected_requests))
+            break;
+        if (p->restart_end && wait_for_reuse(p, scheduled, now))
             break;
         uint64_t bytes = p->segment_size;
         bool restart = p->restart_end && !p->retry.pending && !p->control_phase &&
@@ -5570,7 +5609,7 @@ static void fill_dynamic(struct priv *p)
         }
         // The idle probe socket can be the first one curl reuses.
         // Give it a short head before the rest of the next batch.
-        if (!p->seek_pending && !p->control_phase && !p->opts->fixed_requests &&
+        if (!p->seek_pending && !p->control_phase &&
             p->selected_requests > 1 && p->primary_ref.http_version == 11 &&
             p->next_schedule - p->primary_end == bytes * (p->selected_requests - 1))
             bytes = MPMIN(bytes, 256 << 10);
@@ -5616,7 +5655,7 @@ static bool retain_warm_request(struct dynamic_request *request)
     struct priv *p = request->ref.p;
     if (!p->keep_warm || !request->ref.pool || request->ref.http_version != 11 ||
         !request->range || request->ref.blocked || p->ctx->playback_paused ||
-        warm_requests(p) >= spare_connections(p))
+        !spare_connections(p) || warm_requests(p) >= p->selected_requests - 1)
         return false;
     double rtt = -1;
 #if HAVE_SOCKET_PROBES
@@ -5628,7 +5667,10 @@ static bool retain_warm_request(struct dynamic_request *request)
 #endif
     double capacity = p->ctx->lane_capacity[request->ref.lane];
     size_t remaining = request->length - request->fetch_pos;
-    if (rtt <= 0 || capacity <= 0 || remaining > capacity * rtt)
+    // A fresh TCP and TLS connection pays for setup before slow
+    // start. Drain a short old tail within that time, at most one
+    // recent flight beyond the handshake.
+    if (rtt <= 0 || capacity <= 0 || remaining > capacity * (3 * rtt))
         return false;
     struct warm_request *warm = talloc_zero(NULL, struct warm_request);
     if (!warm)
@@ -5758,7 +5800,7 @@ static void start_dynamic(struct priv *p)
     if (connections && connections < p->lane_limit)
         limit_lanes(p, connections, now);
     bool h2_prefix_shortfall = false;
-    if (!p->opts->fixed_requests && p->http_mode == 0 &&
+    if (p->http_mode == 0 &&
         p->primary_response_ns &&
         p->primary_ref.http_version > 0 && p->primary_ref.http_version < 30 &&
         p->ctx->media_bitrate > 0)
@@ -5769,7 +5811,7 @@ static void start_dynamic(struct priv *p)
         double path_rtt_ms = mp_curl_path_rtt_ms(tcp_rtt_ms, p->connect_rtt_ms, 0);
         double ttfb_ms = MP_TIME_NS_TO_S(p->primary_response_ns - ref->started_ns) * 1000;
         p->slow_origin = mp_curl_slow_response_on_near_path(path_rtt_ms, ttfb_ms);
-        if (p->slow_origin) {
+        if (p->slow_origin && !p->opts->fixed_requests) {
             // Wait for the bounded prefix to measure body throughput. A
             // healthy TCP lane can stream through the existing ring without
             // paying the server's response delay on each queued range. Only

@@ -1403,6 +1403,21 @@ static void limit_lanes(struct priv *p, int limit, int64_t now)
     p->phase_invalid = true;
 }
 
+// Begin with what the origin taught, and share the time of its next attempt.
+static void follow_origin_limit(struct priv *p, int64_t now)
+{
+    int connections = origin_connections(p, 0, now);
+    if (!connections || connections >= p->lane_limit)
+        return;
+    limit_lanes(p, connections, now);
+    mp_mutex_lock(&origin_lock);
+    for (int n = 0; n < MP_ARRAY_SIZE(origins); n++) {
+        if (!strcmp(origins[n].key, p->origin))
+            p->recover_lane_ns = origins[n].probe_ns;
+    }
+    mp_mutex_unlock(&origin_lock);
+}
+
 // A network or a server that was away refuses every connection, which says
 // nothing about how many it admits. Without this each lost lane would take
 // a minute to return, and only behind a cache that one lane cannot fill.
@@ -5026,9 +5041,7 @@ static void begin_http1(struct priv *p, int64_t now)
         return;
     restore_samples(p, 11);
     p->checked_history[0] = true;
-    int connections = origin_connections(p, 0, now);
-    if (connections && connections < p->lane_limit)
-        limit_lanes(p, connections, now);
+    follow_origin_limit(p, now);
     // Startup asks for the count itself.
     int count = MPMIN(p->controller.preferred, p->lane_limit);
     if (!p->startup && count > p->selected_requests) {
@@ -6282,9 +6295,7 @@ static void start_dynamic(struct priv *p)
     if (!p->request_start && p->main_playback && !p->ctx->state_updates)
         plan_restart(p);
     int64_t now = mp_time_ns();
-    int connections = origin_connections(p, 0, now);
-    if (connections && connections < p->lane_limit)
-        limit_lanes(p, connections, now);
+    follow_origin_limit(p, now);
     bool h2_prefix_shortfall = false;
     if (p->main_playback && p->http_mode == 0 &&
         p->primary_response_ns &&

@@ -3465,6 +3465,9 @@ class CurlTransport(unittest.TestCase):
             sizes = [end - start for start, end in origin.requests if start == silent[0]]
             self.assertEqual(sizes, [256 << 10, 256 << 10])
 
+    def test_a_seek_avoids_the_other_silent_spares(self):
+        self.check_silent_seek()
+
     def test_spare_connection_reuse_expires(self):
         # The second load may use the first connection. Once that connection
         # has been idle for longer than the limit, the third must not use it.

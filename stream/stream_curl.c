@@ -381,6 +381,7 @@ struct curl_ctx {
     int64_t paused_ns;
     int64_t pause_started_ns;
     int64_t idle_since_ns; // no request active; INT64_MAX: connections closed
+    int64_t retired_ns; // one pool flush per batch of silent requests
 };
 
 struct priv;
@@ -461,6 +462,7 @@ struct range_desc {
     struct dynamic_request *challenger; // one spare lane fetching the same suffix
     int retry_count;
     bool retry_pending;
+    bool fresh_connection; // the next attempt may use another transfer slot
     bool rescued;
     // Protected by priv.mtx.
     size_t published;     // bytes the consumer may read, <= received
@@ -1034,6 +1036,7 @@ static void fallback_dynamic(struct priv *p);
 static void request_failed(struct priv *p, int error);
 static void update_adaptation(struct priv *p);
 static void clear_warm_requests(struct priv *p);
+static void rescue_primary(struct priv *p, int64_t now);
 static void rescue_stalled_range(struct priv *p, int64_t now);
 static void release_queued_connections(struct priv *p, int64_t now);
 static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
@@ -2645,6 +2648,7 @@ static int64_t preconnect_wait_end(const struct preconnect *pre)
 
 static void retire_connections(struct curl_ctx *ctx)
 {
+    ctx->retired_ns = mp_time_ns();
     curl_multi_setopt(ctx->multi, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
     if (ctx->trial)
         curl_multi_setopt(ctx->trial, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
@@ -2895,11 +2899,14 @@ static MP_THREAD_VOID curl_thread(void *arg)
                         next_retry = MPMIN(next_retry, p->retry.resume_ns);
                 }
             }
-            if (p->dynamic_started && service_now >= p->next_service_ns) {
+            if (service_now >= p->next_service_ns) {
                 p->next_service_ns = service_now + RATE_BUCKET_NS;
-                release_queued_connections(p, service_now);
-                rescue_stalled_range(p, service_now);
-                fill_dynamic(p);
+                rescue_primary(p, service_now);
+                if (p->dynamic_started) {
+                    release_queued_connections(p, service_now);
+                    rescue_stalled_range(p, service_now);
+                    fill_dynamic(p);
+                }
             }
             // Never enqueue a callback behind a concurrent seek or removal.
             // A failed start can itself request a fallback.
@@ -5429,6 +5436,8 @@ static bool start_range_transfer(struct dynamic_request *request,
     snprintf(text, sizeof(text), "%" PRIu64 "-%" PRIu64,
              range->start + from, range->end - 1);
     curl_easy_setopt(request->curl, CURLOPT_RANGE, text);
+    request->ref.fresh_connection |= range->fresh_connection;
+    range->fresh_connection = false;
     CURLMcode result = start_transfer(&request->ref);
     if (result != CURLM_OK) {
         request->range = NULL;
@@ -5572,12 +5581,62 @@ static void release_queued_connections(struct priv *p, int64_t now)
     }
 }
 
+static void retire_stale_batch(struct curl_handle_ref *ref)
+{
+    struct curl_ctx *ctx = ref->p->ctx;
+    if (ref->started_ns > ctx->retired_ns)
+        retire_connections(ctx);
+}
+
+static bool reused_connection(CURL *curl)
+{
+    long opened = 0;
+    char *local = NULL;
+    curl_easy_getinfo(curl, CURLINFO_LOCAL_IP, &local);
+    return local && local[0] &&
+        !curl_easy_getinfo(curl, CURLINFO_NUM_CONNECTS, &opened) && !opened;
+}
+
+// A router may silently forget every idle connection together. A seek or
+// a single lane has no competing request to tell us the route still works.
+// Give the server at least three seconds. Never interrupt a new handshake.
+static bool silent_reuse(struct curl_handle_ref *ref, int64_t now)
+{
+    struct priv *p = ref->p;
+    double usual = MPMAX(p->ttfb_ms, p->connect_rtt_ms);
+    if (!ref->pool || ref->first_byte_ns ||
+        now - ref->started_ns < MP_TIME_MS_TO_NS(MPMAX(3000, 6 * usual)) ||
+        !reused_connection(ref->handle))
+        return false;
+    // A slow stream on a busy multiplexed socket says nothing about
+    // the health of the connection.
+    if (film_version(p) >= 20 && now - p->last_body_ns < MP_TIME_S_TO_NS(3))
+        return false;
+    long status = 0;
+    curl_off_t ready = 0;
+    curl_easy_getinfo(ref->handle, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_getinfo(ref->handle, CURLINFO_PRETRANSFER_TIME_T, &ready);
+    return !status && ready > 0;
+}
+
+static void rescue_primary(struct priv *p, int64_t now)
+{
+    if (p->stream_error || atomic_load(&p->aborted) ||
+        (p->probed && !p->seekable) || !silent_reuse(&p->primary_ref, now))
+        return;
+    retire_stale_batch(&p->primary_ref);
+    detach_transfer(&p->primary_ref, false);
+    p->primary_ref.fresh_connection = true;
+    p->ctx->retry_attempts++;
+    start_request(p);
+}
+
 // Rescue only the required prefix, once per range. Existing validator and
 // prefix verification rules still govern the suffix. Never publish a duplicate.
 static void rescue_stalled_range(struct priv *p, int64_t now)
 {
-    if (p->ctx->playback_paused || !p->dynamic_started || p->selected_requests < 2 || p->retry.pending
-        || p->stream_error)
+    if (p->ctx->playback_paused || !p->dynamic_started || p->retry.pending ||
+        p->stream_error || atomic_load(&p->aborted))
         return;
     mp_mutex_lock(&p->mtx);
     struct range_desc *head = p->range_count ? &p->ranges[p->range_head] : NULL;
@@ -5594,14 +5653,17 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     // evidence that other ranges finished while this one was waiting.
     // One that has served before is admitted. A router may have dropped
     // it while it was idle, so replace it well before that timeout.
-    if (film_version(p) == 11 && !request->ref.first_byte_ns) {
-        long opened = 0;
-        if (curl_easy_getinfo(request->ref.handle, CURLINFO_NUM_CONNECTS, &opened) || opened)
-            return;
-        double usual = MPMAX(p->ttfb_ms, p->connect_rtt_ms);
-        if (now - request->ref.started_ns < MP_TIME_MS_TO_NS(MPMAX(3000, 6 * usual)))
-            return;
+    if (silent_reuse(&request->ref, now)) {
+        retire_stale_batch(&request->ref);
+        head->rescued = true;
+        detach_transfer(&request->ref, false);
+        request->ref.fresh_connection = true;
+        p->ctx->retry_attempts++;
+        start_range_transfer(request, head);
+        return;
     }
+    if (p->selected_requests < 2 || (film_version(p) == 11 && !request->ref.first_byte_ns))
+        return;
     double rates[MP_CURL_MAX_LANES];
     int count = 0;
     for (int n = 0; n < p->opts->parallel_requests; n++) {
@@ -5782,6 +5844,7 @@ static struct range_desc *queue_next_range(struct priv *p, uint64_t bytes)
     range->received = 0;
     range->request = NULL;
     range->retry_count = 0;
+    range->fresh_connection = false;
     range->rescued = false;
     p->next_schedule = range->end;
     return range;
@@ -6745,6 +6808,18 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
     if (extra && after > 0)
         p->recover_lane_ns = MPMAX(p->recover_lane_ns,
                                    now + MP_TIME_S_TO_NS(MPMIN(after, 3600)));
+    // The next slot to take the hole must not try another stale spare.
+    // A refused new connection can still use an admitted peer.
+    if (film_version(p) == 11 && reused_connection(curl) &&
+        (closed || code == CURLE_OPERATION_TIMEDOUT || code == CURLE_PARTIAL_FILE ||
+         code == CURLE_RECV_ERROR || code == CURLE_SEND_ERROR)) {
+        if (range)
+            range->fresh_connection = true;
+        else
+            ref->fresh_connection = true;
+        if (code == CURLE_OPERATION_TIMEDOUT)
+            retire_stale_batch(ref);
+    }
     bool *pending = range ? &range->retry_pending : &p->retry.primary;
     if (!*pending) {
         *pending = true;

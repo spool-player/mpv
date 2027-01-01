@@ -818,6 +818,21 @@ static void refill_uses_the_sustained_lane_rate(void)
     assert(c.target_requests == 13 && c.action == MP_CURL_RESTORE);
 }
 
+static void a_refill_does_not_need_another_copy_of_the_old_batch(void)
+{
+    struct mp_curl_observation o = observation(8);
+    o.max_requests = 16;
+    o.demand_bps = 60000000;
+    o.received_per_second = 50000000 / 8;
+    o.buffer_seconds = 1;
+    o.profile.range_bytes = MIB;
+    // Eight half-sized pieces fit, eight old pieces would not.
+    o.free_raw_bytes = 4 * MIB;
+    struct mp_curl_controller c = {0};
+    mp_curl_controller_tick(&c, &o);
+    assert(c.target_requests == 16 && c.refill_floor == 16);
+}
+
 static void a_restored_count_can_refill_before_the_next_trial(void)
 {
     struct mp_curl_observation o = observation(8);
@@ -1028,6 +1043,7 @@ int main(void)
     refill_uses_the_sustained_lane_rate();
     early_burst_cannot_undo_a_measured_refill();
     independent_lanes_need_a_reserve_before_a_trial();
+    a_refill_does_not_need_another_copy_of_the_old_batch();
     a_restored_count_can_refill_before_the_next_trial();
     a_short_reserve_needs_at_least_one_full_step();
     a_rising_reserve_is_not_yet_full();

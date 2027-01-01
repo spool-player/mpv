@@ -421,7 +421,7 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
         !o->network_wait_available || o->network_wait_ratio < .5 || o->storage_ratio >= .05 ||
         (o->worker_cpu_available && o->worker_cpu >= .7) ||
         o->requests < 1 || o->requests >= o->max_requests || o->max_requests > 16 ||
-        !o->profile.range_bytes ||
+        !o->profile.range_bytes || !o->free_raw_bytes ||
         (c->state != MP_CURL_OBSERVE && !restored) || c->experiment ||
         c->action == MP_CURL_CANCEL_SUFFIX)
     {
@@ -450,9 +450,10 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
     }
     if (target <= o->requests)
         target = o->requests + 1;
+    // A refill splits the same batch. The range queue charges each
+    // actual allocation as space returns. Only trials need a reservation.
     while (target > o->requests &&
            (target - o->requests > o->free_descriptors ||
-            (uint64_t)(target - o->requests) > o->free_raw_bytes / o->profile.range_bytes ||
             rejected(&c->counts[target - 1], o)))
         target--;
     if (target <= o->requests)

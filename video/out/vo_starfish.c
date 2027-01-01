@@ -793,6 +793,10 @@ static int control(struct vo *vo, uint32_t request, void *data)
     case VOCTRL_PAUSE:
         vo->want_redraw = true;
         return starfish_ctx_pause(p->ctx) ? VO_TRUE : VO_ERROR;
+    case VOCTRL_ARM_STARFISH_CACHE_HOLD: {
+        struct voctrl_starfish_cache *cache = data;
+        return starfish_ctx_arm_cache_hold(p->ctx, cache->audio_empty, &cache->pts) ? VO_TRUE : VO_FALSE;
+    }
     case VOCTRL_RESUME:
         vo->want_redraw = true;
         return starfish_ctx_resume(p->ctx) ? VO_TRUE : VO_ERROR;

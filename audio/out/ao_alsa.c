@@ -840,6 +840,7 @@ static int init_device(struct ao *ao, int mode)
         p->can_pause = false;
     }
     p->bounded_io = p->opts->bounded_io || p->opts->no_hw_pause;
+    ao->retain_for_cache = p->opts->no_hw_pause;
 
     snd_pcm_sw_params_t *alsa_swparams;
     snd_pcm_sw_params_alloca(&alsa_swparams);

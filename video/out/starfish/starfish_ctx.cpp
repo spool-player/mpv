@@ -30,7 +30,9 @@
 #include <vector>
 
 extern "C" {
+#ifndef __clang__
 #define _Atomic
+#endif
 #include <libavcodec/avcodec.h>
 #include <libavutil/dovi_meta.h>
 #include <libavutil/rational.h>
@@ -275,7 +277,6 @@ struct starfish_ctx {
   std::deque<queued_packet> audio_queue;
   size_t video_queue_bytes = 0;
   size_t audio_queue_bytes = 0;
-
   /* ready frames for VO */
   std::deque<starfish_video_frame> ready_frames;
   int64_t video_clock_base_pts_ns = INT64_MIN;
@@ -283,6 +284,8 @@ struct starfish_ctx {
 
   /* sampled Starfish clock (for VOCTRL_GET_EXTERNAL_VIDEO_CLOCK) */
   bool clock_sample_valid = false;
+  bool frame_advanced = false;
+  int64_t cache_anchor_ns = INT64_MIN;
   double clock_sample_pts = 0.0;
   /* Host-time anchor for clock_sample_pts: estimate of when the frame that
    * getCurrentPlaytime currently reports actually flipped, NOT the time of the
@@ -667,6 +670,8 @@ static void prepare_segment_timeline_locked(starfish_ctx *ctx,
                                             int64_t start_pts_ns,
                                             const char *reason) {
   ctx->started = false;
+  ctx->frame_advanced = false;
+  ctx->cache_anchor_ns = INT64_MIN;
   ctx->fed_video_pts_ns = INT64_MIN;
   ctx->fed_audio_pts_ns = INT64_MIN;
   ctx->current_pts_ns = start_pts_ns == INT64_MIN ? 0 : start_pts_ns;
@@ -1153,6 +1158,12 @@ static feed_result try_drain(starfish_ctx *ctx,
   if (stream == STARFISH_STREAM_VIDEO && feed_ok) {
     // B-frame packet PTS can move backwards in decode order.
     ctx->fed_video_pts_ns = std::max(ctx->fed_video_pts_ns, packet.pts_ns);
+    // BUFFERLOW can be followed immediately by a single trickling packet.
+    // Keep it until the SDK has a reserve again, even if BUFFERFULL never fires.
+    if (ctx->bufferlow_active && ctx->clock_sample_valid &&
+        ctx->fed_video_pts_ns / 1e9 - ctx->clock_sample_pts >=
+            0.5 * ctx->play_rate_millis / 1000.0)
+      ctx->bufferlow_active = false;
     maybe_start_delayed_play_locked(ctx, lk);
   } else if (stream == STARFISH_STREAM_AUDIO && feed_ok) {
     ctx->fed_audio_pts_ns = packet.pts_ns;
@@ -1267,8 +1278,8 @@ static void sample_clock_if_due(starfish_ctx *ctx,
     bool ok = sf_backend_get_current_playtime(ctx->backend, &sample);
     lk.lock();
 
-    if (ctx->stop || ctx->flush_requested || ctx->unload_requested || ctx->state != pipeline_state::PLAYING
-        || ctx->need_segment)
+    if (ctx->stop || !ctx->play_requested || ctx->flush_requested || ctx->unload_requested ||
+        ctx->state != pipeline_state::PLAYING || ctx->need_segment)
         return;
     if (!ok || !sample.valid)
         return;
@@ -1348,6 +1359,7 @@ static void sample_clock_if_due(starfish_ctx *ctx,
     ctx->clock_stability_probe_pts_ns = new_ns;
     ctx->clock_stability_probe_host_ns = sample.host_time_ns;
   }
+  ctx->frame_advanced |= had_clock && new_ns > old_ns;
   new_ns = accept_clock_sample_locked(ctx, new_ns, sample.host_time_ns, true);
   if (ctx->rate_call_ns) {
     // After Play there may be no pre-call sample. Start with the first
@@ -1593,7 +1605,7 @@ static void worker_loop(starfish_ctx *ctx) {
           mp_warn(ctx->log, "Starfish Pause failed\n");
           mark_pipeline_failed_locked(ctx, "pause-failed");
         } else {
-          mp_info(ctx->log, "Starfish Pause (user)\n");
+          mp_info(ctx->log, "Starfish Pause (%s)\n", ctx->cache_anchor_ns != INT64_MIN ? "cache" : "user");
         }
         continue;
       }
@@ -2304,7 +2316,6 @@ int starfish_ctx_feed_video(struct starfish_ctx *ctx, const void *data,
   if (ctx->bufferlow_starved_logged)
     mp_warn(ctx->log, "Starfish video input resumed after %.1fs\n",
             (mp_time_ns() - ctx->bufferlow_start_ns) / 1e9);
-  ctx->bufferlow_active = false;
   ctx->bufferlow_starved_logged = false;
   ctx->cv.notify_all();
   return STARFISH_FEED_OK;
@@ -2385,6 +2396,7 @@ bool starfish_ctx_resume(struct starfish_ctx *ctx) {
     return false;
   {
     std::lock_guard<std::mutex> lk(ctx->lock);
+    ctx->cache_anchor_ns = INT64_MIN;
     if (ctx->started && ctx->current_pts_ns != INT64_MIN) {
       ctx->video_clock_base_pts_ns = ctx->current_pts_ns;
       ctx->video_clock_base_host_ns = mp_time_ns();
@@ -2394,6 +2406,7 @@ bool starfish_ctx_resume(struct starfish_ctx *ctx) {
       }
     }
     ctx->clock_sample_valid = false;
+    ctx->frame_advanced = false;
     ctx->clock_export_ready = false;
     ctx->clock_stability_probe_pts_ns = INT64_MIN;
     ctx->clock_stability_probe_host_ns = 0;
@@ -2404,6 +2417,41 @@ bool starfish_ctx_resume(struct starfish_ctx *ctx) {
   return true;
 }
 
+bool starfish_ctx_arm_cache_hold(struct starfish_ctx *ctx, bool audio_empty, double *pts) {
+  std::lock_guard<std::mutex> lk(ctx->lock);
+  // BUFFERLOW can prevent the stable-rate window from ever completing.
+  // A real frame transition distinguishes this from stationary preroll.
+  if ((!ctx->started && !(ctx->frame_advanced && ctx->bufferlow_active)) ||
+      !ctx->play_requested || !ctx->clock_sample_valid ||
+      ctx->state != pipeline_state::PLAYING || ctx->need_segment ||
+      ctx->flush_requested || ctx->eos_pending || ctx->eos_pushed ||
+      ctx->fed_video_pts_ns == INT64_MIN)
+    return false;
+
+  // Synthetic pacing frames can run beyond the end of input. Even a stale
+  // SDK sample tells us which frame was actually on screen.
+  int64_t end = ctx->fed_video_pts_ns;
+  if (!ctx->video_queue.empty())
+    end = std::max(end, ctx->video_queue.back().pts_ns);
+  if (ctx->need_audio && ctx->fed_audio_pts_ns != INT64_MIN) {
+    int64_t audio_end = ctx->fed_audio_pts_ns;
+    if (!ctx->audio_queue.empty())
+      audio_end = std::max(audio_end, ctx->audio_queue.back().pts_ns);
+    end = std::min(end, audio_end);
+  }
+  const double lead = end / 1e9 - ctx->clock_sample_pts;
+  const double margin = ctx->bufferlow_active ? 0.250 : 0.125;
+  if (!audio_empty && lead > margin * ctx->play_rate_millis / 1000.0)
+    return false;
+  // AO and VO share this session. Latch before either pause can clear the
+  // clock, and return the very same frame to the player's exact seek.
+  *pts = ctx->clock_sample_pts;
+  ctx->cache_anchor_ns = (int64_t)llround(*pts * 1e9);
+  mp_info(ctx->log, "Starfish cache hold at %.3f, fed to %.3f\n",
+          *pts, ns_to_sec_or_neg(ctx->fed_video_pts_ns));
+  return true;
+}
+
 bool starfish_ctx_pause(struct starfish_ctx *ctx) {
   if (!ctx)
     return false;
@@ -2411,7 +2459,9 @@ bool starfish_ctx_pause(struct starfish_ctx *ctx) {
     std::lock_guard<std::mutex> lk(ctx->lock);
     const int64_t now = mp_time_ns();
     const int64_t projected = project_fresh_clock_locked(ctx, now);
-    if (projected != INT64_MIN) {
+    if (ctx->cache_anchor_ns != INT64_MIN) {
+      ctx->current_pts_ns = ctx->cache_anchor_ns;
+    } else if (projected != INT64_MIN) {
       ctx->current_pts_ns = projected;
     } else if (ctx->video_clock_base_pts_ns != INT64_MIN &&
                ctx->video_clock_base_host_ns > 0) {
@@ -2596,8 +2646,11 @@ bool starfish_ctx_get_audio_status(struct starfish_ctx *ctx,
 
   std::lock_guard<std::mutex> lk(ctx->lock);
   *status = {};
-  status->playing = ctx->state == pipeline_state::PLAYING && ctx->started;
-  status->fed = ctx->fed_audio_pts_ns != INT64_MIN;
+  // The push AO treats !playing as an underrun and stops writing. PCM
+  // already queued during preroll must keep it alive until the first frame.
+  status->playing = ctx->play_requested && !ctx->ended && !ctx->flush_requested &&
+                    !ctx->unload_requested && !failed_locked(ctx);
+  status->fed = ctx->fed_audio_pts_ns != INT64_MIN || !ctx->audio_queue.empty();
   int64_t clock_pts_ns = INT64_MIN;
   if (status->playing) {
     clock_pts_ns = project_fresh_clock_locked(ctx, mp_time_ns());

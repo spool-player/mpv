@@ -140,6 +140,7 @@ enum mp_voctrl {
     // clock so mpv audio sync (display-resample drift compensation) can slave
     // to it.
     VOCTRL_GET_EXTERNAL_VIDEO_CLOCK,     // struct voctrl_external_video_clock*
+    VOCTRL_ARM_STARFISH_CACHE_HOLD,       // struct voctrl_starfish_cache*
     VOCTRL_SET_PLAYBACK_SPEED,           // double*
     VOCTRL_SET_AUDIO_EXPECTED,           // bool*
 };
@@ -156,6 +157,11 @@ struct voctrl_external_video_clock {
     int64_t host_time_ns;
     bool provisional; // usable for rate measurement only
     bool buffering;
+};
+
+struct voctrl_starfish_cache {
+    bool audio_empty;
+    double pts;
 };
 
 #define VO_TRUE         true

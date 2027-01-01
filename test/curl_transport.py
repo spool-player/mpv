@@ -2179,8 +2179,9 @@ class CurlTransport(unittest.TestCase):
                       for link in player.get("curl-link-readings")["connections"]}
             self.assertGreater(len(before), 1)
             self.assertEqual({path for path in before.values() if path}, {before[film]})
-            player.command_async(1, "curl-link-trace", film)
-            self.assertEqual(player.reply(1)[1]["path"], before[film])
+            if sys.platform != "win32":  # counts no segments
+                player.command_async(1, "curl-link-trace", film)
+                self.assertEqual(player.reply(1)[1]["path"], before[film])
             self.assertEqual(player.probe(film, within=5)["path"], before[film])
             player.command_async(2, "audio-add", other.url)
             player.reply(2)

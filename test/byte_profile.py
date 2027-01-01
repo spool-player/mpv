@@ -7,6 +7,7 @@ Needs ffmpeg and ffprobe, and exits with 77 without them.
 
 import argparse
 import bisect
+import contextlib
 import json
 import shutil
 import subprocess
@@ -149,8 +150,9 @@ def main():
     player = Player(args.libmpv, pause="yes", vid="auto", vo="null")
     player.lib.mpv_observe_property.argtypes = [c_void_p, c_uint64, c_char_p, c_int]
     player.lib.mpv_observe_property(player.handle, 0, PROPERTY.encode(), 6)
-    try:
-        with tempfile.TemporaryDirectory() as directory:
+    with tempfile.TemporaryDirectory() as directory:
+        # Windows cannot delete a file the player still has open.
+        with contextlib.closing(player):
             root = Path(directory)
             for name, options in {
                 "plain.mp4": (),
@@ -195,8 +197,6 @@ def main():
                      f"{name}: no seek to {position}")
             assert profile(player) is None, f"{name}: has no index to go by"
             print(f"{name}: none")
-    finally:
-        player.close()
     return 0
 
 

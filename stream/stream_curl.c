@@ -617,6 +617,9 @@ struct priv {
     double ttfb_ms;
     double least_ttfb_ms, least_ttfb_before_ms; // on `path`, in 64 answers each
     double body_rate; // bytes/s after the first byte
+    double body_seconds;
+    uint64_t delivered_range, range_grant;
+    bool played, cache_full;
     int answers; // in the newer ones
     int64_t path, connection; // of the newest connection
     int64_t serving_connection; // newest curl connection that delivered a body
@@ -1183,7 +1186,8 @@ static void follow_path(struct priv *p, const struct curl_socket_info *socket)
         return;
     if (p->path && socket->path != p->path) {
         p->least_ttfb_ms = p->least_ttfb_before_ms = p->answers = 0;
-        p->body_rate = 0;
+        p->body_rate = p->body_seconds = 0;
+        p->delivered_range = p->range_grant = 0;
     }
     p->path = socket->path;
     p->connection = socket->generation;
@@ -1448,6 +1452,10 @@ static void end_measurement(struct curl_handle_ref *ref, bool succeeded)
                 p->least_ttfb_ms = shorter(p->least_ttfb_ms, latency);
                 double body = MP_TIME_NS_TO_S(ref->last_progress_ns - ref->first_byte_ns);
                 p->body_rate = ref->received / MPMAX(body, 1e-6);
+                if (ref->kind == CURL_HANDLE_DYNAMIC && !p->control_phase) {
+                    p->body_seconds = p->delivered_range ? .75 * p->body_seconds + .25 * body : body;
+                    p->delivered_range = MPMAX(p->delivered_range, ref->received);
+                }
             }
             if (ctx->stream_id == p->stream_id)
                 ctx->ttfb_ms = p->ttfb_ms;
@@ -2023,7 +2031,8 @@ static void plan_restart(struct priv *p)
 {
     const struct mp_curl_playback_state *state = &p->ctx->playback_state;
     double rate = p->ctx->media_bitrate / (8 * (state->speed > 0 ? state->speed : 1));
-    uint64_t room = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
+    // Extra room for sustained transfer must not enlarge the seek prefix.
+    uint64_t room = p->ctx->budget.baseline + (p->range_grant ? 0 : p->ctx->budget.desired_extra);
     uint64_t need = mp_curl_restart_bytes(rate, state->cache_wait_seconds,
                                           state->video_fps, p->decoder_bytes, room);
     p->restart_end = need ? p->request_start + need : 0;
@@ -2072,6 +2081,7 @@ static void seek_stream(void *arg)
     p->spares_opened = 0;
     p->seek_probe = true;
     p->seek_pending = p->ctx->state_updates != 0;
+    p->played = p->cache_full = false;
     p->restart_end = 0;
     p->restart_rescued = false;
     p->scrub_end = 0;
@@ -3423,6 +3433,8 @@ static void read_metrics(void *arg)
         uint64_t readable = stream_readable(p);
         uint64_t retained = p->count + p->queued_bytes;
         uint64_t reorder = stream_reorder(p);
+        if (p->stream_id == ctx->stream_id)
+            metrics->range_grant_bytes = p->range_grant;
         metrics->readable_bytes += readable;
         metrics->retained_bytes += retained;
         metrics->reorder_bytes += reorder;
@@ -3836,6 +3848,8 @@ static void apply_playback_state(struct curl_ctx *ctx)
             }
             p->restart_end = 0;
             p->seek_pending = false;
+            if (!state.user_paused && !state.eof)
+                p->played = true;
         }
     }
     ctx->buffer_seconds = MPMAX(0, state.buffer_seconds);
@@ -5246,10 +5260,39 @@ static void size_ranges(struct priv *p)
     if (p->control_phase || p->transitioning || p->opts->max_request_size <= 0 || p->paused)
         return;
     int lanes = MPCLAMP(p->selected_requests, 1, 16);
+    struct curl_ctx *ctx = p->ctx;
+    const struct mp_curl_budget *b = &ctx->budget;
+    uint64_t budget = b->baseline + b->desired_extra;
+    double path_rtt_ms = shortest_rtt_ms(p);
+    double demand = ctx->media_bitrate / 8.0;
+    p->range_grant = 0;
+    if (p->main_playback && path_rtt_ms >= 100 && (film_version(p) == 11 || p->split_h2)) {
+        const struct mp_curl_playback_state *state = &ctx->playback_state;
+        if (state->max_fw_bytes > 0)
+            p->cache_full = state->fw_bytes >= state->max_fw_bytes * (p->cache_full ? .5 : .9);
+        uint64_t room = b->baseline + (b->desired_extra > b->sockets ? b->desired_extra - b->sockets : 0);
+        struct mp_curl_range_plan plan = mp_curl_playback_range(
+            demand, path_rtt_ms / 1000, p->body_seconds, lanes, path_window(p),
+            p->delivered_range, p->opts->max_request_size, room);
+        if (plan.batch && p->played && !p->startup && !p->seek_pending && !state->seeking &&
+            !p->cache_full && !state->eof && !ctx->background_network && !ctx->configured.app_hidden &&
+            atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) == 1)
+        {
+            // The host may lend us space for two batches. Until it does,
+            // only the current allowance less socket commitments is real.
+            uint64_t need = 2 * plan.batch + b->sockets;
+            p->range_grant = need > b->baseline ? need - b->baseline : 0;
+            p->segment_size = plan.piece;
+            p->segment_lanes = lanes;
+            return;
+        }
+        if (plan.batch)
+            budget = b->baseline;
+    }
     // The previous batch covered the path, not each individual lane.
     // Rebalance future ranges only. In-flight ranges keep their offsets.
     p->segment_size = mp_curl_range_for_count(p->segment_size, p->segment_lanes, lanes,
-        p->ctx->budget.baseline + p->ctx->budget.desired_extra, p->opts->max_request_size);
+        budget, p->opts->max_request_size);
     // Startup can raise the count and end in the same step.
     p->segment_lanes = p->startup ? 0 : lanes;
     // Only the requests actually starting share the ring. A ceiling of
@@ -5271,7 +5314,6 @@ static void size_ranges(struct priv *p)
         uint64_t per_lane = mp_curl_range_share(batch, 1, lanes);
         p->segment_size = MPMAX(p->segment_size, MPMIN(p->opts->max_request_size, per_lane));
     }
-    double path_rtt_ms = shortest_rtt_ms(p);
     double ttfb_ms = shorter(p->least_ttfb_ms, p->least_ttfb_before_ms);
     ttfb_ms = ttfb_ms > 0 ? ttfb_ms : p->ttfb_ms;
     // Grow early during startup or from provisional capacity only on a
@@ -5282,7 +5324,6 @@ static void size_ranges(struct priv *p)
     bool provisional = real_high_rtt || p->slow_origin;
     // Larger ranges can hide request overhead, but cannot fix a slow body.
     // Leave small lanes free to compare counts on a serializing origin.
-    double demand = p->ctx->media_bitrate / 8.0;
     // A validated continuation can feed the reader while it arrives.
     // With no more connections available, amortize the measured wait
     // over eight round trips of body data. Keep two batches within the
@@ -5293,7 +5334,6 @@ static void size_ranges(struct priv *p)
     {
         double wait = MPMAX(path_rtt_ms, ttfb_ms) / 1000;
         double bytes = MPMIN(demand / lanes, 8 * wait * p->body_rate);
-        uint64_t budget = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
         uint64_t upper = MPMIN((uint64_t)p->opts->max_request_size, budget / (2 * lanes));
         p->segment_size = MPMAX(p->segment_size, (size_t)MPCLAMP(bytes, 0, upper));
     }
@@ -5322,7 +5362,6 @@ static void size_ranges(struct priv *p)
         capacity = demand;
     if (!(capacity > 0) || (rtt < .1 && !warm))
         return;
-    uint64_t budget = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
     uint64_t denom_lanes = real_high_rtt || warm ? MPMAX(2, lanes) : (uint64_t)p->opts->parallel_requests;
     uint64_t upper = MPMIN(MPMIN((uint64_t)p->opts->max_request_size, 16ULL << 20),
                            budget / (2 * denom_lanes));
@@ -5787,7 +5826,8 @@ static void resume_network(struct curl_ctx *ctx, int64_t now)
         p->capacity_samples = p->answers = 0;
         p->last_body_ns = 0;
         p->least_ttfb_ms = p->least_ttfb_before_ms = p->ttfb_ms = 0;
-        p->connect_rtt_ms = p->body_rate = 0;
+        p->connect_rtt_ms = p->body_rate = p->body_seconds = 0;
+        p->delivered_range = p->range_grant = 0;
         p->primary_response_ns = 0;
         p->startup_ns = now;
         if (ctx->stream_id == p->stream_id)

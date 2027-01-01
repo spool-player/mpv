@@ -617,8 +617,10 @@ struct priv {
     double ttfb_ms;
     double least_ttfb_ms, least_ttfb_before_ms; // on `path`, in 64 answers each
     double body_rate; // bytes/s after the first byte
-    double body_seconds;
-    uint64_t delivered_range, range_grant;
+    uint64_t range_grant;
+    bool nearby;
+    int64_t retry_pair_ns;
+    double single_rate;
     bool played, cache_full;
     int answers; // in the newer ones
     int64_t path, connection; // of the newest connection
@@ -1186,8 +1188,10 @@ static void follow_path(struct priv *p, const struct curl_socket_info *socket)
         return;
     if (p->path && socket->path != p->path) {
         p->least_ttfb_ms = p->least_ttfb_before_ms = p->answers = 0;
-        p->body_rate = p->body_seconds = 0;
-        p->delivered_range = p->range_grant = 0;
+        p->body_rate = 0;
+        p->range_grant = 0;
+        p->nearby = false;
+        p->retry_pair_ns = 0;
     }
     p->path = socket->path;
     p->connection = socket->generation;
@@ -1452,10 +1456,6 @@ static void end_measurement(struct curl_handle_ref *ref, bool succeeded)
                 p->least_ttfb_ms = shorter(p->least_ttfb_ms, latency);
                 double body = MP_TIME_NS_TO_S(ref->last_progress_ns - ref->first_byte_ns);
                 p->body_rate = ref->received / MPMAX(body, 1e-6);
-                if (ref->kind == CURL_HANDLE_DYNAMIC && !p->control_phase) {
-                    p->body_seconds = p->delivered_range ? .75 * p->body_seconds + .25 * body : body;
-                    p->delivered_range = MPMAX(p->delivered_range, ref->received);
-                }
             }
             if (ctx->stream_id == p->stream_id)
                 ctx->ttfb_ms = p->ttfb_ms;
@@ -5264,24 +5264,32 @@ static void size_ranges(struct priv *p)
     const struct mp_curl_budget *b = &ctx->budget;
     uint64_t budget = b->baseline + b->desired_extra;
     double path_rtt_ms = shortest_rtt_ms(p);
-    double demand = ctx->media_bitrate / 8.0;
+    double demand = MPMAX(ctx->media_bitrate, ctx->declared_bitrate) / 8.0;
+    // A seek briefly has neither a socket nor a new reply. Keep the
+    // previous loan until we know the path of the new connection.
+    if (p->range_grant && (p->seek_pending || ctx->playback_state.seeking) && path_rtt_ms <= 0)
+        return;
     p->range_grant = 0;
+    if (p->nearby) {
+        p->segment_size = mp_curl_range_for_count(1 << 20, 0, lanes, budget, p->opts->max_request_size);
+        p->segment_lanes = lanes;
+        return;
+    }
     if (p->main_playback && path_rtt_ms >= 100 && (film_version(p) == 11 || p->split_h2)) {
         const struct mp_curl_playback_state *state = &ctx->playback_state;
         if (state->max_fw_bytes > 0)
             p->cache_full = state->fw_bytes >= state->max_fw_bytes * (p->cache_full ? .5 : .9);
-        uint64_t room = b->baseline + (b->desired_extra > b->sockets ? b->desired_extra - b->sockets : 0);
+        uint64_t extra = b->desired_extra > b->sockets ? b->desired_extra - b->sockets : 0;
         struct mp_curl_range_plan plan = mp_curl_playback_range(
-            demand, path_rtt_ms / 1000, p->body_seconds, lanes, path_window(p),
-            p->delivered_range, p->opts->max_request_size, room);
-        if (plan.batch && p->played && !p->startup && !p->seek_pending && !state->seeking &&
-            !p->cache_full && !state->eof && !ctx->background_network && !ctx->configured.app_hidden &&
+            demand, path_rtt_ms / 1000, lanes, p->opts->max_request_size, b->baseline / 2 + extra);
+        if (plan.batch && (!p->cache_full || state->seeking || p->seek_pending) &&
+            (!state->eof || state->seeking || p->seek_pending) &&
+            !ctx->background_network && !ctx->configured.app_hidden &&
             atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) == 1)
         {
-            // The host may lend us space for two batches. Until it does,
-            // only the current allowance less socket commitments is real.
-            uint64_t need = 2 * plan.batch + b->sockets;
-            p->range_grant = need > b->baseline ? need - b->baseline : 0;
+            // Ask before the first picture. The ring still owns its
+            // prefix and sibling reserve. Only spend an actual grant.
+            p->range_grant = plan.batch + b->sockets;
             p->segment_size = plan.piece;
             p->segment_lanes = lanes;
             return;
@@ -5569,6 +5577,37 @@ static void update_adaptation(struct priv *p)
     if (!p->phase_wall_ns)
         reset_phase(p, now);
     struct mp_curl_observation o = stream_observation(p, now);
+    if (p->nearby) {
+        // Measure the ordered prefix even when the reader is starving.
+        // A second connection must improve it within two seconds.
+        int count = p->selected_requests;
+        if (now - p->phase_wall_ns < MP_TIME_S_TO_NS(count == 1 ? 1 : 2))
+            return;
+        if (!o.paused && !o.seeking && !o.foreign && !o.retrying && !o.eof &&
+            !o.blocked && o.buffer_valid && o.buffer_seconds < 2 && o.storage_ratio < .1)
+        {
+            if (count == 1 && p->lane_limit > 1 && now >= p->retry_pair_ns &&
+                o.capacity < o.demand_bps / 8 && !ctx->configured.app_hidden &&
+                atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) == 1)
+            {
+                p->single_rate = o.capacity;
+                p->selected_requests = 2;
+            } else if (count > 1 && (o.capacity < o.demand_bps / 8 ||
+                       o.capacity <= p->single_rate * 1.1)) {
+                p->selected_requests = 1;
+                p->retry_pair_ns = now + MP_TIME_S_TO_NS(600);
+            }
+        }
+        if (ctx->stream_id == p->stream_id) {
+            ctx->selected_requests = p->selected_requests;
+            if (p->phase_active_ns && !o.blocked) {
+                ctx->capacity = o.capacity;
+                ctx->capacity_samples = ++p->capacity_samples;
+            }
+        }
+        reset_phase(p, now);
+        return;
+    }
     mp_curl_controller_tick(&p->controller, &o);
     bool refill = p->controller.refill_ns == now;
     bool complete = p->control_phase && p->control_started_ns && p->ordered_pos >= p->control_end;
@@ -5826,8 +5865,10 @@ static void resume_network(struct curl_ctx *ctx, int64_t now)
         p->capacity_samples = p->answers = 0;
         p->last_body_ns = 0;
         p->least_ttfb_ms = p->least_ttfb_before_ms = p->ttfb_ms = 0;
-        p->connect_rtt_ms = p->body_rate = p->body_seconds = 0;
-        p->delivered_range = p->range_grant = 0;
+        p->connect_rtt_ms = p->body_rate = 0;
+        p->range_grant = 0;
+        p->nearby = false;
+        p->retry_pair_ns = 0;
         p->primary_response_ns = 0;
         p->startup_ns = now;
         if (ctx->stream_id == p->stream_id)
@@ -6401,12 +6442,19 @@ static bool serving_http1(struct curl_handle_ref *ref)
 // replies have beaten it by the time for another reply. Keep the original
 // alive so a wrong prediction never discards work.
 static bool rescue_head(struct priv *p, struct dynamic_request *spare,
-                        struct range_desc *head, int64_t now)
+                        struct range_desc *head, int64_t now, bool passed)
 {
     struct dynamic_request *r = head->request;
     if (!r || !r->ref.pool || r->ref.blocked || p->ctx->playback_paused ||
-        p->ctx->background_network || p->lane_limit < p->opts->parallel_requests ||
-        p->served_ranges - r->served_at_start < MPMIN(2, p->selected_requests - 1))
+        p->ctx->background_network || !serving_http1(&r->ref))
+        return false;
+    // A trickle can keep the inactivity clock fresh until the queue
+    // fills. Compare with connections which have already finished a
+    // later piece. Never open another socket on this evidence.
+    double age = MP_TIME_NS_TO_S(now - r->ref.started_ns);
+    bool faster = passed && age > 0 && faster_idle_connection(p, now, r->ref.received / age);
+    if (!faster && (p->lane_limit < p->opts->parallel_requests ||
+        p->served_ranges - r->served_at_start < MPMIN(2, p->selected_requests - 1)))
         return false;
     double response = shorter(p->least_ttfb_ms, p->least_ttfb_before_ms);
     // The first interval is the original request's own response
@@ -6414,7 +6462,7 @@ static bool rescue_head(struct priv *p, struct dynamic_request *spare,
     double wait = 2 * MPMAX(1, MPMAX(shortest_rtt_ms(p), response));
     if (r->ref.first_byte_ns)
         wait = MPMAX(wait, 50);
-    if (now - r->ref.last_progress_ns < MP_TIME_MS_TO_NS(wait) || !serving_http1(&r->ref))
+    if (!faster && now - r->ref.last_progress_ns < MP_TIME_MS_TO_NS(wait))
         return false;
     spare->ref.fresh_connection = false;
     if (!start_range_transfer(spare, head))
@@ -6572,7 +6620,11 @@ static void fill_dynamic(struct priv *p)
             .prefix_wait_ns = now - progress_ns,
             .seeking = p->ctx->playback_seeking,
         };
-        p->selected_requests = mp_curl_controller_startup_requests(&p->controller, &sin);
+        // A burst from eight idle sockets can overflow a nearby TV's
+        // adapter even when a single socket easily carries the film.
+        p->nearby = !sin.secondary && !sin.fixed_requests && sin.independent &&
+            measured_rtt_ms > 0 && measured_rtt_ms <= 10 && sin.demand_bps >= 75e6;
+        p->selected_requests = p->nearby ? 1 : mp_curl_controller_startup_requests(&p->controller, &sin);
         if (overlap && p->next_schedule == p->primary_end && p->selected_requests > 1 &&
             !p->controller.preferred && p->ctx->media_bitrate > 0)
             p->segment_size = MPMAX(p->segment_size, initial_range_size(p, 1));
@@ -6668,6 +6720,7 @@ static void fill_dynamic(struct priv *p)
     const struct mp_curl_playback_state *state = &p->ctx->playback_state;
     bool opening = !p->seek_pending && (!state->restart_complete || state->paused_for_cache);
     struct range_desc *late = NULL;
+    bool passed = false;
     if (scheduled && !p->retry.pending && !p->control_phase) {
         // The probe is the first lane of the opening batch. Protect the
         // first missing range, then let free lanes build the reserve
@@ -6677,13 +6730,24 @@ static void fill_dynamic(struct priv *p)
                         p->ordered_pos - p->primary_end < MPMIN(batch, p->segment_size);
         // Only one lane can race a missing suffix. Keep the rest
         // serving the film while the reader waits behind a gap.
-        if (!unread && p->range_count && stream_reorder(p) > 0 &&
-            film_version(p) == 11)
-        {
-            struct range_desc *head = &p->ranges[p->range_head];
-            if (!head->complete && !head->rescued && !head->challenger &&
-                (p->validator || !head->received))
-                late = head;
+        if (p->range_count && film_version(p) == 11 && stream_reorder(p) > 0) {
+            uint64_t available = mp_curl_budget_raw_available(&p->ctx->budget);
+            bool tight = room < lanes || available <= p->segment_size + MPMIN(1 << 20, p->ctx->budget.baseline / 4);
+            for (int i = 0; i < p->range_count && (!unread || tight); i++) {
+                struct range_desc *head = &p->ranges[(p->range_head + i) % p->num_ranges];
+                if (!late && !head->complete) {
+                    if (head->rescued || head->challenger || (!p->validator && head->received))
+                        break;
+                    late = head;
+                    if (tight) {
+                        passed = true;
+                        break;
+                    }
+                } else if (late && head->complete) {
+                    passed = true;
+                    break;
+                }
+            }
         }
     }
     mp_mutex_unlock(&p->mtx);
@@ -6693,7 +6757,7 @@ static void fill_dynamic(struct priv *p)
     if (unread && atomic_load(&p->global->hold_readahead))
         return;
     int wanted = lanes - scheduled;
-    if (!p->retry.pending && wanted > 0 && room < wanted && unread >= p->segment_size) {
+    if (!late && !p->retry.pending && wanted > 0 && room < wanted && unread >= p->segment_size) {
         begin_ring_wait(p, mp_time_ns());
         return;
     }
@@ -6701,7 +6765,7 @@ static void fill_dynamic(struct priv *p)
         struct dynamic_request *request = &p->requests[n];
         if ((probe && n == 0) || request->ref.pool)
             continue;
-        if (late && rescue_head(p, request, late, now)) {
+        if (late && rescue_head(p, request, late, now, passed)) {
             late = NULL;
             scheduled++;
             continue;
@@ -6714,6 +6778,12 @@ static void fill_dynamic(struct priv *p)
         // Beyond the decoder prefix allow the reader to keep going
         // one range at a time, without queuing a speculative batch.
         if (scrubbing && p->next_schedule >= p->scrub_end && (scheduled || unread))
+            break;
+        // The racing suffix uses its original allocation. Keep at
+        // most one batch behind the first hole, even with a larger
+        // grant left over from another count or an earlier seek.
+        if (p->range_grant && !p->retry.pending && !p->control_phase &&
+            p->next_schedule - p->ordered_pos >= p->segment_size * lanes)
             break;
         if (wait_for_head || (late && scheduled + 1 == lanes))
             break;

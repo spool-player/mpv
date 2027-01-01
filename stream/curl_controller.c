@@ -298,6 +298,9 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
         // another handshake for little gain on the opening prefix.
         if (in->independent && in->rtt_ms >= 100) {
             double lanes = ceil(demand_bps / 8 * rtt_s / (14600 * 32));
+            // A TV can spend its entire opening batch in one RTT.
+            if (in->rtt_ms >= 250 && demand_bps / 8 * rtt_s >= 2 * MIB)
+                lanes = 16;
             if (lanes > warmup_lanes)
                 warmup_lanes = (int)fmin(maximum, lanes);
         }
@@ -781,33 +784,19 @@ static uint64_t minimum(uint64_t a, uint64_t b)
     return a < b ? a : b;
 }
 
-struct mp_curl_range_plan mp_curl_playback_range(double demand, double rtt, double body,
-    int lanes, uint64_t window, uint64_t delivered, uint64_t maximum, uint64_t room)
+struct mp_curl_range_plan mp_curl_playback_range(double demand, double rtt, int lanes,
+                                                uint64_t maximum, uint64_t room)
 {
-    // A megabyte in a single round trip already takes half the opening
-    // batch on a TV. On shorter paths a long body can just be a slow line.
-    if (!(rtt >= .1 && demand * rtt >= MIB) || lanes < 1 || lanes > 16)
+    // On a long path even 23 Mbit/s can occupy most of a TV's opening
+    // batch. A slow reply alone says nothing about distance.
+    if (!(rtt >= .1 && demand * rtt >= .75 * MIB) || lanes < 1 || lanes > 16)
         return (struct mp_curl_range_plan){0};
 
-    // Leave two requests' worth of time at playback rate. A tiny piece
-    // can finish in an instant, so allow at least three round trips of
-    // body (one GET in four). Bound the effect of a stalled connection.
-    double seconds = rtt + clamp(body, 3 * rtt, 7 * rtt);
-    // Whole MiB keep small changes in the measured rate from moving the
-    // memory grant. At 150 Mbit/s and 400 ms this is 16 x 4 MiB.
-    uint64_t target = round(fmin(16, 2 * demand * seconds / lanes / MIB)) * MIB;
-    // An extra socket can carry a window of its own. Never divide the
-    // piece already delivered on this path when adding more sockets.
-    if (window > target)
-        target = window;
-    if (delivered > target)
-        target = delivered;
-    target = minimum(target, maximum);
-
-    // Probe twice what a young socket has carried. Ask for room for the
-    // whole batch now so growth need not wait for another memory sample.
-    uint64_t probe = 2 * (delivered > 64 * 1024 ? delivered : 64 * 1024);
-    uint64_t piece = mp_curl_range_for_count(minimum(target, probe), 0, lanes, room, maximum);
+    // Eight sockets should cover four round trips. More sockets each
+    // get the same piece. A single large window or stalled body must
+    // never inflate the whole batch. 60/300 gives 2 MiB, 150/400 4 MiB.
+    uint64_t target = minimum(maximum, (uint64_t)clamp(ceil(demand * rtt / (2 * MIB)), 1, 16) * MIB);
+    uint64_t piece = minimum(target, room / lanes);
     return (struct mp_curl_range_plan){target * lanes, piece};
 }
 

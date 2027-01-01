@@ -484,45 +484,26 @@ static void a_refill_divides_the_same_bytes_across_more_lanes(void)
 
 static void distant_playback_needs_more_than_the_opening_batch(void)
 {
-    // 60 Mbit/s at 300 ms. Each new socket has only shown 64 KiB.
-    // Start with the piece that fit at the opening on a small TV. Each
-    // successful round can grow it, even before TCP reports a larger window.
+    // One batch at 60 Mbit/s, 300 ms. Even a very large receive
+    // window must not leave more batches behind a single lost piece.
     const double demand = 60e6 / 8;
-    uint64_t piece = MIB / 4;
-    double elapsed = 0;
-    while (piece < 2 * MIB) {
-        double body = piece / 2000000.0;
-        elapsed += .3 + body;
-        struct mp_curl_range_plan plan = mp_curl_playback_range(
-            demand, .3, body, 8, 65536, piece, 2 * MIB, 32 * MIB);
-        assert(plan.batch == 16 * MIB);
-        assert(plan.piece == 2 * piece);
-        piece = plan.piece;
-    }
-    assert(elapsed < 3);
-    // More connections keep the window already carried by each one.
+    uint64_t piece = 2 * MIB;
     for (int n = 8; n <= 16; n += 4) {
         struct mp_curl_range_plan plan = mp_curl_playback_range(
-            demand, .3, .6, n, 65536, piece, 4 * MIB, 64 * MIB);
+            demand, .3, n, 4 * MIB, 64 * MIB);
         assert(plan.batch == n * piece && plan.piece == piece);
     }
-    // A demonstrated window can exceed the estimate. A slow transfer
-    // can require more too, but the option and the grant are hard caps.
-    assert(mp_curl_playback_range(demand, .3, .6, 8, 3 * MIB, piece,
-                                   4 * MIB, 64 * MIB).piece == 3 * MIB);
-    assert(mp_curl_playback_range(demand, .3, 2, 8, 0, piece,
-                                   4 * MIB, 64 * MIB).piece == 4 * MIB);
-    assert(mp_curl_playback_range(demand, .3, 2, 8, 0, piece,
-                                   MIB, 64 * MIB).batch == 8 * MIB);
+    assert(mp_curl_playback_range(demand, .3, 8, MIB, 64 * MIB).batch == 8 * MIB);
     for (int room = 4; room <= 32; room *= 2) {
         struct mp_curl_range_plan plan = mp_curl_playback_range(
-            demand, .3, .6, 8, 0, piece, 4 * MIB, room * MIB);
-        assert(plan.batch == 16 * MIB && plan.piece == room * MIB / 16);
+            demand, .3, 8, 4 * MIB, room * MIB);
+        assert(plan.batch == 16 * MIB);
+        assert(plan.piece == (room < 16 ? room * MIB / 8 : piece));
     }
     // Waiting for a nearby origin is not distance.
-    assert(!mp_curl_playback_range(23e6 / 8, .027, 3, 8, 0, piece, 4 * MIB, 64 * MIB).batch);
-    assert(!mp_curl_playback_range(23e6 / 8, .1, 3, 8, 0, piece, 4 * MIB, 64 * MIB).batch);
-    assert(!mp_curl_playback_range(200e6 / 8, .002, 3, 8, 0, piece, 4 * MIB, 64 * MIB).batch);
+    assert(!mp_curl_playback_range(23e6 / 8, .027, 8, 4 * MIB, 64 * MIB).batch);
+    assert(!mp_curl_playback_range(23e6 / 8, .1, 8, 4 * MIB, 64 * MIB).batch);
+    assert(!mp_curl_playback_range(200e6 / 8, .002, 8, 4 * MIB, 64 * MIB).batch);
 }
 
 static void sixteen_cold_sockets_can_cover_a_distant_remux(void)
@@ -542,14 +523,14 @@ static void sixteen_cold_sockets_can_cover_a_distant_remux(void)
     in.max_requests = 16;
     in.demand_bps = 60e6;
     in.rtt_ms = 300;
-    assert(mp_curl_controller_startup_requests(NULL, &in) == 8);
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 16);
     const int rooms[] = {36, 72, 128};
     for (int i = 0; i < 3; i++) {
         int room = rooms[i];
         struct mp_curl_range_plan plan = mp_curl_playback_range(
-            150e6 / 8, .4, 1.2, 16, 3 * MIB, 2 * MIB, 4 * MIB, room * MIB);
+            150e6 / 8, .4, 16, 4 * MIB, room * MIB);
         assert(plan.batch == 64 * MIB);
-        assert(plan.piece * 16 == room * MIB / 2);
+        assert(plan.piece * 16 == (room < 64 ? room : 64) * MIB);
     }
 }
 

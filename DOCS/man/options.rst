@@ -6083,7 +6083,7 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     buffered and excludes user pauses. A parallel range refused with 429, or with 503
     while other lanes receive data, lowers the concurrency limit. It rises
     one lane at a time, with longer waits on repeated refusals (up to
-    30 seconds). For HLS, a missing file or one failed segment is skipped.
+    ten minutes). For HLS, a missing file or one failed segment is skipped.
     If a different segment also fails, playback reports a network error.
 
 ``--curl-connect-timeout=<seconds>``

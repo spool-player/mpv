@@ -1771,6 +1771,26 @@ static void choose_measured_stream(struct curl_ctx *ctx)
     select_measured_stream(best);
 }
 
+static void set_playback_paused(struct curl_ctx *ctx, bool paused);
+
+// What the player reported about the film before says nothing about this one,
+// and decisions at its start are made only once.
+static void forget_playback(struct curl_ctx *ctx)
+{
+    mp_mutex_lock(&ctx->state_lock);
+    ctx->state_pending = false;
+    mp_mutex_unlock(&ctx->state_lock);
+    set_playback_paused(ctx, false);
+    ctx->playback_state = (struct mp_curl_playback_state){0};
+    ctx->playback_seeking = false;
+    ctx->buffer_seconds = 0;
+    ctx->state_updates = 0;
+    ctx->demand_started_ns = ctx->demand_window_ns = 0;
+    ctx->demand_ewma = ctx->recent_demand = 0;
+    ctx->observed_bitrate = ctx->video_bitrate = 0;
+    ctx->media_bitrate = ctx->declared_bitrate;
+}
+
 static void add_stream(void *arg)
 {
     struct priv *p = arg;
@@ -1802,12 +1822,10 @@ static void add_stream(void *arg)
         request_failed(p, MPV_ERROR_LOADING_FAILED);
         return;
     }
-    if (!ctx->epoch && !ctx->streams) {
-        ctx->declared_bitrate = ctx->observed_bitrate = ctx->media_bitrate = 0;
-        ctx->demand_started_ns = ctx->demand_window_ns = 0;
-        ctx->video_bitrate = 0;
-        ctx->state_updates = 0;
-    }
+    if (!ctx->epoch && !ctx->streams)
+        ctx->declared_bitrate = 0;
+    if ((p->main_playback && !p->nested) || (!ctx->epoch && !ctx->streams))
+        forget_playback(ctx);
     p->epoch = ctx->epoch ? ctx->epoch : ++ctx->raw_epoch;
     p->stream_id = ++ctx->next_stream_id;
     ctx->spare_seconds = p->opts->spare_seconds;
@@ -7170,9 +7188,23 @@ static void promote_stream(void *arg)
     if (p->main_playback)
         return;
     p->main_playback = true;
-    // It was opened while the film before it played.
-    if (p->ctx->epoch)
+    forget_playback(p->ctx);
+    // It was opened while the film before it played. Take the settings made
+    // for it, and let nothing it measured under the old ones replace them.
+    if (p->ctx->epoch && p->epoch != p->ctx->epoch) {
+        const struct mp_curl_control *policy = &p->ctx->configured;
         p->epoch = p->ctx->epoch;
+        bool limited = p->lane_limit < p->opts->parallel_requests;
+        p->opts->fixed_requests = policy->fixed_requests;
+        p->opts->explore = policy->explore;
+        p->opts->parallel_requests = p->dynamic_started
+            ? MPMIN(policy->max_requests, p->num_requests) : policy->max_requests;
+        p->lane_limit = limited ? MPMIN(p->lane_limit, p->opts->parallel_requests)
+                                : p->opts->parallel_requests;
+        p->selected_requests = MPMIN(p->selected_requests, p->lane_limit);
+        p->controller = (struct mp_curl_controller){0};
+        p->checked_history[0] = p->checked_history[1] = false;
+    }
     select_measured_stream(p);
     if (p->dynamic_started && !p->long_request) {
         // Keep the prefetched ranges and sockets, but measure playback

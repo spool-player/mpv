@@ -2006,6 +2006,67 @@ class CurlTransport(unittest.TestCase):
                 metrics = player.get("curl-transport-metrics")
                 self.assertGreater(metrics["playback-demand-bits-per-second"], rate / 2)
 
+    def test_the_next_file_starts_without_the_rate_of_the_last(self):
+        with Origin(size=12 << 20, latency=.01) as first, Origin(size=4 << 20, latency=.5) as second, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio", "ao-null-untimed": "no",
+                    "demuxer-rawaudio-rate": "192000", "demuxer-readahead-secs": "6",
+                    "curl-parallel-requests": "8"})) as player:
+            first.payload, second.payload = first.pcm, second.pcm
+            player.configure(1, max_requests=8, delivery_bitrate=6144000)
+            player.command("loadfile", first.url)
+            deadline = time.monotonic() + 15
+            while (player.get("time-pos") or 0) < 4 and time.monotonic() < deadline:
+                player.lib.mpv_wait_event(player.handle, .05)
+            self.assertGreater(player.get("curl-transport-metrics")["playback-demand-bits-per-second"], 5000000)
+            player.configure(2, max_requests=8, delivery_bitrate=1536000)
+            player.command("loadfile", second.url, "replace", "-1", "demuxer-rawaudio-rate=48000")
+            seen = []
+            while time.monotonic() < deadline and not (seen and (player.get("time-pos") or 0) > 1):
+                metrics = player.get("curl-transport-metrics")
+                if metrics and second.requests and player.get("path") == second.url:
+                    seen.append((metrics["playback-demand-bits-per-second"], metrics["playback-state-updates"],
+                                 metrics["playback-buffer-seconds"]))
+                player.lib.mpv_wait_event(player.handle, .01)
+            self.assertTrue(seen)
+            self.assertEqual(seen[0], (1536000, 0, 0))
+            self.assertLess(max(demand for demand, _, _ in seen), 3000000)
+
+    def test_an_episode_prepared_long_before_takes_its_settings(self):
+        # Its start was over before the film before it ended.
+        sample = {"requests": 7, "http-version": 11, "range-bytes": 64 << 10,
+                  "ordered-bytes-per-second": 5000000, "ttfb-ms": 20.0,
+                  "source": 2, "samples": 3, "demand-bps": 6144000, "winner": 1}
+        for fixed in (0, 3):
+            with self.subTest(fixed=fixed), Origin(size=7 << 20, latency=.01) as first, \
+                    Origin(size=24 << 20, latency=.02, per_lane=256 << 10) as second, \
+                    contextlib.closing(Player(LIBRARY, **{
+                        "prefetch-playlist": "yes", "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                        "ao-null-untimed": "no", "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "6",
+                        "curl-parallel-requests": "8", "curl-http-mode": "http1"})) as player:
+                first.payload, second.payload = first.pcm, second.pcm
+                player.configure(1, max_requests=8, delivery_bitrate=6144000)
+                player.command("loadfile", first.url)
+                player.command("loadfile", second.url, "append")
+                deadline = time.monotonic() + 25
+                prepared = described = None
+                while time.monotonic() < deadline and not (
+                        player.get("playlist-pos") == 1 and (player.get("time-pos") or 0) > 9):
+                    if prepared is None and len(second.requests) > 1:
+                        prepared = time.monotonic()
+                    if prepared and not described and time.monotonic() - prepared > 3:
+                        self.assertEqual(player.get("playlist-pos"), 0)
+                        player.configure(2, max_requests=8, delivery_bitrate=6144000, explore=False,
+                                         fixed_requests=fixed,
+                                         primary_origin=second.url.rsplit("/", 1)[0],
+                                         transport_samples=[{**sample, "updated-at-ms": int(time.time() * 1000)}])
+                        described = True
+                    player.lib.mpv_wait_event(player.handle, .02)
+                self.assertTrue(described)
+                metrics = player.get("curl-transport-metrics")
+                self.assertEqual(metrics["selected-requests"], fixed or 7)
+                if not fixed:
+                    self.assertIn((7, 1), [(s["requests"], s["winner"]) for s in metrics["transport-samples"]])
+
     def test_full_main_cache_does_not_hide_busy_external_audio(self):
         if not shutil.which("ffmpeg"):
             self.skipTest("ffmpeg is required for the local video track")

@@ -482,6 +482,77 @@ static void a_refill_divides_the_same_bytes_across_more_lanes(void)
     assert(mp_curl_range_share(65536, 2, 8) == 65536);
 }
 
+static void distant_playback_needs_more_than_the_opening_batch(void)
+{
+    // 60 Mbit/s at 300 ms. Each new socket has only shown 64 KiB.
+    // Start with the piece that fit at the opening on a small TV. Each
+    // successful round can grow it, even before TCP reports a larger window.
+    const double demand = 60e6 / 8;
+    uint64_t piece = MIB / 4;
+    double elapsed = 0;
+    while (piece < 2 * MIB) {
+        double body = piece / 2000000.0;
+        elapsed += .3 + body;
+        struct mp_curl_range_plan plan = mp_curl_playback_range(
+            demand, .3, body, 8, 65536, piece, 2 * MIB, 32 * MIB);
+        assert(plan.batch == 16 * MIB);
+        assert(plan.piece == 2 * piece);
+        piece = plan.piece;
+    }
+    assert(elapsed < 3);
+    // More connections keep the window already carried by each one.
+    for (int n = 8; n <= 16; n += 4) {
+        struct mp_curl_range_plan plan = mp_curl_playback_range(
+            demand, .3, .6, n, 65536, piece, 4 * MIB, 64 * MIB);
+        assert(plan.batch == n * piece && plan.piece == piece);
+    }
+    // A demonstrated window can exceed the estimate. A slow transfer
+    // can require more too, but the option and the grant are hard caps.
+    assert(mp_curl_playback_range(demand, .3, .6, 8, 3 * MIB, piece,
+                                   4 * MIB, 64 * MIB).piece == 3 * MIB);
+    assert(mp_curl_playback_range(demand, .3, 2, 8, 0, piece,
+                                   4 * MIB, 64 * MIB).piece == 4 * MIB);
+    assert(mp_curl_playback_range(demand, .3, 2, 8, 0, piece,
+                                   MIB, 64 * MIB).batch == 8 * MIB);
+    for (int room = 4; room <= 32; room *= 2) {
+        struct mp_curl_range_plan plan = mp_curl_playback_range(
+            demand, .3, .6, 8, 0, piece, 4 * MIB, room * MIB);
+        assert(plan.batch == 16 * MIB && plan.piece == room * MIB / 16);
+    }
+    // Waiting for a nearby origin is not distance.
+    assert(!mp_curl_playback_range(23e6 / 8, .027, 3, 8, 0, piece, 4 * MIB, 64 * MIB).batch);
+    assert(!mp_curl_playback_range(23e6 / 8, .1, 3, 8, 0, piece, 4 * MIB, 64 * MIB).batch);
+    assert(!mp_curl_playback_range(200e6 / 8, .002, 3, 8, 0, piece, 4 * MIB, 64 * MIB).batch);
+}
+
+static void sixteen_cold_sockets_can_cover_a_distant_remux(void)
+{
+    struct mp_curl_startup_input in = {
+        .max_requests = 16, .independent = true,
+        .demand_bps = 150e6, .rtt_ms = 400, .receive_window_bytes = 3 * MIB,
+    };
+    // 7.5 MB per round trip. IW10 after five doublings on sixteen
+    // sockets is 7.48 MB. One shared socket cannot do this.
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 16);
+    in.independent = false;
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 8);
+    in.independent = true;
+    in.max_requests = 7;
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 7);
+    in.max_requests = 16;
+    in.demand_bps = 60e6;
+    in.rtt_ms = 300;
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 8);
+    const int rooms[] = {36, 72, 128};
+    for (int i = 0; i < 3; i++) {
+        int room = rooms[i];
+        struct mp_curl_range_plan plan = mp_curl_playback_range(
+            150e6 / 8, .4, 1.2, 16, 3 * MIB, 2 * MIB, 4 * MIB, room * MIB);
+        assert(plan.batch == 64 * MIB);
+        assert(plan.piece * 16 == room * MIB / 2);
+    }
+}
+
 static void a_raised_count_leaves_room_behind_a_gap(void)
 {
     for (uint64_t ring = 4 * MIB; ring <= 8 * MIB; ring *= 2) {
@@ -1556,6 +1627,8 @@ int main(void)
     seek_leaves_the_old_trial_behind();
     seeks_bound_speculative_bytes();
     a_refill_divides_the_same_bytes_across_more_lanes();
+    sixteen_cold_sockets_can_cover_a_distant_remux();
+    distant_playback_needs_more_than_the_opening_batch();
     a_raised_count_leaves_room_behind_a_gap();
     restart_covers_decoder_and_cache();
     only_recent_delivery_earns_a_larger_piece();

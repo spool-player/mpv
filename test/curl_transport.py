@@ -383,6 +383,7 @@ class Origin:
         self.pause_started = threading.Event()
         self.pause_window = None
         self.connections = 0
+        self.sockets = set()
         self.active = 0
         self.reject = None  # under lock, (path, offset) -> (HTTP status, Retry-After) or None
         self.lock = threading.Lock()
@@ -407,6 +408,7 @@ class Origin:
             def setup(self):
                 with origin.lock:
                     origin.connections += 1
+                    origin.sockets.add(self.request)
                     if connection_limit:
                         origin.open_connections += 1
                 if origin.handshake_delay:
@@ -420,6 +422,8 @@ class Origin:
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 finally:
+                    with origin.lock:
+                        origin.sockets.discard(self.request)
                     if connection_limit:
                         with origin.admission:
                             origin.admitted.discard(self)
@@ -644,6 +648,25 @@ class Origin:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
+
+    @contextlib.contextmanager
+    def offline(self):
+        # Every connection is lost and new ones are refused.
+        address, handler = self.server.server_address, self.server.RequestHandlerClass
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+        with self.lock:
+            for connection in self.sockets:
+                with contextlib.suppress(OSError):
+                    connection.shutdown(socket.SHUT_RDWR)
+        try:
+            yield
+        finally:
+            self.server = http.server.ThreadingHTTPServer(address, handler)
+            self.server.daemon_threads = True
+            self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+            self.thread.start()
 
     @contextlib.contextmanager
     def full_queue(self):
@@ -990,6 +1013,38 @@ class CurlTransport(unittest.TestCase):
                         result = player.play(origin.url, timeout=9)
                     self.assertEqual(result["metrics"]["selected-requests"], limit)
                     self.assertEqual(origin.excess_connections, refused)
+
+    def test_an_outage_is_no_connection_limit(self):
+        # Every connection fails at once, and so do the first retries.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+        for jump in (False, True):
+            with self.subTest(jump=jump), Origin(size=8 << 20, latency=.02, per_lane=1 << 20,
+                                                 etag='"file"') as origin:
+                origin.payload = origin.pcm
+                started = threading.Event()
+
+                def record(path, start):
+                    if start >= 2 << 20:
+                        started.set()
+
+                def lose_network(player):
+                    self.assertTrue(started.wait(5))
+                    with origin.offline():
+                        time.sleep(.6)
+                        if jump:
+                            player.command("seek", 25, "absolute+exact")
+                        time.sleep(.3)
+
+                origin.reject = record
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    result = player.play(origin.url, loaded=lose_network, timeout=15)
+                self.assertGreater(result["metrics"]["retry-attempts"], 0)
+                self.assertEqual(result["metrics"]["selected-requests"], 4)
+                # Nor does it teach the next film anything.
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    result = player.play(origin.url, timeout=9)
+                self.assertEqual(result["metrics"]["selected-requests"], 4)
 
     def test_surviving_connection_gets_the_full_ring(self):
         with Origin(size=4 << 20, latency=.02, per_lane=4 << 20,

@@ -431,7 +431,10 @@ struct preconnect {
 struct server_retry {
     int64_t resume_ns, deadline_ns, refusal_ns;
     int pending;
+    int lanes, requests;  // before the first refusal
     bool primary, peer_served, must_wait;
+    bool limited;         // the server said so: 403 or 429
+    bool outage;          // a retry failed too, and nobody was served meanwhile
 };
 
 // One ordered byte range of the parallel queue. Its storage belongs to the
@@ -546,6 +549,7 @@ struct priv {
     struct server_retry retry;
     int lane_limit;
     int64_t recover_lane_ns, last_body_ns;
+    int64_t restored_ns;
     int64_t next_spare_ns;
     int spares_opened;
     int recover_requests;
@@ -1356,11 +1360,34 @@ static void limit_lanes(struct priv *p, int limit, int64_t now)
     p->phase_invalid = true;
 }
 
+// A network or a server that was away refuses every connection, which says
+// nothing about how many it admits. Without this each lost lane would take
+// a minute to return, and only behind a cache that one lane cannot fill.
+static void forget_outage(struct priv *p, int64_t now)
+{
+    struct server_retry *retry = &p->retry;
+    if (!retry->refusal_ns || retry->peer_served || retry->limited)
+        return;
+    retry->refusal_ns = 0;
+    retry->outage = false;
+    // Refused again at once: then it was a limit after all.
+    if (p->restored_ns && now - p->restored_ns < MP_TIME_S_TO_NS(10))
+        return;
+    p->restored_ns = now;
+    p->lane_limit = retry->lanes;
+    p->selected_requests = retry->requests;
+    if (p->ctx->stream_id == p->stream_id)
+        p->ctx->selected_requests = p->selected_requests;
+    p->phase_invalid = true;
+    MP_VERBOSE(p, "back after an outage, %d requests\n", p->selected_requests);
+}
+
 static void retry_succeeded(struct priv *p, bool *pending)
 {
     if (*pending) {
         *pending = false;
         p->retry.pending--;
+        forget_outage(p, mp_time_ns());
         // A 403 can also mean this link has expired. Only teach other
         // streams once the rejected bytes arrive on the same link.
         if (!p->retry.pending && p->retry.refusal_ns) {
@@ -1369,6 +1396,8 @@ static void retry_succeeded(struct priv *p, bool *pending)
             p->retry.refusal_ns = 0;
             p->retry.peer_served = false;
         }
+        if (!p->retry.pending)
+            p->retry.limited = p->retry.outage = false;
     }
 }
 
@@ -1770,6 +1799,8 @@ static void seek_stream(void *arg)
     // outage. The first successful read at the new offset ends it.
     int64_t deadline = mp_curl_seek_deadline(learning_time(p->ctx, mp_time_ns()),
                                              p->retry.deadline_ns, p->retry.pending);
+    if (p->retry.outage)
+        forget_outage(p, mp_time_ns());
     p->cancelled_peer = (p->requests_before_refusal || p->lane_limit == 1) && p->learning_active;
     if (p->lane_limit == 1)
         clear_warm_requests(p);
@@ -5996,12 +6027,24 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
     bool served = p->last_body_ns >= ref->started_ns;
     bool extra = range && p->selected_requests > 1 && (served || p->learning_active) &&
                  (status == 403 || status == 429 || status == 503 || closed);
+    int *attempts = range ? &range->retry_count : &p->retry_count;
+    if (p->retry.refusal_ns && *attempts && !served && (!status || status >= 500)) {
+        p->retry.outage = true;
+        p->retry.peer_served = false;
+    }
     if (extra) {
+        if (!p->retry.refusal_ns) {
+            p->retry.lanes = p->lane_limit;
+            p->retry.requests = p->selected_requests;
+        }
         // Stop adding work immediately. A peer may still be connecting.
         // Only overlapping body data makes this a lesson for another play.
+        // A lost connection also follows such data when the network goes
+        // away. There only a peer that delivers afterwards proves a limit.
         limit_lanes(p, MPMIN(p->learning_active, p->selected_requests - 1), now);
         p->retry.refusal_ns = now;
-        p->retry.peer_served |= served;
+        p->retry.peer_served |= served && !closed;
+        p->retry.limited |= status == 403 || status == 429;
     }
     // On a one-request server the first GET after cancellation can race
     // the old socket closing. Back off once before treating it as a refusal
@@ -6031,7 +6074,6 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
         }
         return true;
     }
-    int *attempts = range ? &range->retry_count : &p->retry_count;
     if (!server_busy(status) && !overlap && !extra) {
         if (!is_recoverable_error(code) || *attempts >= p->opts->max_retries)
             return false;

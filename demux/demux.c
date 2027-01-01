@@ -509,6 +509,16 @@ static uint64_t get_forward_buffered_bytes(struct demux_stream *ds)
     return ds->queue->tail_cum_pos - ds->reader_head->cum_pos;
 }
 
+static void update_cache_room(struct demux_internal *in, uint64_t fw_bytes)
+{
+    if (!in->d_thread->stream)
+        return;
+    // The backward cache can borrow unused forward bytes too.
+    uint64_t back = MPMIN(in->total_bytes - fw_bytes, in->max_bytes_bw);
+    uint64_t used = in->total_bytes - back;
+    in->d_thread->stream->cache_room = in->max_bytes - MPMIN(used, in->max_bytes);
+}
+
 #if 0
 // very expensive check for redundant cached queue state
 static void check_queue_consistency(struct demux_internal *in)
@@ -2429,12 +2439,7 @@ static bool read_packet(struct demux_internal *in)
     uint64_t total_fw_bytes = 0;
     for (int n = 0; n < in->num_streams; n++)
         total_fw_bytes += get_forward_buffered_bytes(in->streams[n]->ds);
-    if (in->d_thread->stream) {
-        // The backward cache can borrow unused forward bytes too.
-        uint64_t back = MPMIN(in->total_bytes - total_fw_bytes, in->max_bytes_bw);
-        uint64_t used = in->total_bytes - back;
-        in->d_thread->stream->cache_room = in->max_bytes - MPMIN(used, in->max_bytes);
-    }
+    update_cache_room(in, total_fw_bytes);
     if (in->hyst_bytes > 0 && total_fw_bytes <= in->hyst_bytes)
         in->hyst_active = false;
     for (int n = 0; n < in->num_streams; n++) {
@@ -2586,6 +2591,12 @@ static void prune_old_packets(struct demux_internal *in)
 {
     mp_assert(in->current_range == in->ranges[in->num_ranges - 1]);
 
+    // The pieces of a distant film are on their way in the space that is left.
+    // Packets already played must not borrow it, for the reserve is then empty
+    // and still has no room.
+    bool donate = in->d_user->opts->donate_fw &&
+        !(in->d_thread->stream && in->d_thread->stream->distant);
+
     // It's not clear what the ideal way to prune old packets is. For now, we
     // prune the oldest packet runs, as long as the total cache amount is too
     // big.
@@ -2598,7 +2609,7 @@ static void prune_old_packets(struct demux_internal *in)
         uint64_t max_avail = in->max_bytes_bw;
         // Backward cache (if enabled at all) can use unused forward cache.
         // Still leave 1 byte free, so the read_packet logic doesn't get stuck.
-        if (max_avail && in->max_bytes > (fw_bytes + 1) && in->d_user->opts->donate_fw)
+        if (max_avail && in->max_bytes > (fw_bytes + 1) && donate)
             max_avail += in->max_bytes - (fw_bytes + 1);
         if (in->total_bytes - fw_bytes <= max_avail)
             break;
@@ -2742,6 +2753,16 @@ static void execute_seek(struct demux_internal *in)
 
     if (in->recorder)
         mp_recorder_mark_discontinuity(in->recorder);
+
+    if (in->d_thread->stream && in->d_thread->stream->distant) {
+        // The new place needs its first pieces all at once. Do not wait for
+        // its packets to push out the old ones.
+        prune_old_packets(in);
+        uint64_t fw_bytes = 0;
+        for (int n = 0; n < in->num_streams; n++)
+            fw_bytes += get_forward_buffered_bytes(in->streams[n]->ds);
+        update_cache_room(in, fw_bytes);
+    }
 
     mp_mutex_unlock(&in->lock);
 

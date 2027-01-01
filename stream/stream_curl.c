@@ -8522,6 +8522,7 @@ static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
     }
     s->cache_room -= MPMIN(s->cache_room, copy);
     p->cache_room = s->cache_room;
+    s->distant = p->distant;
     p->delivered_bytes += copy;
     s->read_error = copy ? 0 : p->stream_error;
     update_gap(p, 0);
@@ -8548,6 +8549,9 @@ static int curl_seek(struct stream *s, int64_t pos)
     p->opening_size = p->opening_pos = 0;
     p->reading_tail = false;
     p->read_pos = pos;
+    mp_mutex_lock(&p->mtx);
+    p->cache_room = s->cache_room;
+    mp_mutex_unlock(&p->mtx);
     mp_dispatch_run(p->ctx->dispatch, seek_stream, &seek);
     return 1;
 }
@@ -8694,6 +8698,8 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     // Only supported URLs are supposed to reach here.
     mp_assert(p->scheme);
     p->content_size = -1;
+    // No packets are cached before the first read. Only the loan is a limit.
+    s->cache_room = p->cache_room = SIZE_MAX;
     p->icy = mp_icy_new(p);
     if (args->special_arg) {
         const struct curl_open_args *oa = args->special_arg;

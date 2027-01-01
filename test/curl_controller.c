@@ -1457,6 +1457,28 @@ static void a_short_reserve_needs_at_least_one_full_step(void)
     assert(c.target_requests == 16 && c.refill_floor == 16);
 }
 
+static void a_cache_stop_hides_the_deficit_in_the_buffer_slope(void)
+{
+    // Eight sockets at 6 Mbit/s on a 60 Mbit/s film. The cache is
+    // growing only because the picture is stopped. Later pieces have
+    // overtaken the front, but even all arrivals are short of demand.
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(8);
+    o.max_requests = 16;
+    o.demand_bps = 60e6;
+    o.capacity = 5e6;
+    o.buffer_seconds = .25;
+    o.waiting_for_cache = o.prefix_incomplete = o.reorder_growing = true;
+    mp_curl_controller_tick(&c, &o);
+    o.now_ns += SECOND;
+    o.ordered_bytes += 5000000;
+    o.buffer_seconds += 5.0 / 7.5;
+    o.received_per_second = 8 * 750000;
+    mp_curl_controller_tick(&c, &o);
+    assert(c.buffer_slope > 0);
+    assert(c.target_requests == 16 && c.action == MP_CURL_RESTORE && !c.experiment);
+}
+
 static void a_thin_cache_needs_more_than_playback_rate(void)
 {
     enum { THIN, WAITING, NO_GAIN, FAST, ENOUGH };
@@ -1687,6 +1709,7 @@ int main(void)
     seek_leaves_the_old_trial_behind();
     seeks_bound_speculative_bytes();
     a_refill_divides_the_same_bytes_across_more_lanes();
+    a_cache_stop_hides_the_deficit_in_the_buffer_slope();
     widen_only_for_independent_sockets_on_a_distant_path();
     sixteen_cold_sockets_can_cover_a_distant_remux();
     distant_playback_needs_more_than_the_opening_batch();

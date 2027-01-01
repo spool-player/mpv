@@ -1,5 +1,4 @@
 #include "test_utils.h"
-#include "audio/out/pcm_history.h"
 #include "player/starfish_cache.h"
 #include "player/starfish_rate.h"
 #include "video/out/starfish/starfish_clock.h"
@@ -100,36 +99,10 @@ static void test_cache(void)
     assert_true(starfish_cache_action(true, true, false, false, true, 1, 4, 1) == SF_RUN);
 }
 
-static void test_pcm(void)
-{
-    uint16_t data[2][8], left[8], right[8];
-    void *planes[] = {left, right};
-    struct pcm_history h = {.data = (uint8_t *)data, .capacity = 8, .planes = 2, .stride = 2};
-    // Wrap the device buffer, then lose the last six samples on reset.
-    for (int start = 0; start < 12; start += 4) {
-        for (int n = 0; n < 4; ++n) {
-            left[n] = start + n;
-            right[n] = start + n + 100;
-        }
-        pcm_history_store(&h, planes, 4);
-    }
-    pcm_history_hold(&h, 6);
-    assert_true(pcm_history_restore(&h, planes, 3) == 3);
-    assert_true(left[0] == 6 && left[1] == 7 && left[2] == 8);
-    // The device played two of those three before the next hold.
-    pcm_history_hold(&h, 1);
-    assert_true(pcm_history_restore(&h, planes, 8) == 4);
-    for (int n = 0; n < 4; ++n) {
-        assert_true(left[n] == 8 + n);
-        assert_true(right[n] == 108 + n);
-    }
-    assert_true(h.pending == 0);
-}
 
 int main(void)
 {
     test_cache();
-    test_pcm();
     test_rate_probe();
     // getCurrentPlaytime holds each displayed PTS until the next frame.
     // Start and resume must lock even at the worst phase of a 24 Hz frame.

@@ -40,7 +40,6 @@
 #include "demux/demux.h"
 #include "demux/packet_pool.h"
 #include "filters/f_decoder_wrapper.h"
-#include "filters/f_output_chain.h"
 #include "filters/filter_internal.h"
 #include "input/input.h"
 #include "misc/dispatch.h"
@@ -202,22 +201,19 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
     struct MPOpts *opts = mpctx->opts;
 
     opts->pause = user_pause;
-    if (user_pause || mpctx->paused_for_subtitle)
-        mpctx->starfish_audio_wait = false;
 
     bool internal_paused = get_internal_paused(mpctx);
     if (internal_paused != mpctx->paused) {
         mpctx->paused = internal_paused;
         if (internal_paused)
             clear_starfish_rates(mpctx);
-        // A cache hold corked the AO at the same point as the picture.
-        // Re-opening split sync here would discard the pending PCM.
+        // Cache recovery has already reset both decoders at the trim target.
         else if (!mpctx->starfish_cache_hold)
             prepare_starfish_audio_resume(mpctx);
 
-        if (mpctx->ao && (internal_paused || !mpctx->starfish_audio_wait)) {
+        if (mpctx->ao) {
             bool eof = mpctx->audio_status == STATUS_EOF;
-            ao_set_paused(mpctx->ao, internal_paused, eof, mpctx->starfish_cache_hold);
+            ao_set_paused(mpctx->ao, internal_paused, eof);
         }
 
         if (mpctx->video_out)
@@ -295,7 +291,7 @@ void step_frame_mute(struct MPContext *mpctx, bool mute)
 static void reset_playback(struct MPContext *mpctx, bool keep_cache_pause)
 {
     mpctx->starfish_cache_hold = keep_cache_pause;
-    mpctx->starfish_audio_wait = false;
+    mpctx->starfish_audio_replay = keep_cache_pause && starfish_split_clock(mpctx);
     set_subtitle_switch_pause(mpctx, false);
     mp_filter_reset(mpctx->filter_root);
 
@@ -445,7 +441,7 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek, bool replay)
 
     demux_flags |= SEEK_BLOCK;
 
-    if (!(replay && demux_replay_cached(mpctx->demuxer, demux_pts, false)) &&
+    if (!(replay && demux_replay_cached(mpctx->demuxer, demux_pts)) &&
         !demux_seek(mpctx->demuxer, demux_pts, demux_flags)) {
         if (!mpctx->demuxer->seekable) {
             MP_ERR(mpctx, "Cannot seek in this stream.\n");
@@ -822,49 +818,12 @@ static void clear_underruns(struct MPContext *mpctx)
 static void replay_starfish_cache(struct MPContext *mpctx)
 {
     double pts = mpctx->starfish_cache_pts;
-    struct vo_chain *vc = mpctx->vo_chain;
-    struct track *track = vc ? vc->track : NULL;
-    // Keep split audio and its queued samples intact. Reset only the video
-    // filter tree (including its decoder) and use the usual exact-seek flush.
-    if (track && track->dec && !track->is_external && !is_starfish_audio_out(mpctx) &&
-        demux_replay_cached(mpctx->demuxer, pts, true)) {
-        MP_INFO(mpctx, "Starfish cache replay video at %.3f\n", pts);
-        mp_filter_reset(vc->filter->f);
-        reset_video_state(mpctx);
-        mp_decoder_wrapper_control(track->dec, VDCTRL_SET_START_PTS, &pts);
-        demux_block_reading(mpctx->demuxer, false);
-        mpctx->starfish_audio_wait = starfish_split_clock(mpctx) &&
-            mpctx->audio_status == STATUS_PLAYING && !mpctx->opts->pause &&
-            !mpctx->paused_for_subtitle;
-        mp_wakeup_core(mpctx);
-        return;
-    }
-
-    // An SDK flush also discards SDK audio. Refill both streams as on an
-    // exact seek, falling back to the source if the GOP has been evicted.
+    // The sound may have drained well beyond the last picture during a
+    // stall. Rebuild both queues at one target, also for a separate AO.
     MP_INFO(mpctx, "Starfish cache replay all at %.3f\n", pts);
     mp_seek(mpctx, (struct seek_params) {
         .type = MPSEEK_ABSOLUTE, .amount = pts, .exact = MPSEEK_EXACT,
     }, true);
-}
-
-static void release_starfish_audio(struct MPContext *mpctx)
-{
-    if (!mpctx->starfish_audio_wait || mpctx->paused)
-        return;
-    struct voctrl_external_video_clock clock = {0};
-    if (mpctx->ao && starfish_split_clock(mpctx) && mpctx->video_status < STATUS_DRAINING) {
-        bool valid = vo_control(mpctx->video_out, VOCTRL_GET_EXTERNAL_VIDEO_CLOCK, &clock) == VO_TRUE;
-        if (!starfish_audio_ready(valid, clock.pts, mpctx->starfish_cache_pts)) {
-            mp_set_timeout(mpctx, 0.010);
-            return;
-        }
-        MP_INFO(mpctx, "Starfish cache audio release picture=%.3f audio=%.3f\n",
-                clock.pts, playing_audio_pts(mpctx));
-    }
-    mpctx->starfish_audio_wait = false;
-    if (mpctx->ao)
-        ao_set_paused(mpctx->ao, false, mpctx->audio_status == STATUS_EOF, true);
 }
 
 static void handle_update_cache(struct MPContext *mpctx)
@@ -901,7 +860,6 @@ static void handle_update_cache(struct MPContext *mpctx)
     // initial caching before playback restart is used).
     bool need_wait = is_low;
     bool starfish = is_starfish_video_out(mpctx) && mpctx->demuxer->is_network;
-    release_starfish_audio(mpctx);
     double reserve = s.ts_info.duration;
     double target = opts->cache_pause_wait;
     if (starfish && opts->cache_pause && mpctx->play_dir > 0) {
@@ -1431,7 +1389,8 @@ static void handle_playback_restart(struct MPContext *mpctx)
     // the first picture. Both streams already have the same trim target.
     bool prime_sdk = mpctx->hrseek_active && is_starfish_video_out(mpctx) &&
                      is_starfish_audio_out(mpctx);
-    if ((!opts->initial_audio_sync || prime_sdk) && mpctx->audio_status == STATUS_READY &&
+    if ((!opts->initial_audio_sync || prime_sdk || mpctx->starfish_audio_replay) &&
+        mpctx->audio_status == STATUS_READY &&
         mpctx->video_status == STATUS_SYNCING) {
         audio_start_ao(mpctx);
     }

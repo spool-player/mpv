@@ -469,7 +469,7 @@ typedef struct MPContext {
     bool starfish_cache_hold;
     double starfish_cache_start;
     double starfish_cache_pts;
-    bool starfish_audio_wait;
+    bool starfish_audio_replay;
     bool paused_for_subtitle;
     bool demux_underrun;
     double cache_stop_time;

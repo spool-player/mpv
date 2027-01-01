@@ -1420,14 +1420,14 @@ static void end_measurement(struct curl_handle_ref *ref, bool succeeded)
     rate_stop(&ctx->lanes[ref->lane], now);
     // Capacity includes setup, TTFB and server stalls, but a deliberately
     // paused request is not evidence of low server capacity.
-    if (succeeded && !ref->blocked && !ctx->background_network && !ctx->playback_paused &&
-        ref->pause_serial == ctx->pause_serial &&
-        ref->generation == p->generation &&
-        ref->received && now > ref->started_ns)
-    {
-        int64_t rate = ref->received / MP_TIME_NS_TO_S(now - ref->started_ns);
-        if (ref->socket && ref->socket->connection_id == ref->connection_id)
-            ref->socket->last_rate = rate;
+    bool measured = succeeded && !ref->blocked && !ctx->background_network && !ctx->playback_paused &&
+        ref->pause_serial == ctx->pause_serial && ref->received && now > ref->started_ns;
+    int64_t rate = measured ? ref->received / MP_TIME_NS_TO_S(now - ref->started_ns) : 0;
+    // A trial can start while this reply is in flight. The connection
+    // still delivered at this rate, even if neither phase can claim it.
+    if (ref->socket && ref->socket->connection_id == ref->connection_id)
+        ref->socket->last_rate = rate;
+    if (measured && ref->generation == p->generation) {
         int lane = ref->lane;
         if (ctx->stream_id == p->stream_id) {
             ctx->lane_capacity[lane] = ctx->lane_samples[lane]
@@ -1581,7 +1581,6 @@ static int64_t record_received_bytes(struct curl_handle_ref *ref, size_t bytes)
     ref->received += bytes;
     if (ref->socket && ref->socket->connection_id == ref->connection_id) {
         struct curl_socket_info *socket = ref->socket;
-        socket->last_rate = 0; // the new request must finish to supply a rate
         socket->body_bytes += bytes;
         int64_t rtt = socket->state.link.base_delay_us * 1000;
         if (rtt <= 0)
@@ -5923,7 +5922,7 @@ static void rescue_primary(struct priv *p, int64_t now)
 
 // A refusal rules out opening more connections. It need not strand a
 // validated suffix when a faster connection has finished the work behind it.
-// libcurl chooses the socket. Don't count one an unbound request may take.
+// libcurl can take any idle socket. All of them must be fast enough.
 static bool faster_idle_connection(struct priv *p, int64_t now, double rate)
 {
     if (film_version(p) != 11 || p->ctx->active_requests >= p->lane_limit)
@@ -5933,19 +5932,25 @@ static bool faster_idle_connection(struct priv *p, int64_t now, double rate)
         if (r->ref.pool && r->range && r->range->challenger)
             return false;
     }
+    bool idle = false;
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *s = &p->ctx->sockets[n];
         if (s->fd == CURL_SOCKET_BAD || s->http_version != 11 || !s->connection_id ||
-            (s->connection_id >> 32) != p->pool_id || elsewhere(p, s) ||
-            now - s->flight.last_ns > MP_TIME_S_TO_NS(5) || s->last_rate < 2 * rate)
+            (s->connection_id >> 32) != p->pool_id || elsewhere(p, s))
             continue;
         bool busy = false;
-        for (struct curl_handle_ref *ref = p->ctx->handles; ref; ref = ref->next)
-            busy |= ref->pool == p->pool && (!ref->connection_id || ref->connection_id == s->connection_id);
-        if (!busy)
-            return true;
+        for (struct curl_handle_ref *ref = p->ctx->handles; ref; ref = ref->next) {
+            if (ref->pool == p->pool && !ref->connection_id)
+                return false;
+            busy |= ref->connection_id == s->connection_id;
+        }
+        if (busy)
+            continue;
+        if (now - s->flight.last_ns > MP_TIME_S_TO_NS(5) || s->last_rate < 2 * rate)
+            return false;
+        idle = true;
     }
-    return false;
+    return idle;
 }
 
 // Rescue only the required prefix, once per range. Existing validator and
@@ -6012,7 +6017,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     double quiet = MP_TIME_NS_TO_S(now - request->ref.last_progress_ns);
     double demand = p->ctx->media_bitrate / 8;
     if (overtaken && p->validator && demand > 0 &&
-        !p->transitioning && !p->pool_transition && !request->ref.blocked &&
+        !p->pool_transition && !request->ref.blocked &&
         !p->ctx->background_network && !p->ctx->playback_seeking &&
         p->learning_active + warm_requests(p) < p->selected_requests && request->ref.received)
     {
@@ -6024,7 +6029,8 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
         double deadline = p->ctx->buffer_seconds + (readable + remaining) / demand;
         bool limited = p->lane_limit < p->opts->parallel_requests;
         if (age >= MPMAX(.5, 2 * rtt) && finish > deadline && finish > 1.5 * replacement &&
-            (limited ? faster_idle_connection(p, now, request->ref.received / age) : !p->control_phase))
+            (limited ? faster_idle_connection(p, now, request->ref.received / age)
+                     : !p->control_phase && !p->transitioning))
         {
             for (int n = 0; n < p->num_requests; n++) {
                 struct dynamic_request *spare = &p->requests[n];

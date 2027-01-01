@@ -400,7 +400,7 @@ class Origin:
         self.fault_range = None
         self.last_modified = None
         self.range_response = None  # optional reply for a particular range
-        self.slow_peer = None
+        self.slow_peers = set()
         self.pause_started = threading.Event()
         self.pause_window = None
         self.connections = 0
@@ -558,7 +558,7 @@ class Origin:
                     if inject:
                         origin.fault_range = (start, end)
                         if origin.fault == "slow-peer":
-                            origin.slow_peer = self.client_address
+                            origin.slow_peers.add(self.client_address)
                     payload, etag = origin.representation()
                     origin.requests.append((start, end))
                     origin.if_ranges.append(self.headers.get("If-Range"))
@@ -612,8 +612,8 @@ class Origin:
                         if overlong:
                             stop = min(end + 4096, len(payload))
                         deadline = time.monotonic()
-                        rate = 100000 if self.client_address == origin.slow_peer else origin.per_lane
-                        chunk = 2048 if origin.fault == "slow-peer" else 16384
+                        rate = 100000 if self.client_address in origin.slow_peers else origin.per_lane
+                        chunk = 2048 if origin.slow_peers or origin.fault == "slow-peer" else 16384
                         for offset in range(start, stop, chunk):
                             if inject and origin.fault == "trickle":
                                 time.sleep(.2)
@@ -2457,12 +2457,81 @@ class CurlTransport(unittest.TestCase):
                 self.assertEqual(len(copies), 1, (origin.fault_range, copies, metrics["competing-requests"]))
                 n, a, b = copies[0]
                 self.assertEqual(b, end)
-                self.assertNotEqual(origin.peers[n], origin.slow_peer)
+                self.assertNotIn(origin.peers[n], origin.slow_peers)
                 self.assertEqual(origin.if_ranges[n], '"film"')
                 self.assertIn(origin.peers[n], origin.peers[:n])
                 self.assertEqual(metrics["competing-requests"], 1)
                 # Both bodies count as traffic. Only new bytes reach the ring.
                 self.assertLessEqual(metrics["received-bytes"] - metrics["copy-in-bytes"], b - a)
+
+    def test_a_slow_spare_rules_out_a_second_copy(self):
+        # The last three ranges use the three admitted connections. Finish
+        # the short tail at 100 kB/s, then the middle at full speed. curl
+        # could give the missing suffix to either now idle connection.
+        piece = 256 << 10
+        size = (4 << 20) + (32 << 10)
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "curl-max-request-size": "256KiB"}
+        with Origin(size=size, latency=.015, etag='"film"', per_lane=5 << 20,
+                    nagle=False, connection_limit=3) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            last = set()
+            order = []
+
+            def arrange(handler, start, end):
+                if start < size - 3 * piece:
+                    return
+                with origin.admission:
+                    last.add(start)
+                    origin.admission.notify_all()
+                    if len(last) > 3 or not origin.admission.wait_for(lambda: len(last) == 3, 3):
+                        return
+                    if start == min(last) or end == size:
+                        origin.slow_peers.add(handler.client_address)
+                    if end < size:
+                        active = 1 if start == min(last) else 2
+                        origin.admission.wait_for(lambda: origin.active <= active, 3)
+                    order.append(start)
+
+            origin.range_response = arrange
+            player.configure(1, max_requests=4, fixed_requests=4, http_mode=2, delivery_bitrate=12288000)
+            result = player.play(origin.url, timeout=20)
+            self.assertTrue(origin.limited.is_set())
+            self.assertEqual(len(origin.slow_peers), 2)
+            self.assertEqual(len(order), 3, origin.requests[-5:])
+            self.assertEqual(order, sorted(order, reverse=True))
+            self.assertEqual(result["metrics"]["competing-requests"], 0, origin.requests[-5:])
+
+    def test_an_idle_connection_finishing_during_a_trial(self):
+        # Hold the reply behind the slow piece until an adaptive trial
+        # starts. Its rate belongs to the connection, not to the new phase.
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "curl-max-request-size": "384KiB", "cache-pause": "no",
+                   "initial_requests": 3, "curl-parallel-requests": 3, "delivery_bitrate": 48000000}
+        with Origin(size=12 << 20, latency=.015, etag='"film"', per_lane=1536 << 10,
+                    nagle=False, fault="slow-peer", fault_after=6 << 20, connection_limit=2) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            trial = threading.Event()
+            waiting = threading.Event()
+
+            def hold(start):
+                if origin.fault_range and start >= origin.fault_range[1] and not waiting.is_set():
+                    waiting.set()
+                    trial.wait(4)
+
+            def observe(metrics):
+                if waiting.is_set() and any(s["state"] == 1 for s in metrics["streams"]):
+                    trial.set()
+
+            origin.before_body = hold
+            result = player.play(origin.url, timeout=30, until=observe)
+            self.assertTrue(origin.limited.is_set())
+            self.assertTrue(trial.is_set())
+            start, end = origin.fault_range
+            self.assertEqual(sum(start < a < b == end for a, b in origin.requests), 1)
+            self.assertEqual(result["metrics"]["competing-requests"], 1)
 
     def test_a_trickling_head_resumes_only_its_validated_suffix(self):
         # An occasional block resets an inactivity timeout. Playback needs
@@ -5591,6 +5660,7 @@ SECONDS = {
     "fallback_restarts_at_the_first_unread_byte": 15,
     "a_full_link_is_not_a_long_path": 14,
     "a_long_outage_does_not_end_a_jump": 14,
+    "an_idle_connection_finishing_during_a_trial": 8,
     "a_subtitle_does_not_outrun_a_film_that_has_just_begun": 13,
     "an_outage_during_the_opening_does_not_end_the_film": 13,
     "link_trace_and_probe_do_not_outlive_the_stream": 13,

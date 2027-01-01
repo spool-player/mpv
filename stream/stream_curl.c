@@ -567,6 +567,7 @@ struct priv {
     int recover_requests;
     bool response_ok;          // current response matches the requested bytes
     bool reply_ranged;         // current response is a 206 byte range
+    bool whole_file;           // ask for the file without a range
     bool reply_eof;            // current response marks the end of the file
 
     // Parallel ranged prefetch. Transfers write straight into an ordered
@@ -4322,10 +4323,10 @@ static void probe_http(struct priv *p, struct bstr line)
     // A request with an explicit start offset must be honored by the server,
     // and any partial reply must start where it was asked to: its bytes go to
     // the reader at the requested offset.
-    uint64_t response_start = 0;
+    uint64_t response_start = 0, response_end = 0;
     bool range_ok = resp == 206 &&
         parse_content_range(header_value(p->curl, "Content-Range"),
-                            &response_start, &(uint64_t){0}, &(int64_t){0}) &&
+                            &response_start, &response_end, &(int64_t){0}) &&
         response_start == (uint64_t)p->start_offset;
     if ((resp == 206 || p->start_offset > 0) && !range_ok) {
         MP_ERR(p, "Server ignored range request at offset %" PRId64 "\n",
@@ -4344,6 +4345,17 @@ static void probe_http(struct priv *p, struct bstr line)
     // so byte ranges from the server don't line up with consumer offsets.
     p->seekable = !compressed && !mp_icy_active(p->icy) &&
                   (resp == 206 || accept_ranges);
+
+    // Nothing can be requested after such a range. Unless it is all the
+    // caller wants, drop it and ask for the file in one piece.
+    if (resp == 206 && !p->seekable && response_end != p->request_end) {
+        if (p->whole_file || p->start_offset || p->request_end) {
+            MP_ERR(p, "Server sent only a part of an encoded stream\n");
+            goto done;
+        }
+        p->whole_file = true;
+        return;
+    }
 
     uint64_t range_start = 0;
     uint64_t range_end = 0;
@@ -4499,6 +4511,8 @@ static size_t header_callback(char *buffer, size_t size, size_t nitems, void *us
         validate_http_response(p, line);
     else
         probe_http(p, line);
+    if (!p->probed && p->whole_file && p->reply_ranged)
+        return 0; // on_done() starts again
     return bytes;
 }
 
@@ -4630,7 +4644,7 @@ static void start_request(struct priv *p)
 
     uint64_t start = p->request_start;
 
-    bool ranged = !p->probed || p->seekable;
+    bool ranged = p->probed ? p->seekable : !p->whole_file;
     bool chunked = ranged && p->opts->max_request_size > 0 && !p->long_request;
     bool capped = ranged && p->request_end > 0;
 
@@ -4671,6 +4685,7 @@ static void start_request(struct priv *p)
         p->primary_end = 0;
     } else {
         curl_easy_setopt(p->curl, CURLOPT_RANGE, NULL);
+        p->primary_end = 0;
     }
     if (p->deferred == start_dynamic)
         p->deferred = NULL;
@@ -6724,6 +6739,11 @@ static void on_done(struct priv *p, CURLcode code)
     if (p->primary_ref.home_denied && code != CURLE_OK) {
         MP_ERR(p, "Home network connection denied.\n");
         request_failed(p, MPV_ERROR_LOADING_FAILED);
+        return;
+    }
+
+    if (!p->probed && !aborted && p->whole_file && p->reply_ranged) {
+        start_request(p);
         return;
     }
 

@@ -11,6 +11,7 @@ import array
 import base64
 import contextlib
 import ctypes
+import gzip
 import hashlib
 import http.server
 import json
@@ -18,6 +19,7 @@ import math
 import os
 import pathlib
 import platform
+import random
 import re
 import shutil
 import socket
@@ -2322,6 +2324,45 @@ class CurlTransport(unittest.TestCase):
                 self.assertIsNotNone(origin.fault_range)
                 self.assertEqual(metrics["selected-requests"], 1)
                 self.assertEqual(output.read_bytes(), origin.pcm)
+
+    def assert_stream_bytes(self, url, expected, **options):
+        # Written out before any demuxer could pad, skip or seek.
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / "stream"
+            player = Player(LIBRARY, **{"stream-dump": output, **options})
+            player.command("loadfile", url)
+            deadline = time.monotonic() + 15
+            while (event := player.lib.mpv_wait_event(player.handle, .1).contents).id != 7:
+                # A player stuck in a dump cannot be closed either.
+                self.assertLess(time.monotonic(), deadline, "the stream does not end")
+            error = ctypes.cast(event.data, ctypes.POINTER(EndFile)).contents.error
+            player.close()
+            self.assertEqual(error, 0)
+            actual = output.read_bytes()
+            self.assertEqual(len(actual), len(expected))
+            self.assertTrue(actual == expected)
+
+    def test_a_compressed_range_does_not_end_the_file(self):
+        # An object store serves ranges of the file as it was uploaded.
+        # Subtitles grow when unpacked, other files are long when packed.
+        for name, data in (("unpacked", b"0:00:01.00 a line of subtitles\n" * 20000),
+                           ("packed", random.Random(0).randbytes(1 << 20))):
+            with self.subTest(long=name), Origin() as origin:
+                origin.payload = gzip.compress(data)
+
+                def packed(handler, start, end):
+                    ranged = "Range" in handler.headers
+                    handler.send_response(206 if ranged else 200)
+                    if ranged:
+                        handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                    handler.send_header("Content-Encoding", "gzip")
+                    handler.send_header("Content-Length", str(end - start))
+                    handler.end_headers()
+                    handler.wfile.write(origin.payload[start:end])
+                    return True
+
+                origin.range_response = packed
+                self.assert_stream_bytes(origin.url, data)
 
     def test_range_reply_longer_than_its_range_is_rejected(self):
         # A chunked 206 has no Content-Length to stop it. Bytes past the end

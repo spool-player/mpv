@@ -464,6 +464,10 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
     // across a gap when even all the arriving bytes miss the demand.
     bool measured = o->received_per_second > 0 && o->profile.connections > 1 &&
         o->received_per_second < o->demand_bps / 8 && c->buffer_slope <= 0;
+    // A fixed request count can still use independent connections
+    // when the protocol is automatic. No extra slots are needed.
+    bool shared = o->requests > 1 && !o->profile.http_mode && o->profile.http_version == 20 &&
+        o->profile.connections == 1;
     // The worker has already restored the original lanes. Do not
     // wait for another complete phase to acknowledge the retirement.
     bool restored = measured && c->state == MP_CURL_RETIRING && c->target_requests == o->requests;
@@ -472,11 +476,11 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
          (o->buffer_seconds < 2 && o->capacity < 1.25 * o->demand_bps / 8));
     if (!hungry || (!measured && !(o->capacity > 0)) ||
         !o->consumer_wanted || !o->buffer_valid || o->eof ||
-        o->fixed_requests || o->paused || o->seeking || o->retrying || o->overlap ||
+        (!shared && o->fixed_requests) || o->paused || o->seeking || o->retrying || o->overlap ||
         o->blocked || o->memory_pressure || o->foreign || !o->resources_valid ||
         !o->network_wait_available || o->network_wait_ratio < .5 || o->storage_ratio >= .05 ||
         (o->worker_cpu_available && o->worker_cpu >= .7) ||
-        o->requests < 1 || o->requests >= o->max_requests || o->max_requests > 16 ||
+        o->requests < 1 || (!shared && o->requests >= o->max_requests) || o->max_requests > 16 ||
         !o->profile.range_bytes || !o->free_raw_bytes ||
         (c->state != MP_CURL_OBSERVE && !restored) || c->experiment ||
         c->action == MP_CURL_CANCEL_SUFFIX)
@@ -505,8 +509,7 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
         return;
     // More streams on this same TCP connection would restart the
     // measurement without adding another way to serve the reader.
-    if (o->requests > 1 && !o->profile.http_mode && o->profile.http_version == 20 &&
-        o->profile.connections == 1)
+    if (shared)
     {
         c->refill_since_ns = 0;
         c->refill_ns = o->now_ns;
@@ -919,18 +922,18 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         if (!c->baseline_comparable)
             spread = reference > 0 ? 0 : INFINITY;
         bool fewer = c->candidate < c->baseline;
-        double baseline = c->baseline_comparable ? (c->baseline_cost + cost) / 2 : cost;
+        double baseline_cost = c->baseline_comparable ? (c->baseline_cost + cost) / 2 : cost;
         double noise = c->baseline_comparable ? fabs(c->baseline_cost - cost) : 0;
         // When neither keeps up, the buffer is sampled only every 250 ms.
         // Do not multiply scheduling jitter into a decisive stop difference.
-        if (baseline >= 3 && c->candidate_cost >= 3)
+        if (baseline_cost >= 3 && c->candidate_cost >= 3)
             noise = fmax(noise, .25);
         bool sustainable = c->candidate_capacity >= c->trial_demand;
         bool rescue = reference < c->trial_demand && sustainable && c->candidate_cost < 3;
         // Never trade sustained playback for a cheaper phase. Within
         // measurement noise prefer the smaller request count.
         bool accepted = rescue || ((sustainable || reference < c->trial_demand) &&
-            (c->candidate_cost < baseline - noise || (fewer && c->candidate_cost <= baseline + noise)));
+            (c->candidate_cost < baseline_cost - noise || (fewer && c->candidate_cost <= baseline_cost + noise)));
         int candidate = c->candidate;
         if (spread > .15 || (c->baseline_comparable && (c->baseline_cost >= 3) != (cost >= 3))) {
             bool starves = starves_consumer(c);

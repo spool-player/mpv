@@ -887,6 +887,31 @@ static int play_on_line(struct mp_curl_controller *c, struct mp_curl_observation
     return o->requests;
 }
 
+static void a_fixed_count_can_still_leave_a_slow_shared_connection(void)
+{
+    for (int forced = 0; forced < 2; forced++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(4);
+        o.max_requests = o.fixed_requests = 4;
+        o.profile.http_version = 20;
+        o.profile.http_mode = forced;
+        o.profile.connections = 1;
+        o.capacity = 1 << 20;
+        o.demand_bps = 20000000;
+        o.buffer_seconds = 1;
+        o.prefix_incomplete = true;
+        for (int n = 0; n < 6; n++) {
+            o.now_ns += SECOND / 4;
+            o.ordered_bytes += o.capacity / 4;
+            assert(mp_curl_controller_decide(&c, &o) == 4);
+            if (c.refill_ns)
+                break;
+        }
+        assert((c.reason == MP_CURL_REASON_PROTOCOL) == !forced);
+        assert(!c.experiment);
+    }
+}
+
 static void a_shared_http2_refill_needs_another_connection(void)
 {
     // A whole second of network wait. Adding more requests to the
@@ -1236,6 +1261,7 @@ int main(void)
 {
     refill_does_not_wait_for_another_batch();
     widen_when_even_all_arrivals_cannot_feed_playback();
+    a_fixed_count_can_still_leave_a_slow_shared_connection();
     a_shared_http2_refill_needs_another_connection();
     refill_uses_the_sustained_lane_rate();
     early_burst_cannot_undo_a_measured_refill();

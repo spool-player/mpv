@@ -4548,7 +4548,8 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
     // only independent lanes that have all been carrying data. A server
     // serializing requests must not look like a per-connection cap.
     if (wall >= 1.25 && now - p->startup_ns >= MP_TIME_S_TO_NS(2.25) &&
-        p->learning_active == p->selected_requests && o.profile.connections > 1 &&
+        p->learning_active == p->selected_requests &&
+        (o.profile.connections > 1 || (p->selected_requests == 1 && p->controller.line_rate > 0)) &&
         atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) == 1)
     {
         double received = 0;

@@ -95,7 +95,7 @@ struct mp_curl_controller {
     int64_t lane_second;
     double lane_rate[10];
     // The count and rate before the last refills, until they are judged.
-    int step_from, step_samples, line_requests;
+    int step_from, step_floor, step_samples, line_requests;
     int64_t step_ns, step_second;
     double step_rate, step_sum;
     double line_rate; // more requests did not raise this; 0: unknown

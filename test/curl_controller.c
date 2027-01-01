@@ -950,6 +950,50 @@ static void a_shared_http2_refill_needs_another_connection(void)
     }
 }
 
+static void a_broken_refill_does_not_keep_an_unproven_floor(void)
+{
+    for (int kind = 0; kind < 3; kind++) {
+        struct mp_curl_observation o = observation(8);
+        struct mp_curl_controller c = {.refill_floor = 6};
+        o.max_requests = 16;
+        o.buffer_seconds = 1;
+        o.capacity = o.received_per_second = 4000000;
+        mp_curl_controller_tick(&c, &o);
+        assert(c.target_requests == 16 && c.refill_floor == 16);
+        o.requests = o.profile.requests = o.profile.connections = 16;
+        o.paused = kind == 0;
+        o.seeking = kind == 1;
+        o.now_ns += 31 * SECOND;
+        o.ordered_bytes += MIB;
+        mp_curl_controller_tick(&c, &o);
+        if (kind == 2) {
+            assert(c.target_requests == 8 && c.refill_floor == 6);
+        } else {
+            o.seeking = o.paused = false;
+            o.now_ns += SECOND;
+            mp_curl_controller_decide(&c, &o);
+            int steps = 0;
+            assert(play_on_line(&c, &o, 4000000, 1e9, 12, &steps) == 8);
+            assert(c.refill_floor == 6);
+        }
+    }
+}
+
+static void a_single_lane_can_report_a_changed_line(void)
+{
+    struct mp_curl_observation o = observation(1);
+    o.buffer_seconds = 1;
+    o.max_requests = 4;
+    o.prefix_incomplete = true;
+    struct mp_curl_controller c = {0};
+    int steps = 0;
+    assert(play_on_line(&c, &o, 4000000, 1e9, 20, &steps) == 1);
+    assert(c.line_rate == 4000000);
+    steps = 0;
+    assert(play_on_line(&c, &o, 1e9, 1200000, 8, &steps) > 1);
+    assert(!c.line_rate && steps);
+}
+
 static void a_full_line_gets_its_connections_back(void)
 {
     for (int from = 2; from <= 4; from += 2) {
@@ -1269,6 +1313,8 @@ int main(void)
     a_downshift_can_continue_after_rejecting_the_larger_counts();
     an_unproven_ceiling_can_be_the_problem();
     a_failed_refill_can_try_fewer_with_an_empty_cache();
+    a_broken_refill_does_not_keep_an_unproven_floor();
+    a_single_lane_can_report_a_changed_line();
     a_full_line_gets_its_connections_back();
     a_line_that_suffers_from_more_connections_is_left_alone();
     a_refill_that_helps_is_kept();

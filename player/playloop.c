@@ -843,11 +843,19 @@ static void handle_update_cache(struct MPContext *mpctx)
     // initial caching before playback restart is used).
     bool need_wait = is_low;
     bool starfish = is_starfish_video_out(mpctx) && mpctx->demuxer->is_network;
-    if (starfish && use_pause_on_low_cache) {
+    double target = opts->cache_pause_wait;
+    if (starfish && opts->cache_pause && mpctx->play_dir > 0) {
+        // Starfish may already display real frames while mpv is waiting
+        // for its first stable clock. The VO still rejects static preroll.
+        if (mpctx->starfish_cache_hold)
+            target = starfish_refill(target, opts->playback_speed,
+                                     s.ts_info.duration - mpctx->starfish_cache_start,
+                                     now - mpctx->cache_stop_time);
         enum starfish_cache_action action = starfish_cache_action(
-            mpctx->paused_for_cache, mpctx->restart_complete && mpctx->video_status == STATUS_PLAYING,
-            opts->pause || mpctx->paused_for_subtitle, mpctx->seek.type || s.seeking != MP_NOPTS_VALUE,
-            s.idle || s.eof, s.ts_info.duration, opts->cache_pause_wait, opts->playback_speed);
+            mpctx->paused_for_cache, mpctx->video_status <= STATUS_PLAYING,
+            opts->pause || mpctx->paused_for_subtitle,
+            mpctx->seek.type || mpctx->current_seek.type || s.seeking != MP_NOPTS_VALUE,
+            s.idle || s.eof, s.ts_info.duration, target, opts->playback_speed);
         need_wait = action == SF_REFILL;
         if (action == SF_CHECK_OUTPUT) {
             // The synthetic VO can still be ticking. Look at the real queue
@@ -858,6 +866,7 @@ static void handle_update_cache(struct MPContext *mpctx)
             mp_set_timeout(mpctx, 0.040);
             if (vo_control(mpctx->video_out, VOCTRL_GET_STARFISH_CACHE_LOW, &cache) == VO_TRUE) {
                 mpctx->playback_pts = cache.pts;
+                mpctx->starfish_cache_start = s.ts_info.duration;
                 mpctx->starfish_cache_hold = true;
                 need_wait = true;
             }
@@ -891,7 +900,7 @@ static void handle_update_cache(struct MPContext *mpctx)
     bool cache_changed = mpctx->paused_for_cache != need_wait;
     if (cache_changed) {
         mpctx->paused_for_cache = need_wait;
-        demux_set_cache_wakeup(mpctx->demuxer, need_wait ? opts->cache_pause_wait : 0);
+        demux_set_cache_wakeup(mpctx->demuxer, need_wait ? target : 0);
         update_internal_pause_state(mpctx);
         if (!need_wait)
             mpctx->starfish_cache_hold = false;
@@ -904,7 +913,7 @@ static void handle_update_cache(struct MPContext *mpctx)
         clear_underruns(mpctx);
 
     if (mpctx->paused_for_cache) {
-        cache_buffer = 100 * MPCLAMP(s.ts_info.duration / opts->cache_pause_wait, 0, 0.99);
+        cache_buffer = 100 * MPCLAMP(s.ts_info.duration / target, 0, 0.99);
         mp_set_timeout(mpctx, 0.2);
     }
 

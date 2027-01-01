@@ -41,7 +41,8 @@ static void feed(starfish_ctx *ctx, double pts) {
 
 static void dry_film(starfish_ctx *ctx, const std::string &test) {
     SDK::clock_enabled = SDK::finite = true;
-    for (int i = 0; i < 24; ++i)
+    SDK::carry_debt = test == "dry-debt";
+    for (int i = 0; i < (test == "dry-start" ? 3 : 24); ++i)
         feed(ctx, i * 0.04);
 
     double pts;
@@ -51,6 +52,24 @@ static void dry_film(starfish_ctx *ctx, const std::string &test) {
         return starfish_ctx_get_video_clock(ctx, &pts, &host, &provisional, &low)
                && !provisional;
     };
+    if (test == "dry-start") {
+        // Real frames can run out before a stable clock window ever exists.
+        mp_require(wait_for([&] {
+            return starfish_ctx_get_video_clock(ctx, &pts, &host, &provisional, &low)
+                   && pts > 0 && low && provisional;
+        }));
+        mp_require(!sample() && low && provisional);
+        mp_require(starfish_ctx_cache_low(ctx, false, &pts));
+        mp_require(starfish_ctx_pause(ctx, true));
+        mp_require(wait_for([] { return SDK::pauses == 1; }));
+        mp_require(SDK::displayed < 2);
+        for (int i = 3; i < 26; ++i)
+            feed(ctx, i * 0.04);
+        mp_require(starfish_ctx_resume(ctx));
+        mp_require(wait_for([&] { return sample(); }));
+        mp_require(starfish_ctx_take_dropped_frames(ctx) == 0);
+        return;
+    }
     mp_require(wait_for([&] { return sample() && !low; }));
     auto hold = [&](bool holding, double reserve) {
         auto action = starfish_cache_action(holding, true, false, false, false, reserve, 1, 1);
@@ -114,7 +133,8 @@ int main(int argc, char **argv) {
     auto *ctx = starfish_ctx_create(nullptr);
     mp_require(starfish_ctx_set_window_id(ctx, "window"));
     configure(ctx, 25);
-    if (test == "dry" || test == "dry-control" || test == "dry-stale") {
+    if (test == "dry" || test == "dry-control" || test == "dry-stale" ||
+        test == "dry-start" || test == "dry-debt") {
         dry_film(ctx, test);
     } else if (test == "rate" || test == "refused" || test == "ignored" ||
         test == "ignored-always" || test == "superseded") {

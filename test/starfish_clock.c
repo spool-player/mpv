@@ -74,6 +74,11 @@ static void test_rate_probe(void)
 
 static void test_cache(void)
 {
+    assert_true(starfish_refill(1, 1, 1, 1) == 1);
+    assert_true(starfish_refill(4, 1, 2, 1) == 4);
+    assert_true(fabs(starfish_refill(1, 1, 1, 3) - 20.0 / 3) < 0.001);
+    assert_true(starfish_refill(1, 1, 0, 2) == 10);
+    assert_true(starfish_refill(1, 1.5, 1, 2) == 10);
     // Preroll, user pause, seek and idle/EOF can't initiate a hold.
     assert_true(starfish_cache_action(false, false, false, false, false, 0, 1, 1) == SF_RUN);
     assert_true(starfish_cache_action(false, true, true, false, false, 0, 1, 1) == SF_RUN);

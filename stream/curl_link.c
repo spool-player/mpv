@@ -115,8 +115,9 @@ static void read_tcp_info(curl_socket_t fd, struct mp_curl_tcp_state *s)
     socklen_t len = sizeof(tcp);
     if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &tcp, &len))
         return;
+    // tcpi_rxbytes also counts what came twice or past a hole, so it does not
+    // tell how much arrived in order.
     s->rtt_us = tcp.tcpi_srtt * INT64_C(1000);
-    s->received = tcp.tcpi_rxbytes;
     r->segments = tcp.tcpi_rxpackets;
     r->mss = tcp.tcpi_maxseg;
     r->window = tcp.tcpi_rcv_wnd;

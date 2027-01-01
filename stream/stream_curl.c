@@ -2895,7 +2895,10 @@ static void read_connections(struct curl_ctx *ctx, struct mp_curl_metrics *metri
                 entry->receive_buffer = socket->receive_buffer;
                 entry->receive_window = socket->state.link.window;
                 entry->tcp_bytes_received = socket->state.received;
+#if defined(__linux__)
+                // Other systems count bytes.
                 entry->tcp_out_of_order = socket->state.link.out_of_order;
+#endif
                 entry->unread_bytes = socket->state.link.unread;
                 entry->rtt_ms = socket->state.rtt_us < 0 ? -1 : socket->state.rtt_us / 1000.0;
                 break;

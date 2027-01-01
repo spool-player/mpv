@@ -28,7 +28,7 @@ struct mp_curl_link_reading {
     int64_t t_us; // mp_time clock
     int64_t bytes; // read from the socket so far
     int64_t unread; // arrived in order and not read yet
-    int64_t segments; // data segments that arrived, in any order
+    int64_t segments; // data segments (Apple: also empty ones), in any order
     int64_t mss; // size of the segments that arrive
     int64_t window; // receive window last advertised
     int64_t window_cap; // what the kernel lets it grow to at the moment

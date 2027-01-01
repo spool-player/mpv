@@ -2895,7 +2895,8 @@ Property list
         ``unread``
             Bytes that arrived in order and wait to be read.
         ``segments``
-            Data segments that arrived so far, in any order.
+            Data segments that arrived so far, in any order. macOS counts
+            segments without data as well.
         ``mss``
             Size of the segments that arrive.
         ``window``, ``window-cap``, ``rcvbuf``

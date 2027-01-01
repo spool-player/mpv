@@ -273,6 +273,7 @@ struct curl_ctx {
     int64_t trial_id, next_pool_id;
     int trial_users, trial_http_mode;
     bool in_completions;
+    bool path_changed; // clear the pools outside libcurl callbacks
     CURLSH *share; // process-wide; NULL if it could not be created
     bool exit;
 
@@ -443,6 +444,7 @@ struct server_retry {
     bool after;           // the wait comes from Retry-After
     bool limited;         // the server said so: 403 or 429
     bool outage;          // a retry failed too, and nobody was served meanwhile
+    bool closes_only;     // no HTTP refusal in this batch
 };
 
 // One ordered byte range of the parallel queue. Its storage belongs to the
@@ -598,6 +600,8 @@ struct priv {
     double body_rate; // bytes/s after the first byte
     int answers; // in the newer ones
     int64_t path, connection; // of the newest connection
+    int64_t serving_connection; // newest curl connection that delivered a body
+    char serving_local[64];
     double connect_rtt_ms;
     bool preconnect_inherited;
     int64_t primary_response_ns;
@@ -1472,11 +1476,32 @@ static void retry_succeeded(struct priv *p, bool *pending)
 static int64_t record_received_bytes(struct curl_handle_ref *ref, size_t bytes)
 {
     int64_t now = mp_time_ns();
-    if (!ref->first_byte_ns)
-        refresh_handle(ref);
-    if (!ref->first_byte_ns)
-        ref->first_byte_ns = now;
     struct priv *p = ref->p;
+    if (!ref->first_byte_ns) {
+        refresh_handle(ref);
+        ref->first_byte_ns = now;
+        if (ref->connection_id && (ref->pool_id != (p->serving_connection >> 32) ||
+                                   ref->connection_id > p->serving_connection)) {
+            char *local = NULL;
+            curl_easy_getinfo(ref->handle, CURLINFO_LOCAL_IP, &local);
+            if (local && local[0]) {
+                if (p->serving_local[0] && strcmp(p->serving_local, local)) {
+                    // The old sockets may have closed during the handshake.
+                    // Bytes from here cannot confirm a refusal over there.
+                    if (p->retry.refusal_ns && p->retry.closes_only) {
+                        p->retry.peer_served = false;
+                        p->retry.outage = true;
+                        forget_outage(p, now);
+                    }
+                    p->controller.refill_floor = p->controller.preferred = 0;
+                    p->controller.line_rate = 0;
+                    p->ctx->path_changed = true;
+                }
+                snprintf(p->serving_local, sizeof(p->serving_local), "%s", local);
+                p->serving_connection = ref->connection_id;
+            }
+        }
+    }
     p->last_body_ns = now;
     if (ref->started_ns <= p->retry.refusal_ns)
         p->retry.peer_served = true;
@@ -2698,6 +2723,12 @@ static MP_THREAD_VOID curl_thread(void *arg)
             continue;
         }
 
+        if (ctx->path_changed) {
+            ctx->path_changed = false;
+            curl_multi_setopt(ctx->multi, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
+            if (ctx->trial)
+                curl_multi_setopt(ctx->trial, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
+        }
         CURLMsg *msg;
         int left = 0;
         dispatch_start = mp_time_ns();
@@ -5360,6 +5391,23 @@ static bool start_range_transfer(struct dynamic_request *request,
     return true;
 }
 
+// A socket can disappear before the first header or the next socket sample.
+// curl keeps the local address on the easy handle even after the close.
+// Compare only with a newer connection that has actually delivered bytes.
+static bool old_path(struct curl_handle_ref *ref)
+{
+    struct priv *p = ref->p;
+    if (ref->socket && ref->socket->connection_id == ref->connection_id &&
+        elsewhere(p, ref->socket))
+        return true;
+    if (!p->serving_local[0] || (p->serving_connection >> 32) != ref->pool_id ||
+        ref->connection_id >= p->serving_connection)
+        return false;
+    char *local = NULL;
+    curl_easy_getinfo(ref->handle, CURLINFO_LOCAL_IP, &local);
+    return local && local[0] && strcmp(local, p->serving_local) != 0;
+}
+
 // Some HTTP/1.1 servers queue new sockets behind an existing keep-alive
 // connection. Return only unanswered ranges to the queue, so that the
 // connection which did deliver can pick them up in order.
@@ -5391,7 +5439,8 @@ static void release_queued_connections(struct priv *p, int64_t now)
         range->retry_pending = true;
         p->retry.pending++;
         p->ctx->retry_attempts++;
-        queued++;
+        if (!old_path(&r->ref))
+            queued++;
     }
     if (queued) {
         limit_lanes(p, p->selected_requests - queued, now);
@@ -6491,7 +6540,7 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
     bool burst = p->retry.peer_served && !*attempts && ref->started_ns <= p->retry.refusal_ns &&
                  (status == 429 || status == 503);
     bool extra = range && ((p->selected_requests > 1 && (served || p->learning_active)) || burst) &&
-                 (status == 403 || status == 429 || status == 503 || closed);
+                 (status == 403 || status == 429 || status == 503 || (closed && !old_path(ref)));
     if (p->retry.refusal_ns && *attempts && !served && (!status || status >= 500)) {
         p->retry.outage = true;
         p->retry.peer_served = false;
@@ -6503,7 +6552,9 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
         if (!p->retry.refusal_ns) {
             p->retry.lanes = p->lane_limit;
             p->retry.requests = p->selected_requests;
+            p->retry.closes_only = true;
         }
+        p->retry.closes_only &= closed;
         // Stop adding work immediately. A peer may still be connecting.
         // Only overlapping body data makes this a lesson for another play.
         // A lost connection also follows such data when the network goes

@@ -391,6 +391,7 @@ class Origin:
         self.active = 0
         self.reject = None  # under lock, (path, offset) -> (HTTP status, Retry-After) or None
                             # a status of 0 never answers
+        self.silent = None  # hold selected connections open without a reply
         self.single_use = False  # close each connection after its reply
         self.lock = threading.Lock()
         self.admitted = set()
@@ -544,7 +545,7 @@ class Origin:
                     origin.active += 1
                 guard = origin.disk if origin.serialized else contextlib.nullcontext()
                 try:
-                    if rejection:
+                    if rejection or (origin.silent and origin.silent(self, start)):
                         self.close_connection = True
                         while self.connection.recv(65536):
                             pass
@@ -1113,6 +1114,80 @@ class CurlTransport(unittest.TestCase):
                     counts.append(result["metrics"]["selected-requests"])
             self.assertTrue(silent)
             self.assertEqual(counts, [3, 4])
+
+    def run_with_network_hook(self):
+        if not sys.platform.startswith("linux") or not shutil.which("cc"):
+            self.skipTest("needs Linux and a C compiler")
+        if hasattr(ctypes.CDLL(None), "switch_after"):
+            return False
+        with tempfile.TemporaryDirectory() as directory:
+            hook = pathlib.Path(directory) / "network.so"
+            source = pathlib.Path(__file__).with_name("curl_network.c")
+            subprocess.run(["cc", "-shared", "-fPIC", source, "-ldl", "-o", hook],
+                           check=True, timeout=15)
+            subprocess.run([sys.executable, "-B", __file__, "--libmpv", LIBRARY,
+                            f"CurlTransport.{self._testMethodName}"],
+                           env={**os.environ, "LD_PRELOAD": str(hook)}, check=True, timeout=40)
+        return True
+
+    def test_old_path_closes_while_the_new_one_serves(self):
+        if self.run_with_network_hook():
+            return
+        for before in (False, True):
+            with self.subTest(before_first_byte=before):
+                self.handoff(before)
+
+    def handoff(self, before):
+        options = {"curl-fixed-requests": 4, "curl-http-mode": "http1",
+                   "curl-max-request-size": "1MiB", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": 48000}
+        with Origin(size=6 << 20, latency=.02, per_lane=1 << 20, etag='"file"') as origin:
+            origin.payload = origin.pcm
+            # The opening request and two parallel ranges use the first
+            # address. The fourth connection already uses the next one.
+            origin.single_use = True
+            ctypes.CDLL(None).switch_after(3)
+            old = []
+            new = threading.Event()
+            deliver = threading.Event()
+
+            def wait_on_old(handler, start):
+                if handler.client_address[0] == "127.0.0.2":
+                    new.set()
+                    if before:
+                        deliver.wait(5)
+                elif start:
+                    old.append(handler.connection)
+                    return True
+                return False
+
+            def handoff(player):
+                self.assertTrue(new.wait(4))
+                deadline = time.monotonic() + 4
+                # The primary range has finished. The other two have
+                # sent no headers. Only the new path can supply more.
+                for n in range(2):
+                    target = (256 if before else 640 + n * 128) << 10
+                    while len(old) < 2 or player.get("curl-transport-metrics")["received-bytes"] < target:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+                    old[n].shutdown(socket.SHUT_RDWR)
+                    while player.get("curl-transport-metrics")["retry-attempts"] <= n:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+                deliver.set()
+
+            origin.silent = wait_on_old
+            counts = []
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                result = player.play(origin.url, loaded=handoff, timeout=12)
+                self.assertGreaterEqual(result["metrics"]["retry-attempts"], 2)
+                counts.append(result["metrics"]["selected-requests"])
+            origin.silent = None
+            origin.single_use = False
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                counts.append(player.play(origin.url, timeout=12)["metrics"]["selected-requests"])
+            self.assertEqual(counts, [4, 4])
 
     def test_an_outage_is_no_connection_limit(self):
         # Every connection fails at once, and so do the first retries.

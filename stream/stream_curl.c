@@ -349,6 +349,7 @@ struct curl_ctx {
     int64_t state_updates;
     double declared_bitrate;
     double observed_bitrate;
+    double video_bitrate;      // of this film when its pictures last played
     int64_t reorder_bytes, peak_reorder_bytes;
     // Worker wake-up lateness past its own deadline; recent is since the
     // last metrics snapshot. Both owned by the curl thread.
@@ -1804,6 +1805,7 @@ static void add_stream(void *arg)
     if (!ctx->epoch && !ctx->streams) {
         ctx->declared_bitrate = ctx->observed_bitrate = ctx->media_bitrate = 0;
         ctx->demand_started_ns = ctx->demand_window_ns = 0;
+        ctx->video_bitrate = 0;
         ctx->state_updates = 0;
     }
     p->epoch = ctx->epoch ? ctx->epoch : ++ctx->raw_epoch;
@@ -3525,7 +3527,7 @@ static void set_control(void *arg)
         } else {
             ctx->epoch = c->epoch;
             ctx->demand_started_ns = ctx->demand_window_ns = 0;
-            ctx->demand_ewma = ctx->recent_demand = 0;
+            ctx->demand_ewma = ctx->recent_demand = ctx->video_bitrate = 0;
             ctx->budget.desired_extra = 0;
             ctx->configured = *c;
             ctx->declared_bitrate = declared_demand(c);
@@ -3584,7 +3586,11 @@ static void apply_playback_state(struct curl_ctx *ctx)
         }
     }
     ctx->buffer_seconds = MPMAX(0, state.buffer_seconds);
-    double observed = MPMAX(0, state.audio_bitrate) + MPMAX(0, state.video_bitrate);
+    // Sound alone out of a film file still loads the pictures with it.
+    double speed = MPMAX(0, state.speed);
+    if (state.video_bitrate >= 0 && speed > 0)
+        ctx->video_bitrate = state.video_bitrate / speed;
+    double observed = MPMAX(0, state.audio_bitrate) + ctx->video_bitrate * speed;
     int64_t now = mp_time_ns();
     if (observed > 0 && isfinite(observed)) {
         if (!ctx->demand_started_ns) {
@@ -3604,8 +3610,9 @@ static void apply_playback_state(struct curl_ctx *ctx)
     ctx->observed_bitrate = observed;
     ctx->media_bitrate = ctx->demand_started_ns && now - ctx->demand_started_ns >= MP_TIME_S_TO_NS(2)
         ? MPMAX(ctx->demand_ewma, ctx->recent_demand)
-        : ctx->declared_bitrate * MPMAX(0, state.speed);
-
+        : ctx->declared_bitrate * speed;
+    if (state.video_bitrate < 0)
+        ctx->media_bitrate = MPMAX(ctx->media_bitrate, ctx->declared_bitrate * speed);
 }
 
 void mp_curl_set_playback_state(struct mpv_global *global,

@@ -1973,6 +1973,39 @@ class CurlTransport(unittest.TestCase):
             self.assertTrue(described)
             self.assertIn(7, counts)
 
+    def test_sound_alone_still_needs_the_whole_film_file(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg is required for the film")
+        with tempfile.TemporaryDirectory() as directory:
+            film = pathlib.Path(directory) / "film.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1",
+                            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=40",
+                            "-f", "lavfi", "-i", "sine=duration=40", "-c:v", "mpeg4", "-threads", "1",
+                            "-b:v", "3M", "-minrate", "3M", "-maxrate", "3M", "-bufsize", "1M", "-g", "25",
+                            "-c:a", "aac", "-b:a", "64k", str(film)], check=True, timeout=60)
+            content = film.read_bytes()
+        rate = len(content) * 8 / 40
+        # The app takes the picture away behind another one, or never had it.
+        for declared, hidden in ((0, True), (rate, False)):
+            with self.subTest(hidden=hidden), Origin(size=4, latency=.01) as origin, \
+                    contextlib.closing(Player(LIBRARY, vid="1" if hidden else "no", vo="null", **{
+                        "ao-null-untimed": "no", "demuxer-max-bytes": "2MiB",
+                        "demuxer-readahead-secs": "4"})) as player:
+                origin.payload = content
+                if declared:
+                    player.configure(1, max_requests=8, delivery_bitrate=int(declared))
+                player.command("loadfile", origin.url)
+                deadline = time.monotonic() + 25
+                while (player.get("time-pos") or 0) < 5 and time.monotonic() < deadline:
+                    player.lib.mpv_wait_event(player.handle, .05)
+                if hidden:
+                    player.check(player.lib.mpv_set_property_string(player.handle, b"vid", b"no"), "vid")
+                while (player.get("time-pos") or 0) < 15 and time.monotonic() < deadline:
+                    player.lib.mpv_wait_event(player.handle, .05)
+                self.assertGreaterEqual(player.get("time-pos") or 0, 15)
+                metrics = player.get("curl-transport-metrics")
+                self.assertGreater(metrics["playback-demand-bits-per-second"], rate / 2)
+
     def test_full_main_cache_does_not_hide_busy_external_audio(self):
         if not shutil.which("ffmpeg"):
             self.skipTest("ffmpeg is required for the local video track")

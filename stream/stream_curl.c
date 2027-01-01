@@ -4930,8 +4930,8 @@ static void end_control_phase(struct priv *p)
 {
     if (p->control_phase && p->controller.active_profile.range_bytes) {
         p->segment_size = p->controller.active_profile.range_bytes;
-        // An accepted trial measured this size at its own count already.
-        p->segment_lanes = p->controller.active_profile.requests;
+        // A trial shares its batch among the larger of its two counts.
+        p->segment_lanes = MPMAX(p->controller.active_profile.requests, p->controller.baseline);
     }
     p->control_phase = false;
     if (p->phase_reservation) {

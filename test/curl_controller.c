@@ -668,9 +668,11 @@ static void only_recent_delivery_earns_a_larger_piece(void)
     uint64_t busy = mp_curl_flight_bytes(&flight, SECOND + rtt, rtt);
     uint64_t idle = mp_curl_flight_bytes(NULL, SECOND, rtt);
     assert(busy == 256 * 1024 && idle == 14600);
-    assert(mp_curl_drain_tail(&flight, SECOND + 2 * rtt, rtt, busy * 3));
-    assert(!mp_curl_drain_tail(&flight, SECOND + 2 * rtt, rtt, busy * 3 + 1));
-    assert(!mp_curl_drain_tail(&flight, SECOND + 4 * rtt, rtt, 1024));
+    assert(mp_curl_drain_tail(&flight, SECOND + 2 * rtt, rtt, busy * 3, SECOND));
+    assert(!mp_curl_drain_tail(&flight, SECOND + 2 * rtt, rtt, busy * 3 + 1, SECOND));
+    assert(!mp_curl_drain_tail(&flight, SECOND + 4 * rtt, rtt, 1024, SECOND));
+    // It has rested, and a round trip ago it was asked again.
+    assert(mp_curl_drain_tail(&flight, SECOND + 4 * rtt, rtt, 1024, SECOND + 3 * rtt));
     assert(mp_curl_restart_piece(2 * MIB, MIB, busy, busy + 15 * idle, 16) == 64 * 1024);
     assert(mp_curl_flight_bytes(&flight, SECOND + 2 * rtt, rtt) == busy);
     assert(mp_curl_flight_bytes(&flight, SECOND + 4 * rtt, rtt) == busy / 2);

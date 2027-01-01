@@ -7496,7 +7496,7 @@ static bool retain_warm_request(struct dynamic_request *request)
     struct priv *p = request->ref.p;
     // Skips can follow each other before the first replies are there. What is
     // on its way then has used a distant connection, and can do so again.
-    bool asked = p->heavy_path && request->range && !request->ref.first_byte_ns;
+    bool asked = p->heavy_path && !request->ref.first_byte_ns;
     if (!request->ref.pool || !(request->response_ok || asked) || request->ref.blocked || p->ctx->playback_paused ||
         !spare_connections(p) || warm_requests(p) >= p->selected_requests - 1)
         return false;
@@ -7522,7 +7522,8 @@ static bool retain_warm_request(struct dynamic_request *request)
     // recent flight beyond the handshake.
     if (rtt >= .1) {
         int64_t now = mp_time_ns(), rtt_ns = MP_TIME_S_TO_NS(rtt);
-        if (request->range ? !mp_curl_drain_tail(flight, now, rtt_ns, remaining)
+        if (request->range ? !mp_curl_drain_tail(flight, now, rtt_ns, remaining,
+                                                 request->ref.started_ns)
                            : !mp_curl_drain_loser(flight, now, rtt_ns, remaining))
             return false;
     } else if (rtt <= 0 || capacity <= 0 || remaining > capacity * (3 * rtt)) {

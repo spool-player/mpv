@@ -349,6 +349,7 @@ struct curl_ctx {
     int64_t state_updates;
     double declared_bitrate;
     double observed_bitrate;
+    double video_bitrate;      // of this film when its pictures last played
     int64_t reorder_bytes, peak_reorder_bytes;
     // Worker wake-up lateness past its own deadline; recent is since the
     // last metrics snapshot. Both owned by the curl thread.
@@ -520,6 +521,9 @@ struct priv {
     bool seek_pending, restart_rescued;
     uint64_t seek_reader_start, restart_end, decoder_bytes;
     int64_t restart_generation, last_jump_ns;
+    uint64_t jump; // counted by the reader
+    uint64_t last_jump;
+    bool scrubbing;
     uint64_t scrub_end;
     bool keep_warm;
     int evidence_http;
@@ -613,6 +617,8 @@ struct priv {
     int64_t phase_active_ns;
     bool ring_waiting; // curl-thread accounting, independent of resume commands
     bool main_playback, startup, building_reserve;
+    uint64_t startup_ordered;
+    int64_t startup_progress_ns;
 
     // Probe state. Set on the curl thread read by curl_open after.
     bool probed;
@@ -1010,6 +1016,7 @@ static bool downgrade_http(struct priv *p, struct curl_handle_ref *ref, CURLcode
 struct seek_request {
     struct priv *p;
     int64_t pos;
+    uint64_t jump;
 };
 
 static bool init_primary(struct priv *p);
@@ -1766,6 +1773,26 @@ static void choose_measured_stream(struct curl_ctx *ctx)
     select_measured_stream(best);
 }
 
+static void set_playback_paused(struct curl_ctx *ctx, bool paused);
+
+// What the player reported about the film before says nothing about this one,
+// and decisions at its start are made only once.
+static void forget_playback(struct curl_ctx *ctx)
+{
+    mp_mutex_lock(&ctx->state_lock);
+    ctx->state_pending = false;
+    mp_mutex_unlock(&ctx->state_lock);
+    set_playback_paused(ctx, false);
+    ctx->playback_state = (struct mp_curl_playback_state){0};
+    ctx->playback_seeking = false;
+    ctx->buffer_seconds = 0;
+    ctx->state_updates = 0;
+    ctx->demand_started_ns = ctx->demand_window_ns = 0;
+    ctx->demand_ewma = ctx->recent_demand = 0;
+    ctx->observed_bitrate = ctx->video_bitrate = 0;
+    ctx->media_bitrate = ctx->declared_bitrate;
+}
+
 static void add_stream(void *arg)
 {
     struct priv *p = arg;
@@ -1797,11 +1824,10 @@ static void add_stream(void *arg)
         request_failed(p, MPV_ERROR_LOADING_FAILED);
         return;
     }
-    if (!ctx->epoch && !ctx->streams) {
-        ctx->declared_bitrate = ctx->observed_bitrate = ctx->media_bitrate = 0;
-        ctx->demand_started_ns = ctx->demand_window_ns = 0;
-        ctx->state_updates = 0;
-    }
+    if (!ctx->epoch && !ctx->streams)
+        ctx->declared_bitrate = 0;
+    if ((p->main_playback && !p->nested) || (!ctx->epoch && !ctx->streams))
+        forget_playback(ctx);
     p->epoch = ctx->epoch ? ctx->epoch : ++ctx->raw_epoch;
     p->stream_id = ++ctx->next_stream_id;
     ctx->spare_seconds = p->opts->spare_seconds;
@@ -1955,10 +1981,15 @@ static void seek_stream(void *arg)
         plan_restart(p);
         // A second jump before the reserve fills is usually one of
         // several. Preserve the learned count for when the viewer stops.
-        if (p->last_jump_ns && p->startup_ns - p->last_jump_ns < MP_TIME_S_TO_NS(2) &&
-            p->building_reserve && !p->opts->fixed_requests)
+        // The first jump also reads an index at the end of the film.
+        if (seek->jump != p->last_jump) {
+            p->scrubbing = p->last_jump_ns && p->startup_ns - p->last_jump_ns < MP_TIME_S_TO_NS(2) &&
+                p->building_reserve && !p->opts->fixed_requests;
+            p->last_jump = seek->jump;
+            p->last_jump_ns = p->startup_ns;
+        }
+        if (p->scrubbing)
             p->scrub_end = p->restart_end;
-        p->last_jump_ns = p->startup_ns;
     }
     int best = mp_curl_controller_best(&p->controller, p->lane_limit);
     p->selected_requests = p->long_request ? 1
@@ -3516,7 +3547,7 @@ static void set_control(void *arg)
         } else {
             ctx->epoch = c->epoch;
             ctx->demand_started_ns = ctx->demand_window_ns = 0;
-            ctx->demand_ewma = ctx->recent_demand = 0;
+            ctx->demand_ewma = ctx->recent_demand = ctx->video_bitrate = 0;
             ctx->budget.desired_extra = 0;
             ctx->configured = *c;
             ctx->declared_bitrate = declared_demand(c);
@@ -3575,7 +3606,11 @@ static void apply_playback_state(struct curl_ctx *ctx)
         }
     }
     ctx->buffer_seconds = MPMAX(0, state.buffer_seconds);
-    double observed = MPMAX(0, state.audio_bitrate) + MPMAX(0, state.video_bitrate);
+    // Sound alone out of a film file still loads the pictures with it.
+    double speed = MPMAX(0, state.speed);
+    if (state.video_bitrate >= 0 && speed > 0)
+        ctx->video_bitrate = state.video_bitrate / speed;
+    double observed = MPMAX(0, state.audio_bitrate) + ctx->video_bitrate * speed;
     int64_t now = mp_time_ns();
     if (observed > 0 && isfinite(observed)) {
         if (!ctx->demand_started_ns) {
@@ -3595,8 +3630,9 @@ static void apply_playback_state(struct curl_ctx *ctx)
     ctx->observed_bitrate = observed;
     ctx->media_bitrate = ctx->demand_started_ns && now - ctx->demand_started_ns >= MP_TIME_S_TO_NS(2)
         ? MPMAX(ctx->demand_ewma, ctx->recent_demand)
-        : ctx->declared_bitrate * MPMAX(0, state.speed);
-
+        : ctx->declared_bitrate * speed;
+    if (state.video_bitrate < 0)
+        ctx->media_bitrate = MPMAX(ctx->media_bitrate, ctx->declared_bitrate * speed);
 }
 
 void mp_curl_set_playback_state(struct mpv_global *global,
@@ -4245,7 +4281,12 @@ static void restore_samples(struct priv *p, int version)
         e->profile.connections = version == 11 ? sample->requests : 1;
         e->profile.http_version = sample->http_version ? version : 0;
         e->profile.range_bytes = sample->range_bytes;
-        p->ttfb_ms = MPMAX(p->ttfb_ms, sample->ttfb_ms);
+        // What this server just did counts more than another evening,
+        // perhaps on another network. Its first answer may still be running.
+        if (p->ttfb_ms <= 0) {
+            int64_t wait = p->primary_response_ns - p->primary_ref.started_ns;
+            p->ttfb_ms = p->primary_response_ns && wait > 0 ? MP_TIME_NS_TO_S(wait) * 1000 : sample->ttfb_ms;
+        }
     }
 }
 
@@ -4930,14 +4971,8 @@ static void size_ranges(struct priv *p)
     int lanes = MPCLAMP(p->selected_requests, 1, 16);
     // The previous batch covered the path, not each individual lane.
     // Rebalance future ranges only. In-flight ranges keep their offsets.
-    // While the first count is still being found no batch has covered
-    // anything, and a near path would keep the small ranges for good.
-    if (p->segment_lanes && p->segment_lanes != lanes) {
-        uint64_t per_lane = mp_curl_range_share(p->segment_size, p->segment_lanes, lanes);
-        uint64_t room = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
-        uint64_t limit = MPMIN(p->opts->max_request_size, MPMAX(64 << 10, room / (2 * lanes)));
-        p->segment_size = MPMIN(per_lane, limit);
-    }
+    p->segment_size = mp_curl_range_for_count(p->segment_size, p->segment_lanes, lanes,
+        p->ctx->budget.baseline + p->ctx->budget.desired_extra, p->opts->max_request_size);
     // Startup can raise the count and end in the same step.
     p->segment_lanes = p->startup ? 0 : lanes;
     // Only the requests actually starting share the ring. A ceiling of
@@ -5890,8 +5925,12 @@ static void fill_dynamic(struct priv *p)
         }
     }
     if (p->startup) {
-        int64_t progress_ns = p->total_ordered != p->controller.last_ordered_bytes
-            ? now : MPMAX(p->startup_ns, p->controller.prefix_progress_ns);
+        // The controller follows the film only once the start is over.
+        if (p->startup_ordered != p->total_ordered) {
+            p->startup_ordered = p->total_ordered;
+            p->startup_progress_ns = now;
+        }
+        int64_t progress_ns = MPMAX(p->startup_ns, p->startup_progress_ns);
         double tcp_rtt_ms = -1;
         uint64_t rcv_wnd = 0;
         inspect_tcp_sockets(p, &tcp_rtt_ms, &rcv_wnd, NULL);
@@ -6489,9 +6528,9 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
     // The refusals of one batch arrive one by one. Meanwhile an admitted
     // request can finish, and the last refusal finds nobody else at work.
     bool burst = p->retry.peer_served && !*attempts && ref->started_ns <= p->retry.refusal_ns &&
-                 (status == 429 || status == 503);
+                 (status == 429 || status == 503 || status == 509);
     bool extra = range && ((p->selected_requests > 1 && (served || p->learning_active)) || burst) &&
-                 (status == 403 || status == 429 || status == 503 || closed);
+                 (status == 403 || status == 429 || status == 503 || status == 509 || closed);
     if (p->retry.refusal_ns && *attempts && !served && (!status || status >= 500)) {
         p->retry.outage = true;
         p->retry.peer_served = false;
@@ -6511,7 +6550,7 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
         limit_lanes(p, MPMIN(p->learning_active, p->selected_requests - 1), now);
         p->retry.refusal_ns = now;
         p->retry.peer_served |= served && !closed;
-        p->retry.limited |= status == 403 || status == 429;
+        p->retry.limited |= status == 403 || status == 429 || status == 509;
     }
     // On a one-request server the first GET after cancellation can race
     // the old socket closing. Back off once before treating it as a refusal
@@ -6537,6 +6576,17 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
             if (!p->probed && !p->nested && (status == 404 || status == 410))
                 atomic_store(&p->global->http_missing, true);
             MP_ERR(p, "HTTP %ld, access denied\n", status);
+            request_failed(p, MPV_ERROR_LOADING_FAILED);
+        }
+        return true;
+    }
+    // Some file hosts answer 509 to too many connections, and also once
+    // the traffic of an account is used up. Then a single one gets it too.
+    if (status == 509 && !extra && *attempts >= p->opts->max_retries) {
+        if (range && p->selected_requests > 1) {
+            p->deferred = fallback_dynamic;
+        } else {
+            MP_ERR(p, "HTTP 509, bandwidth limit exceeded\n");
             request_failed(p, MPV_ERROR_LOADING_FAILED);
         }
         return true;
@@ -7142,7 +7192,7 @@ static int curl_seek(struct stream *s, int64_t pos)
     struct priv *p = s->priv;
     if (pos < 0)
         return 0;
-    struct seek_request seek = {p, pos};
+    struct seek_request seek = {p, pos, p->jump};
     s->read_error = 0;
     mp_dispatch_run(p->ctx->dispatch, seek_stream, &seek);
     return 1;
@@ -7160,9 +7210,23 @@ static void promote_stream(void *arg)
     if (p->main_playback)
         return;
     p->main_playback = true;
-    // It was opened while the film before it played.
-    if (p->ctx->epoch)
+    forget_playback(p->ctx);
+    // It was opened while the film before it played. Take the settings made
+    // for it, and let nothing it measured under the old ones replace them.
+    if (p->ctx->epoch && p->epoch != p->ctx->epoch) {
+        const struct mp_curl_control *policy = &p->ctx->configured;
         p->epoch = p->ctx->epoch;
+        bool limited = p->lane_limit < p->opts->parallel_requests;
+        p->opts->fixed_requests = policy->fixed_requests;
+        p->opts->explore = policy->explore;
+        p->opts->parallel_requests = p->dynamic_started
+            ? MPMIN(policy->max_requests, p->num_requests) : policy->max_requests;
+        p->lane_limit = limited ? MPMIN(p->lane_limit, p->opts->parallel_requests)
+                                : p->opts->parallel_requests;
+        p->selected_requests = MPMIN(p->selected_requests, p->lane_limit);
+        p->controller = (struct mp_curl_controller){0};
+        p->checked_history[0] = p->checked_history[1] = false;
+    }
     select_measured_stream(p);
     if (p->dynamic_started && !p->long_request) {
         // Keep the prefetched ranges and sockets, but measure playback
@@ -7180,6 +7244,9 @@ static int curl_control(struct stream *s, int cmd, void *arg)
 {
     struct priv *p = s->priv;
     switch (cmd) {
+    case STREAM_CTRL_JUMP:
+        p->jump++;
+        return STREAM_OK;
     case STREAM_CTRL_PROMOTE:
         mp_dispatch_run(p->ctx->dispatch, promote_stream, p);
         return STREAM_OK;

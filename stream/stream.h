@@ -78,6 +78,7 @@ enum stream_ctrl {
     STREAM_CTRL_HAS_AVSEEK,
     STREAM_CTRL_GET_METADATA,
     STREAM_CTRL_PROMOTE,              // prefetched file becomes the playing file
+    STREAM_CTRL_JUMP,                 // the seeks from here on belong to one jump
 
     // Optical discs (internal interface between streams and demux_disc)
     STREAM_CTRL_GET_TIME_LENGTH,

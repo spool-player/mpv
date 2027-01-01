@@ -464,6 +464,27 @@ static void a_refill_divides_the_same_bytes_across_more_lanes(void)
     assert(mp_curl_range_share(65536, 2, 8) == 65536);
 }
 
+static void a_raised_count_leaves_room_behind_a_gap(void)
+{
+    for (uint64_t ring = 4 * MIB; ring <= 8 * MIB; ring *= 2) {
+        for (int lanes = 8; lanes <= 16; lanes *= 2) {
+            for (int first = 1; first <= 8; first *= 2) {
+                // The start finds one count after another. The piece grew
+                // on a long path as far as the first of them allowed.
+                uint64_t size = mp_curl_range_for_count(MIB, 0, first, ring, MIB);
+                size = mp_curl_range_for_count(size, 0, lanes, ring, MIB);
+                assert((lanes + 1) * size <= ring);
+                // The start is over. The size now counts as that of all.
+                size = mp_curl_range_for_count(size, lanes, lanes, ring, MIB);
+                assert((lanes + 1) * size <= ring);
+            }
+        }
+        // No batch has covered a near path yet. Its piece is not divided.
+        assert(mp_curl_range_for_count(128 << 10, 0, 8, ring, MIB) == 128 << 10);
+        assert(mp_curl_range_for_count(128 << 10, 2, 8, ring, MIB) == 64 << 10);
+    }
+}
+
 static void restart_covers_decoder_and_cache(void)
 {
     // At 25 fps the decoder has taken three packets when the cache
@@ -885,6 +906,77 @@ static int play_on_line(struct mp_curl_controller *c, struct mp_curl_observation
         }
     }
     return o->requests;
+}
+
+static void a_pause_does_not_hold_back_a_refill(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(2);
+    o.max_requests = 16;
+    o.demand_bps = 20000000;
+    o.buffer_seconds = 9;
+    int steps = 0;
+    assert(play_on_line(&c, &o, 1e9, 2000000, 8, &steps) == 2);
+    mp_curl_controller_decide(&c, &o);
+    o.paused = true;
+    for (int n = 0; n < 40; n++) {
+        o.now_ns += SECOND / 4;
+        mp_curl_controller_tick(&c, &o);
+    }
+    // The evening came meanwhile: a quarter of the rate on each connection.
+    o.paused = false;
+    o.buffer_seconds = 6;
+    play_on_line(&c, &o, 1e9, 500000, 3, &steps);
+    assert(steps && o.requests > 2);
+}
+
+static void a_jump_after_a_pause_keeps_its_own_count(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(2);
+    o.max_requests = 16;
+    o.demand_bps = 20000000;
+    o.buffer_seconds = 9;
+    o.capacity = 6000000;
+    assert(mp_curl_controller_decide(&c, &o) == 2);
+    o.paused = true;
+    o.now_ns += SECOND;
+    mp_curl_controller_tick(&c, &o);
+    // The viewer jumps, and the start finds that eight are needed.
+    o.paused = false;
+    o.requests = o.profile.requests = o.profile.connections = 8;
+    o.now_ns += 2 * SECOND;
+    o.capacity = 3000000;
+    assert(mp_curl_controller_decide(&c, &o) >= 8);
+}
+
+static void a_floor_from_a_dip_can_fall_with_a_full_cache(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(4);
+    o.max_requests = 16;
+    o.demand_bps = 20000000;
+    o.buffer_seconds = 6;
+    int steps = 0;
+    play_on_line(&c, &o, 1e9, 200000, 6, &steps);
+    int dip = c.refill_floor;
+    assert(steps && dip >= 12);
+    // The cache filled, and the line is fast again. From now on all
+    // connections together bring no more than the film uses.
+    o.buffer_seconds = 30;
+    o.cache_target_reached = true;
+    for (int fast = 0; fast <= 1; fast++) {
+        for (int n = 0; n < 4 * 60; n++) {
+            o.now_ns += SECOND / 4;
+            o.received_per_second = o.demand_bps / 8;
+            o.capacity = fast ? 12000000 : 200000 * o.requests;
+            o.ordered_bytes += o.demand_bps / 32;
+            mp_curl_controller_tick(&c, &o);
+            if (n % 16 == 0)
+                mp_curl_controller_decide(&c, &o);
+        }
+        assert(fast ? c.refill_floor <= 5 : c.refill_floor == dip);
+    }
 }
 
 static void a_fixed_count_can_still_leave_a_slow_shared_connection(void)
@@ -1401,6 +1493,9 @@ int main(void)
     a_single_lane_can_report_a_changed_line();
     a_small_device_reuses_one_trial_batch();
     a_tie_against_one_baseline_goes_to_fewer();
+    a_pause_does_not_hold_back_a_refill();
+    a_jump_after_a_pause_keeps_its_own_count();
+    a_floor_from_a_dip_can_fall_with_a_full_cache();
     a_secondary_stream_does_not_inherit_the_film_demand();
     a_safe_reserve_allows_a_cheaper_count_before_the_cache_is_full();
     a_full_line_gets_its_connections_back();
@@ -1415,6 +1510,7 @@ int main(void)
     seek_leaves_the_old_trial_behind();
     seeks_bound_speculative_bytes();
     a_refill_divides_the_same_bytes_across_more_lanes();
+    a_raised_count_leaves_room_behind_a_gap();
     restart_covers_decoder_and_cache();
     only_recent_delivery_earns_a_larger_piece();
     seek_starts_all_lanes_at_the_probe();

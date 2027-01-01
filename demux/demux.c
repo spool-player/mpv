@@ -2729,6 +2729,10 @@ static void execute_seek(struct demux_internal *in)
 
     MP_VERBOSE(in, "execute seek (to %f flags %d)\n", pts, flags);
 
+    // One jump can take several seeks, e.g. to an index and to the place.
+    if (in->d_thread->stream)
+        stream_control(in->d_thread->stream, STREAM_CTRL_JUMP, NULL);
+
     if (in->d_thread->desc->seek)
         in->d_thread->desc->seek(in->d_thread, pts, flags);
 

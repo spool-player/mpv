@@ -148,6 +148,10 @@ int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum);
 double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb_ms);
 // Keep the batch volume when the same path uses a different lane count.
 uint64_t mp_curl_range_share(uint64_t size, int before, int after);
+// The piece for this many requests. before is the count that the size belongs
+// to, 0 while the first one is still being found.
+uint64_t mp_curl_range_for_count(uint64_t size, int before, int lanes,
+                                 uint64_t room, uint64_t maximum);
 // Recent body delivery in two successive round trips on one socket.
 struct mp_curl_flight {
     int64_t start_ns, last_ns;

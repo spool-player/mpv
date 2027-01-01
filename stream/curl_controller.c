@@ -104,6 +104,23 @@ uint64_t mp_curl_range_share(uint64_t size, int before, int after)
     return (batch + unit * after - 1) / (unit * after) * unit;
 }
 
+uint64_t mp_curl_range_for_count(uint64_t size, int before, int lanes,
+                                 uint64_t room, uint64_t maximum)
+{
+    // While the first count is still being found no batch has covered
+    // anything, and a near path would keep the small ranges for good.
+    if (before && before != lanes)
+        size = mp_curl_range_share(size, before, lanes);
+    // Whatever count the size grew at, a piece for each request may fill
+    // half the room. The other half takes what arrives behind a gap.
+    uint64_t limit = room / (2 * lanes);
+    if (limit < 64 * 1024)
+        limit = 64 * 1024;
+    if (limit > maximum)
+        limit = maximum;
+    return size < limit ? size : limit;
+}
+
 // An open but idle connection can save a handshake without retaining
 // its sending window. Only recent body data earns more than IW10.
 static bool cold(const struct mp_curl_flight *f, int64_t now, int64_t rtt)
@@ -413,9 +430,16 @@ static void review_refill(struct mp_curl_controller *c, const struct mp_curl_obs
         }
         rates[n] = rate;
     }
-    if (count < 4)
+    double lane = count >= 4 ? rates[(count - 1) / 4] : 0;
+    // Behind a full cache all lanes together bring no more than the film
+    // uses. Only the time they were busy, averaged over several complete
+    // phases, shows what one of them can carry.
+    const struct mp_curl_count_evidence *e = &c->counts[bounded_count(o->requests, 16) - 1];
+    if (o->cache_target_reached && e->playback_samples >= 4 && o->now_ns - e->sampled_ns < 60 * SECOND)
+        lane = fmax(lane, e->capacity / o->profile.connections);
+    if (!(lane > 0))
         return;
-    double need = ceil(1.25 * o->demand_bps / 8 / rates[(count - 1) / 4]);
+    double need = ceil(1.25 * o->demand_bps / 8 / lane);
     if (need < c->refill_floor)
         c->refill_floor = need > 1 ? (int)need : 0;
 }
@@ -588,6 +612,13 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
         c->prefix_progress_ns = o->now_ns;
     }
     c->last_now_ns = o->now_ns;
+    // Play again with the count in use now. A jump may have changed it, and
+    // a line that became slower meanwhile cannot wait for a whole phase.
+    if (c->state == MP_CURL_PAUSED && !o->paused) {
+        c->state = MP_CURL_OBSERVE;
+        c->action = MP_CURL_HOLD;
+        c->target_requests = o->requests;
+    }
     if (c->preferred && (o->underrun || o->demand_bps < c->preferred_demand * .67 ||
                          o->demand_bps > c->preferred_demand * 1.5)) {
         struct mp_curl_count_evidence *e = &c->counts[c->preferred - 1];

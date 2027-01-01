@@ -134,7 +134,7 @@ struct mp_curl_sample {
 
 struct mp_curl_metrics {
     int64_t baseline_raw_bytes, allocated_raw_bytes, reserved_socket_bytes;
-    int64_t desired_extra_bytes, committed_extra_bytes;
+    int64_t desired_extra_bytes, committed_extra_bytes, range_grant_bytes;
     bool primary_origin_match;
     int num_samples;
     struct mp_curl_sample samples[MP_CURL_MAX_SAMPLES];

@@ -317,6 +317,7 @@ typedef struct stream {
     int eof; // valid only after read calls that returned a short result
     int read_error; // negative mpv error for a terminal short read
     struct demuxer *reader; // interruptible packet read, on the reader thread
+    size_t cache_room; // packet cache still available to read ahead
     int mode; //STREAM_READ or STREAM_WRITE
     int stream_origin; // any STREAM_ORIGIN_*
     void *priv; // used for DVD, TV, RTSP etc

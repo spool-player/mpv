@@ -1807,6 +1807,7 @@ static int mp_property_curl_transport_metrics(void *ctx,
     node_map_add_int64(result, "baseline-raw-bytes", metrics.baseline_raw_bytes);
     node_map_add_int64(result, "allocated-raw-bytes", metrics.allocated_raw_bytes);
     node_map_add_int64(result, "reserved-manual-socket-bytes", metrics.reserved_socket_bytes);
+    node_map_add_int64(result, "requested-range-grant-bytes", metrics.range_grant_bytes);
     node_map_add_int64(result, "desired-joint-extra-grant-bytes", metrics.desired_extra_bytes);
     node_map_add_int64(result, "committed-joint-extra-grant-bytes", metrics.committed_extra_bytes);
     node_map_add_int64(result, "active-requests", metrics.active_requests);

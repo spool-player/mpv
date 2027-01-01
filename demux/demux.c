@@ -2417,6 +2417,12 @@ static bool read_packet(struct demux_internal *in)
     uint64_t total_fw_bytes = 0;
     for (int n = 0; n < in->num_streams; n++)
         total_fw_bytes += get_forward_buffered_bytes(in->streams[n]->ds);
+    if (in->d_thread->stream) {
+        // The backward cache can borrow unused forward bytes too.
+        uint64_t back = MPMIN(in->total_bytes - total_fw_bytes, in->max_bytes_bw);
+        uint64_t used = in->total_bytes - back;
+        in->d_thread->stream->cache_room = in->max_bytes - MPMIN(used, in->max_bytes);
+    }
     if (in->hyst_bytes > 0 && total_fw_bytes <= in->hyst_bytes)
         in->hyst_active = false;
     for (int n = 0; n < in->num_streams; n++) {

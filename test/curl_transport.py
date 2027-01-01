@@ -1785,6 +1785,32 @@ class CurlTransport(unittest.TestCase):
             self.assertLessEqual(max(m["allocated-raw-bytes"] for _, m in result["samples"]), 8 << 20)
             self.assertEqual(result["metrics"]["competing-requests"], 1)
 
+    def test_a_range_grant_fits_the_empty_packet_cache(self):
+        # Stop at a full cache with space for many more ranges in the grant.
+        # Only the independent transport baseline can remain beside it.
+        mib = 1 << 20
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "pause": "yes", "curl-buffer-size": "512KiB",
+                   "curl-max-request-size": "256KiB", "demuxer-max-bytes": "4MiB",
+                   "demuxer-max-back-bytes": "0", "demuxer-readahead-secs": "1000"}
+        with Origin(size=12 * mib, latency=.01, per_lane=0, etag='"v1"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            player.configure(1, max_requests=8, fixed_requests=8, delivery_bitrate=6144000)
+            self.assertGreaterEqual(player.transport_control({
+                "format": 2, "op": 1, "playback-epoch": 1,
+                "joint-extra-grant-bytes": 64 * mib,
+            }), 0)
+
+            def full(metrics):
+                cache = player.get("demuxer-cache-state") or {}
+                return cache.get("fw-bytes", 0) >= 4 * mib and not metrics["active-requests"]
+
+            metrics = player.play(origin.url, until=full, timeout=15)["metrics"]
+            self.assertLessEqual(metrics["allocated-raw-bytes"], 512 << 10)
+            self.assertLess(metrics["received-bytes"], len(origin.payload))
+            self.assertGreater(metrics["started-requests"], 8)
+
     def test_changing_the_grant_does_not_wait_for_a_slow_lane(self):
         # Leave the last of four requests waiting for headers. With
         # enough room, the other lanes can start their next requests.
@@ -3746,6 +3772,18 @@ class CurlTransport(unittest.TestCase):
                 self.assertEqual(sizes[0], 256 << 10)
                 self.assertEqual(max(sizes) > 256 << 10, grow)
                 self.assertLessEqual(max(sizes), 1 << 20)
+
+    def test_a_slow_answer_nearby_needs_no_extra_range_memory(self):
+        # A long wait for the server on loopback is not a long TCP path.
+        with Origin(size=8 << 20, latency=.15, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-buffer-size": "4MiB",
+                    "curl-max-request-size": "2MiB"})) as player:
+            player.configure(1, max_requests=8, fixed_requests=8, delivery_bitrate=96000000)
+            result = player.play(origin.url, timeout=30)
+            samples = [m for _, m in result["samples"] if m["active-streams"]]
+            self.assertTrue(samples)
+            self.assertEqual({m.get("requested-range-grant-bytes") for m in samples}, {0})
+            self.assertLessEqual(max(m["allocated-raw-bytes"] for m in samples), 4 << 20)
 
     def test_saved_larger_range_guides_growth(self):
         with Origin(size=1 << 20, latency=.11, per_lane=0) as origin, \

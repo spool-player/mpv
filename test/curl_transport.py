@@ -1978,6 +1978,44 @@ class CurlTransport(unittest.TestCase):
             _, opened = self.jump_through(origin, 10, .5)
             self.assertLessEqual(opened, 24)
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_distant_index_is_read_beside_the_film(self):
+        # The index is a few KiB. While it is on its way the film goes on
+        # loading on the connections it has.
+        if self.repeated_far_away(150):
+            return
+        options = {"vid": "1", "vo": "null", "ao-null-untimed": "no", "curl-http-mode": "http1",
+                   "demuxer-max-bytes": "48MiB", "curl-max-request-size": "1MiB",
+                   "curl-buffer-size": "4MiB", "curl-parallel-requests": "8"}
+        with Origin(size=4, per_lane=256 << 10, etag='"v1"', nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = self.film_with_its_index_at_the_end()
+            during = []
+
+            def hold(handler, start, end):
+                if start < len(origin.payload) * .98 or during:
+                    return False
+                during.append(None)
+                asked, opened = len(origin.requests), origin.connections
+                time.sleep(2)
+                during.append(len(origin.requests) - asked)
+                during.append(origin.connections - opened)
+                return False
+
+            origin.range_response = hold
+            player.configure(1, max_requests=8, delivery_bitrate=6144000)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 20
+            while (player.get("time-pos") or 0) < 2:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+            player.command("seek", 80, "absolute+exact")
+            while len(during) < 3 or (player.get("time-pos") or 0) < 80:
+                self.assertLess(time.monotonic(), deadline + 20, during)
+                time.sleep(.02)
+            self.assertGreaterEqual(during[1], 4)
+            self.assertLessEqual(during[2], 2)
+
     def test_missing_seek_tail_gets_the_next_free_lane(self):
         # After the probe the first three ranges are 64 KiB each. Hold
         # the last 16 KiB of the third while the earlier lanes finish.

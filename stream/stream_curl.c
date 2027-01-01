@@ -5085,11 +5085,14 @@ static void release_queued_connections(struct priv *p, int64_t now)
         return;
     int64_t wait = MP_TIME_MS_TO_NS(MPMAX(1500, 6 * MPMAX(p->ttfb_ms, p->connect_rtt_ms)));
     int queued = 0;
+    // The opening batch waits for its first range. When that one is queued
+    // nothing else gets served, so one finished range has to be enough.
+    int served = now - p->last_body_ns >= wait ? 1 : 2;
     for (int n = 0; n < p->num_requests; n++) {
         struct dynamic_request *r = &p->requests[n];
         struct range_desc *range = r->range;
         if (!r->ref.pool || !range || range->challenger || r->ref.first_byte_ns ||
-            p->served_ranges - r->served_at_start < 2 || now - r->ref.started_ns < wait)
+            p->served_ranges - r->served_at_start < served || now - r->ref.started_ns < wait)
             continue;
         // A delayed reply on an admitted connection is not a server
         // limit. Only release a new connection while this same stream

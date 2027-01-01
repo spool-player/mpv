@@ -1250,6 +1250,10 @@ static void refresh_handle(struct curl_handle_ref *ref)
         if (effective && canonical_origin(effective, origin, sizeof(origin)))
             origin_supported(origin, ref->http_version);
     }
+    // Until curl has chosen one it still names the addresses of the handle's
+    // last connection, which another request may be using by then.
+    if (!ref->connection_id)
+        return;
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         struct curl_socket_info *socket = &ref->p->ctx->sockets[n];
         bool matches = fd != CURL_SOCKET_BAD && socket->fd == fd;

@@ -1160,6 +1160,8 @@ static void warm_opening(struct priv *p);
 static bool opening_refused(struct priv *p, bool remember);
 static void rescue_primary(struct priv *p, int64_t now);
 static void rescue_stalled_range(struct priv *p, int64_t now);
+static uint64_t next_flight(struct priv *p, int64_t now, int64_t rtt, int lanes,
+                            uint64_t *sum, uint64_t *idle);
 static void release_queued_connections(struct priv *p, int64_t now);
 static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
                                 uint64_t *out_rcv_wnd, int *out_tcp_conns);
@@ -6396,6 +6398,11 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
             rtt = socket->state.rtt_us / 1e6;
     }
 #endif
+    // Far away a new connection needs several round trips for the same bytes.
+    // The next one that gets free is sooner there: see rescue_head.
+    uint64_t idle = 0;
+    if (p->heavy_path)
+        next_flight(p, now, MP_TIME_S_TO_NS(rtt), 1, NULL, &idle);
     double remaining = head->end - head->start - head->received;
     double replacement = 2 * rtt + p->ttfb_ms / 1000 + remaining / rates[count / 2];
     double quiet = MP_TIME_NS_TO_S(now - request->ref.last_progress_ns);
@@ -6403,7 +6410,8 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     if (overtaken && p->validator && demand > 0 &&
         !p->pool_transition && !request->ref.blocked &&
         !p->ctx->background_network && !p->ctx->playback_seeking &&
-        p->learning_active + warm_requests(p) < p->selected_requests && request->ref.received)
+        p->learning_active + warm_requests(p) < p->selected_requests && request->ref.received &&
+        (!p->heavy_path || idle))
     {
         // The published bytes keep feeding playback. Even an occasional
         // byte resets the inactivity clock, so compare the projected finish
@@ -6787,8 +6795,11 @@ static bool rescue_head(struct priv *p, struct dynamic_request *spare,
         int64_t rtt_ns = MP_TIME_S_TO_NS(rtt);
         uint64_t idle;
         next_flight(p, now, rtt_ns, 1, NULL, &idle);
-        faster = r->ref.received && mp_curl_second_way(flight_of(p, &r->ref), now, rtt_ns,
-                                                       r->length - r->fetch_pos, idle);
+        // A sender hears of a loss at the end of its reply only from its timer.
+        // Do not wait for that when half a round trip more brought nothing.
+        bool silent = now - r->ref.last_progress_ns >= rtt_ns * 3 / 2;
+        faster = r->ref.received && (silent || mp_curl_second_way(flight_of(p, &r->ref), now, rtt_ns,
+                                                                  r->length - r->fetch_pos, idle));
         if (!idle || (r->ref.received && !faster))
             return false;
     }

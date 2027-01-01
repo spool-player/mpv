@@ -617,6 +617,8 @@ struct priv {
     int64_t phase_active_ns;
     bool ring_waiting; // curl-thread accounting, independent of resume commands
     bool main_playback, startup, building_reserve;
+    uint64_t startup_ordered;
+    int64_t startup_progress_ns;
 
     // Probe state. Set on the curl thread read by curl_open after.
     bool probed;
@@ -4279,7 +4281,12 @@ static void restore_samples(struct priv *p, int version)
         e->profile.connections = version == 11 ? sample->requests : 1;
         e->profile.http_version = sample->http_version ? version : 0;
         e->profile.range_bytes = sample->range_bytes;
-        p->ttfb_ms = MPMAX(p->ttfb_ms, sample->ttfb_ms);
+        // What this server just did counts more than another evening,
+        // perhaps on another network. Its first answer may still be running.
+        if (p->ttfb_ms <= 0) {
+            int64_t wait = p->primary_response_ns - p->primary_ref.started_ns;
+            p->ttfb_ms = p->primary_response_ns && wait > 0 ? MP_TIME_NS_TO_S(wait) * 1000 : sample->ttfb_ms;
+        }
     }
 }
 
@@ -5918,8 +5925,12 @@ static void fill_dynamic(struct priv *p)
         }
     }
     if (p->startup) {
-        int64_t progress_ns = p->total_ordered != p->controller.last_ordered_bytes
-            ? now : MPMAX(p->startup_ns, p->controller.prefix_progress_ns);
+        // The controller follows the film only once the start is over.
+        if (p->startup_ordered != p->total_ordered) {
+            p->startup_ordered = p->total_ordered;
+            p->startup_progress_ns = now;
+        }
+        int64_t progress_ns = MPMAX(p->startup_ns, p->startup_progress_ns);
         double tcp_rtt_ms = -1;
         uint64_t rcv_wnd = 0;
         inspect_tcp_sockets(p, &tcp_rtt_ms, &rcv_wnd, NULL);

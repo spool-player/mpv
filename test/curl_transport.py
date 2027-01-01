@@ -2067,6 +2067,24 @@ class CurlTransport(unittest.TestCase):
                 if not fixed:
                     self.assertIn((7, 1), [(s["requests"], s["winner"]) for s in metrics["transport-samples"]])
 
+    def test_a_learned_single_connection_does_not_wait_out_a_stall(self):
+        # The count and the waiting time come from another evening.
+        sample = {"requests": 1, "http-version": 11, "range-bytes": 256 << 10,
+                  "ordered-bytes-per-second": 5000000, "ttfb-ms": 800.0, "source": 2, "samples": 3,
+                  "demand-bps": 6144000, "winner": 1, "updated-at-ms": int(time.time() * 1000)}
+        with Origin(size=6 << 20, latency=.002, per_lane=4 << 20, pause=(100 << 10, 3)) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                    "curl-parallel-requests": "8", "curl-http-mode": "http1"})) as player:
+            origin.payload = origin.pcm
+            asked = []
+            origin.reject = lambda path, start: asked.append(time.monotonic())
+            player.configure(1, max_requests=8, delivery_bitrate=6144000,
+                             primary_origin=origin.url.rsplit("/", 1)[0], transport_samples=[sample])
+            result = player.play(origin.url, timeout=20)
+            self.assertTrue(origin.pause_started.is_set())
+            self.assertLess(asked[1] - asked[0], .8)
+            self.assertLess(max(metrics["ttfb-ms"] for _, metrics in result["samples"]), 300)
+
     def test_full_main_cache_does_not_hide_busy_external_audio(self):
         if not shutil.which("ffmpeg"):
             self.skipTest("ffmpeg is required for the local video track")

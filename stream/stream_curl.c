@@ -7179,7 +7179,10 @@ static int curl_seek(struct stream *s, int64_t pos)
 static int64_t curl_get_size(struct stream *s)
 {
     struct priv *p = s->priv;
-    return p->content_size;
+    mp_mutex_lock(&p->mtx);
+    int64_t size = p->content_size;
+    mp_mutex_unlock(&p->mtx);
+    return size;
 }
 
 static void promote_stream(void *arg)

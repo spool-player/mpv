@@ -391,6 +391,8 @@ class Origin:
         self.active = 0
         self.reject = None  # under lock, (path, offset) -> (HTTP status, Retry-After) or None
                             # a status of 0 never answers
+        self.before_body = None
+        self.silent = None  # hold selected connections open without a reply
         self.single_use = False  # close each connection after its reply
         self.lock = threading.Lock()
         self.admitted = set()
@@ -544,7 +546,7 @@ class Origin:
                     origin.active += 1
                 guard = origin.disk if origin.serialized else contextlib.nullcontext()
                 try:
-                    if rejection:
+                    if rejection or (origin.silent and origin.silent(self, start)):
                         self.close_connection = True
                         while self.connection.recv(65536):
                             pass
@@ -584,6 +586,8 @@ class Origin:
                             total = "*" if origin.unknown_size else len(origin.payload)
                             self.send_header("Content-Range", f"bytes {first}-{end - 1}/{total}")
                         self.end_headers()
+                        if origin.before_body:
+                            origin.before_body(start)
                         cut = inject and origin.fault in ("truncate", "stall")
                         stop = start + (end - start) // 2 if cut else end
                         if overlong:
@@ -1113,6 +1117,80 @@ class CurlTransport(unittest.TestCase):
                     counts.append(result["metrics"]["selected-requests"])
             self.assertTrue(silent)
             self.assertEqual(counts, [3, 4])
+
+    def run_with_network_hook(self):
+        if not sys.platform.startswith("linux") or not shutil.which("cc"):
+            self.skipTest("needs Linux and a C compiler")
+        if hasattr(ctypes.CDLL(None), "switch_after"):
+            return False
+        with tempfile.TemporaryDirectory() as directory:
+            hook = pathlib.Path(directory) / "network.so"
+            source = pathlib.Path(__file__).with_name("curl_network.c")
+            subprocess.run(["cc", "-shared", "-fPIC", source, "-ldl", "-o", hook],
+                           check=True, timeout=15)
+            subprocess.run([sys.executable, "-B", __file__, "--libmpv", LIBRARY,
+                            f"CurlTransport.{self._testMethodName}"],
+                           env={**os.environ, "LD_PRELOAD": str(hook)}, check=True, timeout=40)
+        return True
+
+    def test_old_path_closes_while_the_new_one_serves(self):
+        if self.run_with_network_hook():
+            return
+        for before in (False, True):
+            with self.subTest(before_first_byte=before):
+                self.handoff(before)
+
+    def handoff(self, before):
+        options = {"curl-fixed-requests": 4, "curl-http-mode": "http1",
+                   "curl-max-request-size": "1MiB", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": 48000}
+        with Origin(size=6 << 20, latency=.02, per_lane=1 << 20, etag='"file"') as origin:
+            origin.payload = origin.pcm
+            # The opening request and two parallel ranges use the first
+            # address. The fourth connection already uses the next one.
+            origin.single_use = True
+            ctypes.CDLL(None).switch_after(3)
+            old = []
+            new = threading.Event()
+            deliver = threading.Event()
+
+            def wait_on_old(handler, start):
+                if handler.client_address[0] == "127.0.0.2":
+                    new.set()
+                    if before:
+                        deliver.wait(5)
+                elif start:
+                    old.append(handler.connection)
+                    return True
+                return False
+
+            def handoff(player):
+                self.assertTrue(new.wait(4))
+                deadline = time.monotonic() + 4
+                # The primary range has finished. The other two have
+                # sent no headers. Only the new path can supply more.
+                for n in range(2):
+                    target = (256 if before else 640 + n * 128) << 10
+                    while len(old) < 2 or player.get("curl-transport-metrics")["received-bytes"] < target:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+                    old[n].shutdown(socket.SHUT_RDWR)
+                    while player.get("curl-transport-metrics")["retry-attempts"] <= n:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+                deliver.set()
+
+            origin.silent = wait_on_old
+            counts = []
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                result = player.play(origin.url, loaded=handoff, timeout=12)
+                self.assertGreaterEqual(result["metrics"]["retry-attempts"], 2)
+                counts.append(result["metrics"]["selected-requests"])
+            origin.silent = None
+            origin.single_use = False
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                counts.append(player.play(origin.url, timeout=12)["metrics"]["selected-requests"])
+            self.assertEqual(counts, [4, 4])
 
     def test_an_outage_is_no_connection_limit(self):
         # Every connection fails at once, and so do the first retries.
@@ -2583,13 +2661,16 @@ class CurlTransport(unittest.TestCase):
                 player.close()
             before, after = observed["paused"]
             self.assertTrue(after["playback-user-paused"])
-            self.assertGreaterEqual(
-                after["playback-state-updates"] - before["playback-state-updates"], 4,
-            )
+            self.assertTrue(before["playback-user-paused"])
+            self.assertEqual(after["playback-state-updates"], before["playback-state-updates"])
             playing = [metrics for at, metrics in result["samples"]
                        if result["started"] + at >= observed["resumed-at"] + 2]
             self.assertTrue(playing)
             self.assertFalse(playing[-1]["playback-user-paused"])
+            # Even a full cache must report consumption every quarter second.
+            self.assertGreaterEqual(
+                playing[0]["playback-state-updates"] - after["playback-state-updates"], 7,
+            )
             demand = playing[-1]["playback-demand-bits-per-second"]
             self.assertGreater(demand, 1536000 * 0.75)
             self.assertLess(demand, 1536000 * 1.25)
@@ -2991,6 +3072,95 @@ class CurlTransport(unittest.TestCase):
                     break
                 self.assertLess(time.monotonic(), deadline, streams)
                 time.sleep(.02)
+
+    def test_one_http2_timeout_does_not_ban_the_protocol(self):
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=2 << 20, latency=.01, per_lane=4 << 20, etag='"film"',
+                       pause=(64 << 10, 10)) as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url:
+            options = {"curl-fixed-requests": 1, "curl-parallel-requests": 1,
+                       "curl-http-mode": "tcp", "network-timeout": 1,
+                       "demuxer": "rawaudio", "tls-verify": "yes",
+                       "tls-ca-file": pathlib.Path(directory) / "cert.pem"}
+            versions = []
+
+            def remember(path, headers):
+                if versions:
+                    origin.pause = None
+                versions.append(headers.get("Via", "").split()[0])
+                return True
+
+            origin.allow_headers = remember
+            for play in range(2):
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    result = player.play(url, timeout=12)
+                    if play == 0:
+                        self.assertGreater(result["metrics"]["retry-attempts"], 0)
+            self.assertGreater(len(versions), 8)
+            self.assertTrue(all(v.startswith("2") for v in versions), versions)
+
+    def test_failed_http2_batch_shares_one_new_connection(self):
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=3 << 20, latency=.02, per_lane=4 << 20, etag='"film"') as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url:
+            options = {"curl-fixed-requests": 4, "curl-http-mode": "tcp",
+                       "network-timeout": 1, "demuxer": "rawaudio", "tls-verify": "yes",
+                       "tls-ca-file": pathlib.Path(directory) / "cert.pem"}
+            held = set()
+
+            def stall(start):
+                with origin.lock:
+                    if start in held or len(held) == 4:
+                        return
+                    held.add(start)
+                time.sleep(5)
+
+            origin.before_body = stall
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                result = player.play(url, timeout=12)
+            self.assertEqual(len(held), 4)
+            self.assertGreaterEqual(result["metrics"]["retry-attempts"], 4)
+            self.assertEqual(result["metrics"]["sockets-opened"], 2)
+
+    def test_repeated_http2_timeout_obeys_the_http1_limit(self):
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=5 << 20, latency=.02, per_lane=4 << 20, etag='"film"') as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url:
+            options = {"curl-fixed-requests": 4, "curl-http-mode": "http1",
+                       "demuxer": "rawaudio", "tls-verify": "yes",
+                       "tls-ca-file": pathlib.Path(directory) / "cert.pem"}
+            origin.payload = origin.pcm
+            origin.reject = lambda path, start: (429, None) if origin.active else None
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                first = player.play(url, timeout=12)
+                self.assertEqual(first["metrics"]["selected-requests"], 1)
+
+            # No more refusals. Two HTTP/2 attempts at the same hole stall.
+            # Once back on HTTP/1.1 the first film's limit still applies.
+            origin.reject = None
+            origin.pause = (320 << 10, 8)
+            versions = []
+
+            def remember(path, headers):
+                version = headers.get("Via", "").split()[0]
+                versions.append((version, headers.get("Range")))
+                if version.startswith("1.1"):
+                    origin.pause = None
+                return True
+
+            origin.allow_headers = remember
+            options.update({"curl-http-mode": "tcp", "network-timeout": 1})
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                second = player.play(url, timeout=16)
+            self.assertTrue(versions[0][0].startswith("2"), versions)
+            self.assertTrue(versions[-1][0].startswith("1.1"), versions)
+            self.assertEqual(second["metrics"]["selected-requests"], 1)
 
     def test_a_film_that_left_http2_learns_the_connection_limit(self):
         # Two HTTP/1.1 connections are served, others wait without a word.
@@ -3490,6 +3660,99 @@ class CurlTransport(unittest.TestCase):
             player.play(origin.url, timeout=10)
             self.assertEqual(origin.connections, 2)
 
+    def test_sleep_expires_the_pool_and_restarts_a_silent_request(self):
+        if self.run_with_network_hook():
+            return
+        wake = ctypes.CDLL(None).simulate_sleep
+        options = {"curl-fixed-requests": 1, "curl-parallel-requests": 1,
+                   "network-timeout": 15, "demuxer": "rawaudio"}
+        with Origin(size=128 << 10, latency=.01, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            player.play(origin.url)
+            wake()
+            player.play(origin.url)
+            with self.subTest(idle=True):
+                self.assertEqual(len(set(origin.peers)), 2)
+            # Suspend a second time with an unanswered reused primary.
+            # No seek, competing lane or network timeout can rescue it.
+            def suspend(handler, start):
+                origin.silent = None
+                wake()
+                return True
+
+            origin.silent = suspend
+            player.play(origin.url, timeout=2)
+            self.assertEqual(origin.peers[1], origin.peers[2])
+            self.assertNotEqual(origin.peers[2], origin.peers[3])
+
+    def test_sleep_resumes_a_partly_published_range(self):
+        if self.run_with_network_hook():
+            return
+        options = {"curl-fixed-requests": 1, "curl-parallel-requests": 1,
+                   "curl-max-request-size": "1MiB", "network-timeout": 15,
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000}
+        cut = 320 << 10
+        with Origin(size=16 * 192000, latency=.01, per_lane=8 << 20, etag='"film"',
+                    pause=(cut, 10)) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+
+            def suspend(current):
+                self.assertTrue(origin.pause_started.wait(3))
+                deadline = time.monotonic() + 2
+                while current.get("curl-transport-metrics")["received-bytes"] < cut:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.01)
+                origin.pause = None
+                ctypes.CDLL(None).simulate_sleep()
+
+            result = player.play(origin.url, loaded=suspend, timeout=5)
+            retry = next(n for n, (start, _) in enumerate(origin.requests) if start == cut)
+            self.assertEqual(origin.if_ranges[retry], '"film"')
+            self.assertNotEqual(origin.peers[retry], origin.peers[retry - 1])
+            self.assertEqual(result["metrics"]["consumer-delivered-bytes"], len(origin.payload))
+
+    def test_sleep_during_a_seek_keeps_the_short_probe(self):
+        if not self.run_with_network_hook():
+            self.check_silent_seek(ctypes.CDLL(None).simulate_sleep)
+
+    def check_silent_seek(self, wake=None):
+        options = {"curl-fixed-requests": 4, "curl-http-mode": "http1",
+                   "curl-max-request-size": "16MiB",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000,
+                   "network-timeout": 15}
+        with Origin(size=24 << 20, latency=.02, per_lane=8 << 20, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            silent = []
+
+            def jump(current):
+                current.set("pause", "yes")
+                deadline = time.monotonic() + 6
+                while origin.connections < 3 or current.get("curl-transport-metrics")["active-requests"]:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.05)
+                old = set(origin.peers)
+
+                def drop(handler, start):
+                    if handler.client_address in old:
+                        silent.append(start)
+                        if wake:
+                            wake()
+                        return True
+
+                origin.silent = drop
+                current.command("seek", 100, "absolute+exact")
+                current.set("pause", "no")
+
+            player.play(origin.url, loaded=jump, timeout=5 if wake else 10)
+            self.assertEqual(len(silent), 1)
+            sizes = [end - start for start, end in origin.requests if start == silent[0]]
+            self.assertEqual(sizes, [256 << 10, 256 << 10])
+
+    def test_a_seek_avoids_the_other_silent_spares(self):
+        self.check_silent_seek()
+
     def test_spare_connection_reuse_expires(self):
         # The second load may use the first connection. Once that connection
         # has been idle for longer than the limit, the third must not use it.
@@ -3504,6 +3767,50 @@ class CurlTransport(unittest.TestCase):
             player.play(origin.url)
             self.assertEqual(len(set(origin.peers)), 2)
             self.assertFalse(origin.heads)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs per-thread context switch counts")
+    def test_idle_core_and_full_paused_cache_sleep(self):
+        def counters():
+            # Reading properties here would itself wake both threads.
+            counts = {}
+            for task in pathlib.Path("/proc/self/task").iterdir():
+                try:
+                    name = (task / "comm").read_text().strip()
+                    if name in ("core", "curl"):
+                        counts[name] = int(re.search(r"^voluntary_ctxt_switches:\s+(\d+)",
+                                                    (task / "status").read_text(), re.M)[1])
+                except FileNotFoundError:
+                    continue
+            self.assertEqual(set(counts), {"core", "curl"})
+            return counts
+
+        def wakes():
+            before = counters()
+            time.sleep(1.25)
+            return {name: n - before[name] for name, n in counters().items()}
+
+        options = {"curl-fixed-requests": 4, "curl-spare-seconds": 4,
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000}
+        with Origin(size=12 << 20, latency=.01, per_lane=8 << 20, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            time.sleep(.6)
+            idle = wakes()
+            paused = []
+
+            def pause(current):
+                current.set("pause", "yes")
+                time.sleep(1.5)
+                self.assertTrue(origin.sockets)
+                paused.append(wakes())
+                deadline = time.monotonic() + 5
+                while origin.sockets:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.05)
+                paused.append(wakes())
+                current.set("pause", "no")
+
+            player.play(origin.url, loaded=pause, timeout=16)
+            self.assertEqual([idle, *paused], [{"curl": 0, "core": 0}] * 3)
 
     def test_a_long_pause_closes_the_idle_connections(self):
         options = {"curl-spare-seconds": "1", "curl-fixed-requests": "4",
@@ -3701,6 +4008,67 @@ class CurlTransport(unittest.TestCase):
                         self.assertEqual(headers.get("Origin"), "https://example.org")
                         self.assertEqual(headers.get("Accept"), "audio/aac")
                         self.assertEqual(headers.get("Accept-Language"), "en")
+
+    def test_plain_redirect_is_resolved_once_per_target(self):
+        for status in (401, 403, 404, 410):
+            with self.subTest(status=status), Origin(size=4096) as entry, \
+                    Origin(size=16 * 192000, latency=.01, per_lane=4 << 20, etag='"film"') as media, \
+                    contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                        "curl-fixed-requests": 2, "demuxer-rawaudio-rate": 48000})) as player:
+                media.payload = media.pcm
+                entry.redirects["/fixture.wav"] = media.url + "?old"
+
+                def expire(path, start):
+                    if start >= 1 << 20 and path.endswith("?old"):
+                        entry.redirects["/fixture.wav"] = media.url + "?new"
+                        return status, None
+
+                media.reject = expire
+                player.play(entry.url, timeout=10)
+                self.assertGreater(len(media.requests), 8)
+                self.assertEqual(len(entry.tokens), 2)
+
+    def test_plain_redirect_keeps_the_serving_lanes_on_403(self):
+        with Origin(size=4096) as entry, \
+                Origin(size=4 << 20, etag='"film"', connection_limit=2, excess=403) as media, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                    "curl-fixed-requests": 4, "curl-http-mode": "http1"})) as player:
+            entry.redirects["/fixture.wav"] = media.url + "?token"
+            result = player.play(entry.url, timeout=12)
+            self.assertTrue(media.limited.is_set())
+            self.assertEqual(result["metrics"]["selected-requests"], 2)
+            self.assertEqual(len(entry.tokens), 1)
+
+    def test_single_use_redirect_goes_back_for_each_range(self):
+        for count in (1, 4):
+            with self.subTest(count=count), Origin(size=4096) as entry, \
+                    Origin(size=2 << 20, etag='"film"') as media, \
+                    contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                        "curl-fixed-requests": count, "curl-parallel-requests": count})) as player:
+                # Every GET on the redirector mints its own link, including
+                # several that arrive together before the media server replies.
+                links = (media.url + f"?{n}" for n in range(1000))
+
+                class Tickets:
+                    def get(self, path):
+                        return next(links)
+
+                entry.redirects = Tickets()
+                used = set()
+                refused = []
+
+                def spend(path, start):
+                    if path in used:
+                        refused.append(path)
+                        return 403, None
+                    used.add(path)
+
+                media.reject = spend
+                result = player.play(entry.url, timeout=10)
+                self.assertGreater(len(used), 5)
+                self.assertEqual(set(refused), {"/fixture.wav?0"})
+                self.assertEqual(len(entry.tokens), len(used))
+                self.assertEqual(result["metrics"]["selected-requests"], count)
 
     def test_expired_redirect_refreshes_without_credentials(self):
         for status in (401, 403, 404, 410):

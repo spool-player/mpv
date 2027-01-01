@@ -2837,8 +2837,10 @@ Property list
 
     ``playback-state-updates``, ``playback-buffer-seconds``, ``playback-demand-bits-per-second``, ``playback-user-paused``
         Playback state the player reports to the transport every 250 ms while
-        a curl stream is open, including while the cache is full. The player
-        initially uses the declared bitrate scaled by playback speed. Two
+        a curl stream is open, including during playback from a full cache.
+        A user pause with an idle cache stops the periodic reports until
+        playback or cache activity resumes. The player initially uses
+        the declared bitrate scaled by playback speed. Two
         seconds after the first positive measurement, demand follows the
         larger of the smoothed audio plus video bitrate and its recent peak.
         Both measurements account for playback speed. Only the viewer's

@@ -12,7 +12,7 @@ foreach scenario : [
     'rate-error',
     'no-audio', 'audio-open-failed',
     'smoke', 'late', 'feed-error', 'load-error', 'acb', 'play-error', 'pause-error',
-    'seek-gap', 'backward', 'second', 'eos-error', 'empty', 'short', 'late-eos', 'unload-delay',
+    'seek-pause-error', 'seek-gap', 'backward', 'second', 'eos-error', 'empty', 'short', 'late-eos', 'unload-delay',
 ]
     test('starfish-' + scenario, session, args: [scenario], timeout: 10)
 endforeach

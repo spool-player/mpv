@@ -1563,6 +1563,26 @@ static void worker_loop(starfish_ctx *ctx) {
       continue;
     }
 
+    // Flush discards packets but can leave the SDK playing. Stop it before
+    // the seek, as for a cache replay. Keep play_requested set so we can
+    // decode the still and fill the new segment without consuming it.
+    const bool seek_pause = ctx->flush_requested && ctx->hold_preroll;
+    if (ctx->state == pipeline_state::PLAYING && (!ctx->play_requested || seek_pause)) {
+      const char *reason = seek_pause ? "seek" :
+                           ctx->cache_anchor_ns != INT64_MIN ? "cache" : "user";
+      ctx->state = pipeline_state::PAUSED;
+      lk.unlock();
+      bool ok = sf_backend_pause(ctx->backend);
+      lk.lock();
+      if (!ok) {
+        mp_warn(ctx->log, "Starfish Pause failed\n");
+        mark_pipeline_failed_locked(ctx, "pause-failed");
+      } else {
+        mp_info(ctx->log, "Starfish Pause (%s)\n", reason);
+      }
+      continue;
+    }
+
     if (ctx->flush_requested) {
       apply_flush_locked(ctx, lk);
       continue;
@@ -1638,19 +1658,6 @@ static void worker_loop(starfish_ctx *ctx) {
       /* Play/Pause transitions */
       if (maybe_start_delayed_play_locked(ctx, lk))
         continue;
-      if (!ctx->play_requested && ctx->state == pipeline_state::PLAYING) {
-        ctx->state = pipeline_state::PAUSED;
-        lk.unlock();
-        bool ok = sf_backend_pause(ctx->backend);
-        lk.lock();
-        if (!ok) {
-          mp_warn(ctx->log, "Starfish Pause failed\n");
-          mark_pipeline_failed_locked(ctx, "pause-failed");
-        } else {
-          mp_info(ctx->log, "Starfish Pause (%s)\n", ctx->cache_anchor_ns != INT64_MIN ? "cache" : "user");
-        }
-        continue;
-      }
       if (ctx->play_requested &&
           !ctx->need_segment && !ctx->play_after_preroll_pending &&
           (ctx->state == pipeline_state::PAUSED ||

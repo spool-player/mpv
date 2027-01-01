@@ -1375,6 +1375,8 @@ static void forget_outage(struct priv *p, int64_t now)
         return;
     p->restored_ns = now;
     p->lane_limit = retry->lanes;
+    if (p->lane_limit == p->opts->parallel_requests)
+        p->recover_lane_ns = 0;
     p->selected_requests = retry->requests;
     if (p->ctx->stream_id == p->stream_id)
         p->ctx->selected_requests = p->selected_requests;
@@ -1466,13 +1468,17 @@ static CURLMcode start_transfer(struct curl_handle_ref *ref)
     ref->requested_h3 = apply_http_policy(p, ref->handle);
     // MAXCONNECTS counts active and idle connections in the whole pool.
     // Leave a shared core alone. This never initiates a speculative GET.
-    if (p->opts->spare_connections >= 0 || p->lane_limit < p->opts->parallel_requests) {
-        bool shared = atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) > 1;
+    // Set it every time. A limit that has been lifted must not go on
+    // closing a connection after each reply.
+    long connections = 64;
+    if ((p->opts->spare_connections >= 0 || p->lane_limit < p->opts->parallel_requests) &&
+        atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) <= 1)
+    {
         int active = !p->split_h2 && p->primary_ref.http_version >= 20 &&
                      !p->auto_prefer_h1 ? 1 : p->selected_requests;
-        long limit = MPMIN(active + spare_connections(p), p->lane_limit);
-        curl_multi_setopt(p->pool, CURLMOPT_MAXCONNECTS, shared ? 64L : MPMAX(1L, limit));
+        connections = MPMAX(1, MPMIN(active + spare_connections(p), p->lane_limit));
     }
+    curl_multi_setopt(p->pool, CURLMOPT_MAXCONNECTS, connections);
     curl_easy_setopt(ref->handle, CURLOPT_FRESH_CONNECT, (long)ref->fresh_connection);
     ref->fresh_connection = false;
     CURLMcode result = curl_multi_add_handle(p->pool, ref->handle);
@@ -5476,7 +5482,9 @@ static void fill_dynamic(struct priv *p)
         !p->retry.pending && !p->ctx->playback_paused && p->ctx->buffer_seconds >= 8)
     {
         p->lane_limit++;
-        p->recover_lane_ns = now + MP_TIME_S_TO_NS(60);
+        // Spares and a second request after a jump are allowed again at 0.
+        p->recover_lane_ns = p->lane_limit < p->opts->parallel_requests
+            ? now + MP_TIME_S_TO_NS(60) : 0;
         origin_connections(p, 0, now);
         if (p->selected_requests == p->lane_limit - 1 &&
             p->selected_requests < p->recover_requests)

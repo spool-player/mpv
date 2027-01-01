@@ -1050,6 +1050,9 @@ class CurlTransport(unittest.TestCase):
                     result = player.play(origin.url, loaded=lose_network, timeout=15)
                 self.assertGreater(result["metrics"]["retry-attempts"], 0)
                 self.assertEqual(result["metrics"]["selected-requests"], 4)
+                # Four before, one that retries, four after. Spare ones
+                # for the jump, but never one for each of the 30 ranges.
+                self.assertLessEqual(origin.connections, 14)
                 # Nor does it teach the next film anything.
                 with contextlib.closing(Player(LIBRARY, **options)) as player:
                     result = player.play(origin.url, timeout=9)

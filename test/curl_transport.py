@@ -3747,6 +3747,18 @@ class CurlTransport(unittest.TestCase):
                 self.assertEqual(max(sizes) > 256 << 10, grow)
                 self.assertLessEqual(max(sizes), 1 << 20)
 
+    def test_a_slow_answer_nearby_needs_no_extra_range_memory(self):
+        # A long wait for the server on loopback is not a long TCP path.
+        with Origin(size=8 << 20, latency=.15, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-buffer-size": "4MiB",
+                    "curl-max-request-size": "2MiB"})) as player:
+            player.configure(1, max_requests=8, fixed_requests=8, delivery_bitrate=96000000)
+            result = player.play(origin.url, timeout=30)
+            samples = [m for _, m in result["samples"] if m["active-streams"]]
+            self.assertTrue(samples)
+            self.assertEqual({m.get("requested-range-grant-bytes") for m in samples}, {0})
+            self.assertLessEqual(max(m["allocated-raw-bytes"] for m in samples), 4 << 20)
+
     def test_saved_larger_range_guides_growth(self):
         with Origin(size=1 << 20, latency=.11, per_lane=0) as origin, \
                 contextlib.closing(Player(LIBRARY)) as player:

@@ -2795,6 +2795,12 @@ Property list
         range size and ring size. Active requests can be fewer than the budget.
         Actual speculative segment sizes also obey the memory ceiling.
 
+    ``requested-range-grant-bytes``
+        Total extra allowance requested for two batches of playback ranges
+        and charged socket buffers on a distant path, or zero when not
+        needed. The host can supply less through ``joint-extra-grant-bytes``.
+        The request itself does not allocate memory.
+
     ``head-of-line-seconds``, ``peak-reorder-bytes``, ``physical-connections``
         Ordered-delivery costs of parallel ranges. Head-of-line time is the
         part of the consumer's wait spent while later bytes were already

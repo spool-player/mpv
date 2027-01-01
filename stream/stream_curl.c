@@ -6572,7 +6572,7 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
         // While nobody is served the count of attempts says nothing. The
         // deadline ends an established film once nothing is left to play.
         bool away = range && p->retry.outage;
-        away |= !status && p->probed && p->seekable && !served && !p->learning_active;
+        away |= !status && p->probed && p->seekable && !served;
         if (!is_recoverable_error(code) || (!away && *attempts >= p->opts->max_retries))
             return false;
         // A live body cannot resume at a byte offset. A segment open

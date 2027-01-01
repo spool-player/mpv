@@ -6250,7 +6250,12 @@ static void release_range(struct priv *p, struct range_desc *range)
 {
     if (!range->data.blocks || range->challenger)
         return;
-    size_t bytes = mp_curl_range_release(&range->data, range->consumed);
+    // The survivor of a lost race may still be behind the reader.
+    const struct dynamic_request *request = range->request;
+    size_t done = range->consumed;
+    if (request && request->range == range)
+        done = MPMIN(done, request->fetch_pos);
+    size_t bytes = mp_curl_range_release(&range->data, done);
     if (bytes) {
         mp_curl_budget_release_raw(&p->ctx->budget, bytes);
         p->queue_allocation -= bytes;

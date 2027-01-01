@@ -1151,7 +1151,8 @@ class CurlTransport(unittest.TestCase):
                            check=True, timeout=15)
             subprocess.run([sys.executable, "-B", __file__, "--libmpv", LIBRARY,
                             f"CurlTransport.{self._testMethodName}"],
-                           env={**os.environ, "LD_PRELOAD": str(hook)}, check=True, timeout=40)
+                           env={**os.environ, "LD_PRELOAD": f"{os.environ.get('LD_PRELOAD', '')} {hook}"},
+                           check=True, timeout=40)
         return True
 
     def test_old_path_closes_while_the_new_one_serves(self):
@@ -2806,6 +2807,42 @@ class CurlTransport(unittest.TestCase):
                     self.assertLessEqual(ahead, 4 * (256 << 10))
                     self.assertEqual(origin.requests[attempts[0]][1], end)
                     self.assertEqual(origin.if_ranges[attempts[0]], '"v1"')
+
+    def test_the_slow_reply_goes_on_after_its_rival_is_lost(self):
+        # The faster copy of a piece feeds the reader, then its connection
+        # drops. The first reply still has to bring bytes already played.
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=4 << 20, latency=.005, per_lane=16 << 20, etag='"v1"',
+                       fault="trickle", fault_after=2 << 20) as origin:
+            copies = []
+
+            def drop(handler, start, end):
+                if not origin.fault_range or not origin.fault_range[0] <= start < origin.fault_range[1]:
+                    return False
+                copies.append((start, end))
+                if len(copies) != 2:
+                    return False
+                handler.send_response(206)
+                handler.send_header("Content-Length", str(end - start))
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                handler.send_header("ETag", origin.etag)
+                handler.end_headers()
+                handler.wfile.write(origin.payload[start:end - 4096])
+                # Long enough for the reader to take it.
+                time.sleep(.5)
+                handler.close_connection = True
+                return True
+
+            origin.range_response = drop
+            output = pathlib.Path(directory) / "actual.pcm"
+            options = {"ao": "pcm", "ao-pcm-file": output, "ao-pcm-waveheader": "no",
+                       "audio-format": "s16", "curl-max-request-size": "256KiB"}
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.configure(1, max_requests=4, delivery_bitrate=1536000.)
+                metrics = player.play(origin.url, timeout=15)["metrics"]
+            self.assertTrue(output.read_bytes() == origin.pcm)
+            self.assertEqual(len(copies), 2, copies)
+            self.assertEqual(metrics["competing-requests"], 1)
 
     def test_published_prefix_is_read_before_its_range_completes(self):
         # The first parallel range goes quiet halfway while later ranges are

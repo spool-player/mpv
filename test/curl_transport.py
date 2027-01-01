@@ -3059,6 +3059,20 @@ class CurlTransport(unittest.TestCase):
                 player.close()
             self.assertEqual(output.read_bytes(), origin.pcm)
 
+    def test_the_first_reserve_covers_a_batch_of_useful_work(self):
+        # At 23 Mbit/s on a nearby server, eight tiny ranges can
+        # still spend most of the time waiting for the next reply.
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "demuxer-max-bytes": "32MiB", "demuxer-readahead-secs": "30"}
+        with Origin(size=8 << 20, latency=.027, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=23000000)
+            player.play(origin.url, timeout=12)
+            sizes = [end - start for start, end in origin.requests if 1 << 20 <= start < 4 << 20]
+            self.assertTrue(sizes)
+            self.assertGreaterEqual(max(sizes), 128 << 10)
+
     def test_empty_cache_uses_the_available_connections_after_a_jump(self):
         options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
                    "demuxer-max-bytes": "256KiB", "ao-null-untimed": "no"}

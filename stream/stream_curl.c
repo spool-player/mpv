@@ -4666,6 +4666,17 @@ static void size_ranges(struct priv *p)
     if ((p->next_schedule == p->primary_end && (lanes > 1 || p->primary_done)) ||
         (p->retry.pending && p->lane_limit < p->opts->parallel_requests))
         p->segment_size = MPMAX(p->segment_size, initial_range_size(p, lanes));
+    // Keep the leading pieces short. Once they are scheduled, cover
+    // at least a MiB across the serving connections while filling the
+    // cache. A small baseline can give at most a quarter to this batch.
+    if (p->building_reserve && lanes > 1 && !p->controller.preferred &&
+        (p->primary_ref.http_version == 11 || p->auto_prefer_h1 || p->split_h2) &&
+        p->next_schedule > p->primary_end && p->next_schedule >= p->restart_end)
+    {
+        uint64_t batch = MPMIN(1 << 20, p->ctx->budget.baseline / 4);
+        uint64_t share = mp_curl_range_share(batch, 1, lanes);
+        p->segment_size = MPMAX(p->segment_size, MPMIN(p->opts->max_request_size, share));
+    }
     double path_rtt_ms = shortest_rtt_ms(p);
     double ttfb_ms = shorter(p->least_ttfb_ms, p->least_ttfb_before_ms);
     ttfb_ms = ttfb_ms > 0 ? ttfb_ms : p->ttfb_ms;

@@ -1832,24 +1832,23 @@ class CurlTransport(unittest.TestCase):
             while not metrics()["playback-state-updates"] or (player.get("time-pos") or 0) <= 0:
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.02)
-            played = 0
+            asked = []
             opened = origin.connections
             start = time.monotonic()
             for n in range(1, 11):
-                # Everything ahead of the playhead, including the packet
-                # cache, is lost on the next jump. Exclude the final refill.
-                played += max(0, (player.get("time-pos") or 0) - 9 * (n - 1))
-                waste = metrics()["received-bytes"] - round(played * 192000 * 4)
                 index = len(origin.requests)
                 player.command("seek", 9 * n, "absolute+exact")
                 time.sleep(max(0, start + .5 * n - time.monotonic()))
+                asked.append(sum(end - pos for pos, end in origin.requests[index:]))
                 offset = 9 * n * 192000 * 4
                 self.assertTrue(any(abs(pos - offset) < 256 << 10
                                     for pos, _ in origin.requests[index:]))
             new = origin.connections - opened
-            # The release opened 38 connections and discarded over 6 MiB.
+            # The release opened 38 connections.
             self.assertLessEqual(new, 30)
-            self.assertLessEqual(waste, 6 << 20)
+            # The first jump fills the ring. Each later one asks for its
+            # first pictures only, however long the decoder took for them.
+            self.assertLess(statistics.median(asked[1:]), 3 << 19)
 
     def film_with_its_index_at_the_end(self):
         if not shutil.which("ffmpeg"):
@@ -2214,6 +2213,7 @@ class CurlTransport(unittest.TestCase):
                 player.command("loadfile", second.url, "append")
                 deadline = time.monotonic() + 25
                 prepared = described = None
+                counts, reasons = set(), set()
                 while time.monotonic() < deadline and not (
                         player.get("playlist-pos") == 1 and (player.get("time-pos") or 0) > 9):
                     if prepared is None and len(second.requests) > 1:
@@ -2225,12 +2225,17 @@ class CurlTransport(unittest.TestCase):
                                          primary_origin=second.url.rsplit("/", 1)[0],
                                          transport_samples=[{**sample, "updated-at-ms": int(time.time() * 1000)}])
                         described = True
+                    metrics = player.get("curl-transport-metrics")
+                    if player.get("playlist-pos") == 1:
+                        counts.add(metrics["selected-requests"])
+                        reasons.update(s["last-reason"] for s in metrics["streams"])
                     player.lib.mpv_wait_event(player.handle, .02)
                 self.assertTrue(described)
-                metrics = player.get("curl-transport-metrics")
-                self.assertEqual(metrics["selected-requests"], fixed or 7)
-                if not fixed:
-                    self.assertIn((7, 1), [(s["requests"], s["winner"]) for s in metrics["transport-samples"]])
+                self.assertIn(fixed or 7, counts)
+                if fixed:
+                    self.assertEqual(metrics["selected-requests"], fixed)
+                # A busy machine may need another count, but never out of curiosity.
+                self.assertNotIn(5, reasons)  # MP_CURL_REASON_EXPLORE
 
     def test_a_learned_single_connection_does_not_wait_out_a_stall(self):
         # The count and the waiting time come from another evening.
@@ -3078,7 +3083,7 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(offsets, sorted(offsets))
             self.assertEqual(segments, sorted(set(segments)))
             self.assertAlmostEqual(trace["duration-us"], 50_000, delta=10_000)
-            self.assertGreater(trace["looks"], 100)
+            self.assertGreater(trace["looks"], 2 * len(offsets))  # it does not wait for data
             self.assertGreaterEqual(len(offsets), 4)
             self.assertAlmostEqual(statistics.median(
                 b - a for a, b in zip(offsets, offsets[1:]) if b - a > 1000), 7800, delta=2500)

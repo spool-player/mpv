@@ -2907,8 +2907,9 @@ class CurlTransport(unittest.TestCase):
         # jump comes before it has read anything as the playing one.
         if self.repeated_far_away(300):
             return
-        options = {"prefetch-playlist": "yes", "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
-                   "ao-null-untimed": "no", "curl-parallel-requests": "16", "curl-buffer-size": "4MiB",
+        options = {"prefetch-playlist": "yes", "pause": "yes", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "192000", "ao-null-untimed": "no",
+                   "curl-parallel-requests": "16", "curl-buffer-size": "2MiB",
                    "curl-max-request-size": "1MiB", "demuxer-max-bytes": "32MiB",
                    "demuxer-max-back-bytes": "8MiB", "cache": "yes", "demuxer-readahead-secs": "1000"}
         with Origin(size=20 << 20, latency=.005) as first, \
@@ -2923,7 +2924,7 @@ class CurlTransport(unittest.TestCase):
                     return False
                 early.append(None)
                 deadline = time.monotonic() + 2
-                while max(end for _, end in second.requests) < target + (6 << 20) and \
+                while max(end for _, end in second.requests) < target + (4 << 20) and \
                         time.monotonic() < deadline:
                     time.sleep(.01)
                 early.append(max(end for _, end in second.requests) - target)
@@ -2947,8 +2948,8 @@ class CurlTransport(unittest.TestCase):
             while len(early) < 2:
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.02)
-            # Without the room of the old packets it asks for 4 MiB.
-            self.assertGreaterEqual(early[1], 6 << 20)
+            # Without the room of the old packets it asks for 2 MiB.
+            self.assertGreaterEqual(early[1], 4 << 20)
 
     def test_a_new_distant_connection_gets_a_small_piece(self):
         # It starts with ten packets, and a large piece on it holds up the

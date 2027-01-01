@@ -1116,12 +1116,19 @@ static enum mp_curl_idle idle_reason(struct curl_ctx *ctx, int64_t connection, i
     return MP_CURL_BETWEEN_REQUESTS;
 }
 
-static void refresh_handle(struct curl_handle_ref *ref)
+// Before the first byte only libcurl knows which connection it took.
+static void identify_connection(struct curl_handle_ref *ref)
 {
     curl_off_t id = -1;
+    curl_easy_getinfo(ref->handle, CURLINFO_CONN_ID, &id);
+    ref->connection_id = id >= 0 ? (ref->pool_id << 32) | (id + 1) : 0;
+}
+
+static void refresh_handle(struct curl_handle_ref *ref)
+{
     long version = CURL_HTTP_VERSION_NONE;
     curl_socket_t fd = CURL_SOCKET_BAD;
-    curl_easy_getinfo(ref->handle, CURLINFO_CONN_ID, &id);
+    identify_connection(ref);
     curl_easy_getinfo(ref->handle, CURLINFO_HTTP_VERSION, &version);
     curl_easy_getinfo(ref->handle, CURLINFO_ACTIVESOCKET, &fd);
 #if HAVE_SOCKET_PROBES
@@ -1140,7 +1147,6 @@ static void refresh_handle(struct curl_handle_ref *ref)
             family = AF_INET6;
     }
 #endif
-    ref->connection_id = id >= 0 ? (ref->pool_id << 32) | (id + 1) : 0;
     ref->http_version = version == CURL_HTTP_VERSION_1_0 ? 10
         : version == CURL_HTTP_VERSION_1_1               ? 11
         : version == CURL_HTTP_VERSION_2_0               ? 20
@@ -1178,8 +1184,11 @@ static void refresh_handle(struct curl_handle_ref *ref)
             && memcmp(socket->peer_address, peer_address, address_size) == 0;
 #endif
         if (socket->fd != CURL_SOCKET_BAD && matches) {
+            // A metrics snapshot between requests and response headers
+            // must not erase the protocol of a reused connection.
+            if (ref->http_version || socket->connection_id != ref->connection_id)
+                socket->http_version = ref->http_version;
             socket->connection_id = ref->connection_id;
-            socket->http_version = ref->http_version;
             ref->socket = socket;
 #if HAVE_SOCKET_PROBES
             if (socket->tcp && socket->state.rtt_us <= 0)
@@ -2062,10 +2071,8 @@ static void sample_links(struct curl_ctx *ctx, int64_t now)
     bool receiving = false;
     for (struct curl_handle_ref *ref = ctx->handles; ref; ref = ref->next) {
         receiving |= ref->kind != CURL_HANDLE_WARM && !(ref->kind == CURL_HANDLE_PRIMARY && ref->p->paused);
-        // Before the first byte only libcurl knows which connection it took.
-        curl_off_t id = -1;
-        if (!ref->first_byte_ns && !curl_easy_getinfo(ref->handle, CURLINFO_CONN_ID, &id) && id >= 0)
-            ref->connection_id = (ref->pool_id << 32) | (id + 1);
+        if (!ref->first_byte_ns)
+            identify_connection(ref);
     }
     ctx->next_link_sample_ns = now + MP_TIME_MS_TO_NS(receiving
         ? mp_rand_in_range32(&ctx->link_sample_rand, 70, 131) : 500);
@@ -2799,6 +2806,7 @@ static void read_connections(struct curl_ctx *ctx, struct mp_curl_metrics *metri
             struct curl_socket_info *socket = &ctx->sockets[n];
             if (socket->fd != CURL_SOCKET_BAD && socket->connection_id == entry->id) {
                 entry->socket_generation = socket->generation;
+                entry->http_version = socket->http_version;
                 entry->transport = socket->tcp ? 1 : 2;
                 entry->udp_drops = socket->udp_drops;
                 entry->receive_requested = socket->receive_requested;
@@ -5663,15 +5671,19 @@ static void clear_warm_requests(struct priv *p)
 static bool retain_warm_request(struct dynamic_request *request)
 {
     struct priv *p = request->ref.p;
-    if (!p->keep_warm || !request->ref.pool || request->ref.http_version != 11 ||
+    if (!p->keep_warm || !request->ref.pool ||
         !request->range || request->ref.blocked || p->ctx->playback_paused ||
         !spare_connections(p) || warm_requests(p) >= p->selected_requests - 1)
         return false;
     double rtt = -1;
 #if HAVE_SOCKET_PROBES
+    // A reused connection can still be waiting for the next headers.
+    // Its last reply already established the protocol and round trip.
+    identify_connection(&request->ref);
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *socket = &p->ctx->sockets[n];
-        if (socket->connection_id == request->ref.connection_id)
+        if (socket->fd != CURL_SOCKET_BAD && socket->http_version == 11 &&
+            socket->connection_id && socket->connection_id == request->ref.connection_id)
             rtt = socket->state.rtt_us / 1e6;
     }
 #endif

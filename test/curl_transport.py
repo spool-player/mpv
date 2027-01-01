@@ -2398,6 +2398,12 @@ class CurlTransport(unittest.TestCase):
                 with origin.admission:
                     self.assertTrue(origin.admission.wait_for(lambda: len(busy) >= 4, timeout=6))
                     self.assertEqual(origin.connections, 5)
+                # A snapshot while all four requests await headers must
+                # remember the protocol of the previously used sockets.
+                # Only the extra connection can be on its first request.
+                if SOCKET_PROBES:
+                    links = current.get("curl-transport-metrics")["connections"]
+                    self.assertGreaterEqual(sum(c["http-version"] == 11 for c in links), 3)
                 current.command("seek", 60, "absolute+exact")
 
             origin.reject = hold

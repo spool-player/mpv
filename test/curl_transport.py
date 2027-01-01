@@ -1201,19 +1201,31 @@ class CurlTransport(unittest.TestCase):
             self.assertGreaterEqual(metrics["consumer-delivered-bytes"], len(origin.payload))
 
     def test_a_long_outage_does_not_end_parallel_requests(self):
+        self.outlast_outage(4)
+
+    def test_a_long_outage_does_not_end_a_jump(self):
+        self.outlast_outage(4, jump=True)
+
+    def test_a_long_outage_does_not_end_a_single_request(self):
+        self.outlast_outage(1)
+        self.outlast_outage(1, **{"curl-max-request-size": "0"})
+
+    def outlast_outage(self, requests, jump=False, **options):
         # Longer than the five retries of a single transfer.
-        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
-                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+        options |= {"curl-fixed-requests": str(requests), "curl-http-mode": "http1",
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
         with Origin(size=8 << 20, latency=.02, per_lane=1 << 20, etag='"file"') as origin, \
                 contextlib.closing(Player(LIBRARY, **options)) as player:
             origin.payload = origin.pcm
 
             def lose_network(player):
                 with origin.offline():
+                    if jump:
+                        player.command("seek", 25, "absolute+exact")
                     time.sleep(9)
 
-            result = player.play(origin.url, loaded=lose_network, timeout=25)
-            self.assertEqual(result["metrics"]["selected-requests"], 4)
+            result = player.play(origin.url, loaded=lose_network, timeout=30)
+            self.assertEqual(result["metrics"]["selected-requests"], requests)
 
     def test_two_outages_in_a_row_are_no_connection_limit(self):
         options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",

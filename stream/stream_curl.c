@@ -1024,6 +1024,7 @@ static struct curl_slist *build_header_list(struct priv *p, bool original);
 static void apply_request_origin(struct priv *p, CURL *c, struct curl_slist *headers);
 static void on_done(struct priv *p, CURLcode code);
 static void start_dynamic(struct priv *p);
+static void resume_network(struct curl_ctx *ctx, int64_t now);
 static void fill_dynamic(struct priv *p);
 static void open_queue(struct priv *p);
 static void apply_playback_state(struct curl_ctx *ctx);
@@ -2642,6 +2643,38 @@ static int64_t preconnect_wait_end(const struct preconnect *pre)
     return pre->ready_ns + MPMAX(pre->ready_ns - pre->started_ns, MP_TIME_MS_TO_NS(100));
 }
 
+static void retire_connections(struct curl_ctx *ctx)
+{
+    curl_multi_setopt(ctx->multi, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
+    if (ctx->trial)
+        curl_multi_setopt(ctx->trial, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
+}
+
+// Compare clocks that differ by time spent asleep. Comparing BOOTTIME
+// against Linux's RAW clock would also accumulate frequency corrections.
+static bool woke_from_sleep(int64_t *offset)
+{
+    int64_t delta;
+#if defined(__linux__) && defined(CLOCK_BOOTTIME)
+    struct timespec boot, awake;
+    if (clock_gettime(CLOCK_BOOTTIME, &boot) || clock_gettime(CLOCK_MONOTONIC, &awake))
+        return false;
+    delta = MP_TIME_S_TO_NS((int64_t)boot.tv_sec - awake.tv_sec) + boot.tv_nsec - awake.tv_nsec;
+#elif defined(__APPLE__) && defined(CLOCK_MONOTONIC_RAW)
+    // Darwin MONOTONIC_RAW includes sleep, mach_absolute_time does not.
+    struct timespec boot;
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &boot))
+        return false;
+    delta = MP_TIME_S_TO_NS(boot.tv_sec) + boot.tv_nsec - mp_time_ns();
+#else
+    // In particular, Windows performance counters already count sleep.
+    return false;
+#endif
+    bool woke = *offset != INT64_MIN && delta - *offset >= MP_TIME_S_TO_NS(2);
+    *offset = delta;
+    return woke;
+}
+
 // curl checks the age of a connection only when it looks for one to reuse.
 // In a long pause close what by then it would not reuse any more.
 static int64_t close_idle_connections(struct curl_ctx *ctx, int64_t now)
@@ -2659,9 +2692,7 @@ static int64_t close_idle_connections(struct curl_ctx *ctx, int64_t now)
     if (now < end)
         return end;
     ctx->idle_since_ns = INT64_MAX;
-    curl_multi_setopt(ctx->multi, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
-    if (ctx->trial)
-        curl_multi_setopt(ctx->trial, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
+    retire_connections(ctx);
     return INT64_MAX;
 }
 
@@ -2696,6 +2727,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
     if (ctx->multi)
         ctx->share = acquire_share();
 
+    int64_t sleep_offset = INT64_MIN;
     while (!ctx->exit) {
         // libcurl is unusable, but commands are still sent to this thread, so
         // keep serving them until shutdown, or their senders would wait forever.
@@ -2706,6 +2738,9 @@ static MP_THREAD_VOID curl_thread(void *arg)
 
         ctx->iterations++;
         int64_t dispatch_start = mp_time_ns();
+        // A queued seek or open must not pick a pre-sleep connection.
+        if (woke_from_sleep(&sleep_offset))
+            resume_network(ctx, dispatch_start);
         mp_dispatch_queue_process(ctx->dispatch, 0);
         apply_playback_state(ctx);
         ctx->dispatch_ns += mp_time_ns() - dispatch_start;
@@ -2736,9 +2771,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
 
         if (ctx->path_changed) {
             ctx->path_changed = false;
-            curl_multi_setopt(ctx->multi, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
-            if (ctx->trial)
-                curl_multi_setopt(ctx->trial, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
+            retire_connections(ctx);
         }
         CURLMsg *msg;
         int left = 0;
@@ -4703,7 +4736,7 @@ static void start_request(struct priv *p)
         uint64_t end = UINT64_MAX;
         if (chunked) {
             uint64_t bytes = p->opts->max_request_size;
-            if (!p->probed || p->seek_probe) {
+            if (!p->probed || p->seek_probe || (p->dynamic_supported && !p->dynamic_started)) {
                 bytes = MPMIN(bytes, 256 << 10);
                 p->seek_probe = false;
             }
@@ -5412,6 +5445,70 @@ static bool start_range_transfer(struct dynamic_request *request,
     MP_TRACE(p, "prefetching range %" PRIu64 "-%" PRIu64 "\n",
              range->start + from, range->end - 1);
     return true;
+}
+
+// The pool flush marks attached sockets for retirement but leaves transfers
+// on them. Reissue only requests whose next byte is known. Keep the ring,
+// the validator, every published range and the reader's position.
+static void resume_network(struct curl_ctx *ctx, int64_t now)
+{
+    retire_connections(ctx);
+    while (ctx->preconnects)
+        finish_preconnect(ctx, ctx->preconnects, false);
+    ctx->preconnect_origin[0] = '\0';
+    ctx->pause_serial++;
+    ctx->last_trial = (struct mp_curl_trial){0};
+    memset(ctx->traffic.bucket_bytes, 0, sizeof(ctx->traffic.bucket_bytes));
+    for (int i = 0; i < MP_CURL_MAX_LANES; i++)
+        memset(ctx->lanes[i].bucket_bytes, 0, sizeof(ctx->lanes[i].bucket_bytes));
+    for (struct priv *p = ctx->streams; p; p = p->metric_next) {
+        clear_warm_requests(p);
+        if (p->stream_error || atomic_load(&p->aborted))
+            continue;
+        if (p->controller.experiment)
+            p->selected_requests = MPCLAMP(p->controller.baseline, 1, p->lane_limit);
+        end_control_phase(p);
+        p->controller = (struct mp_curl_controller){0};
+        p->capacity_samples = p->answers = 0;
+        p->last_body_ns = 0;
+        p->least_ttfb_ms = p->least_ttfb_before_ms = p->ttfb_ms = 0;
+        p->connect_rtt_ms = p->body_rate = 0;
+        p->primary_response_ns = 0;
+        p->startup_ns = now;
+        if (ctx->stream_id == p->stream_id)
+            select_measured_stream(p);
+        reset_phase(p, now);
+        if (p->primary_ref.pool && (!p->probed || p->seekable) &&
+            (!p->primary_end || p->request_start + p->request_received < p->primary_end))
+        {
+            detach_transfer(&p->primary_ref, false);
+            p->request_start += p->request_received;
+            mp_mutex_lock(&p->mtx);
+            p->paused = false;
+            mp_mutex_unlock(&p->mtx);
+            end_ring_wait(p);
+            start_request(p);
+        }
+        for (int n = 0; n < p->num_requests; n++) {
+            struct dynamic_request *r = &p->requests[n];
+            if (!r->ref.pool)
+                continue;
+            struct range_desc *range = r->range;
+            detach_transfer(&r->ref, false);
+            r->range = NULL;
+            if (range && range->request == r && !range->complete) {
+                range->challenger = NULL;
+                start_range_transfer(r, range);
+            }
+        }
+    }
+    for (int i = 0; i < MP_CURL_MAX_SOCKETS; i++) {
+        struct curl_socket_info *s = &ctx->sockets[i];
+        s->flight = (struct mp_curl_flight){0};
+        s->max_window = s->num_readings = 0;
+        s->window_exercised = false;
+        mp_curl_clear_tcp_state(&s->state);
+    }
 }
 
 // A socket can disappear before the first header or the next socket sample.

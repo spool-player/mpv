@@ -5,6 +5,23 @@
 #include <dlfcn.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
+#include <time.h>
+
+static atomic_int suspended;
+
+void simulate_sleep(void)
+{
+    atomic_fetch_add(&suspended, 3600);
+}
+
+int clock_gettime(clockid_t clock, struct timespec *ts)
+{
+    int (*real_clock)(clockid_t, struct timespec *) = dlsym(RTLD_NEXT, "clock_gettime");
+    int result = real_clock(clock, ts);
+    if (!result && clock == CLOCK_BOOTTIME)
+        ts->tv_sec += atomic_load(&suspended);
+    return result;
+}
 
 static atomic_int remaining = -1;
 

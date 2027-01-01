@@ -3375,6 +3375,96 @@ class CurlTransport(unittest.TestCase):
             player.play(origin.url, timeout=10)
             self.assertEqual(origin.connections, 2)
 
+    def test_sleep_expires_the_pool_and_restarts_a_silent_request(self):
+        if self.run_with_network_hook():
+            return
+        wake = ctypes.CDLL(None).simulate_sleep
+        options = {"curl-fixed-requests": 1, "curl-parallel-requests": 1,
+                   "network-timeout": 15, "demuxer": "rawaudio"}
+        with Origin(size=128 << 10, latency=.01, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            player.play(origin.url)
+            wake()
+            player.play(origin.url)
+            with self.subTest(idle=True):
+                self.assertEqual(len(set(origin.peers)), 2)
+            # Suspend a second time with an unanswered reused primary.
+            # No seek, competing lane or network timeout can rescue it.
+            def suspend(handler, start):
+                origin.silent = None
+                wake()
+                return True
+
+            origin.silent = suspend
+            player.play(origin.url, timeout=2)
+            self.assertEqual(origin.peers[1], origin.peers[2])
+            self.assertNotEqual(origin.peers[2], origin.peers[3])
+
+    def test_sleep_resumes_a_partly_published_range(self):
+        if self.run_with_network_hook():
+            return
+        options = {"curl-fixed-requests": 1, "curl-parallel-requests": 1,
+                   "curl-max-request-size": "1MiB", "network-timeout": 15,
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000}
+        cut = 320 << 10
+        with Origin(size=16 * 192000, latency=.01, per_lane=8 << 20, etag='"film"',
+                    pause=(cut, 10)) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+
+            def suspend(current):
+                self.assertTrue(origin.pause_started.wait(3))
+                deadline = time.monotonic() + 2
+                while current.get("curl-transport-metrics")["received-bytes"] < cut:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.01)
+                origin.pause = None
+                ctypes.CDLL(None).simulate_sleep()
+
+            result = player.play(origin.url, loaded=suspend, timeout=5)
+            retry = next(n for n, (start, _) in enumerate(origin.requests) if start == cut)
+            self.assertEqual(origin.if_ranges[retry], '"film"')
+            self.assertNotEqual(origin.peers[retry], origin.peers[retry - 1])
+            self.assertEqual(result["metrics"]["consumer-delivered-bytes"], len(origin.payload))
+
+    def test_sleep_during_a_seek_keeps_the_short_probe(self):
+        if not self.run_with_network_hook():
+            self.check_silent_seek(ctypes.CDLL(None).simulate_sleep)
+
+    def check_silent_seek(self, wake=None):
+        options = {"curl-fixed-requests": 4, "curl-http-mode": "http1",
+                   "curl-max-request-size": "16MiB",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000,
+                   "network-timeout": 15}
+        with Origin(size=24 << 20, latency=.02, per_lane=8 << 20, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            silent = []
+
+            def jump(current):
+                current.set("pause", "yes")
+                deadline = time.monotonic() + 6
+                while origin.connections < 3 or current.get("curl-transport-metrics")["active-requests"]:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.05)
+                old = set(origin.peers)
+
+                def drop(handler, start):
+                    if handler.client_address in old:
+                        silent.append(start)
+                        if wake:
+                            wake()
+                        return True
+
+                origin.silent = drop
+                current.command("seek", 100, "absolute+exact")
+                current.set("pause", "no")
+
+            player.play(origin.url, loaded=jump, timeout=5 if wake else 10)
+            self.assertEqual(len(silent), 1)
+            sizes = [end - start for start, end in origin.requests if start == silent[0]]
+            self.assertEqual(sizes, [256 << 10, 256 << 10])
+
     def test_spare_connection_reuse_expires(self):
         # The second load may use the first connection. Once that connection
         # has been idle for longer than the limit, the third must not use it.

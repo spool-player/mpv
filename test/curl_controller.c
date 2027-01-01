@@ -579,6 +579,19 @@ static void a_piece_fits_the_window_of_its_connection(void)
     assert(!mp_curl_refill_piece(17500000, .4, 0, MIB));
 }
 
+static void refill_counts_the_space_already_promised_to_ranges(void)
+{
+    // A 400 MiB cache with 310 MiB ready and 50 MiB of ranges already
+    // reserved has just the intended 10% free. Start pacing now.
+    assert(mp_curl_refill_rate(10 * MIB, 310 * MIB, 400 * MIB, 40 * MIB, false) == 10 * MIB);
+    assert(!mp_curl_refill_rate(10 * MIB, 310 * MIB, 400 * MIB, 90 * MIB, false));
+    assert(mp_curl_refill_rate(10 * MIB, 310 * MIB, 400 * MIB, 30 * MIB, false) == 5 * MIB);
+    assert(mp_curl_refill_rate(10 * MIB, 310 * MIB, 400 * MIB, 90 * MIB, true) == 15 * MIB);
+    // A hole can leave a small playable reserve behind a full range queue.
+    assert(!mp_curl_refill_rate(10 * MIB, 8 * MIB, 128 * MIB, 0, true));
+    assert(!mp_curl_refill_rate(10 * MIB, 0, 0, 0, false));
+}
+
 static void the_count_covers_the_densest_scenes(void)
 {
     struct mp_curl_startup_input in = {.max_requests = 32, .independent = true, .rtt_ms = 400};
@@ -1755,6 +1768,7 @@ int main(void)
     widen_only_for_independent_sockets_on_a_distant_path();
     a_race_goes_to_a_connection_that_has_shown_more();
     a_piece_fits_the_window_of_its_connection();
+    refill_counts_the_space_already_promised_to_ranges();
     the_count_covers_the_densest_scenes();
     sixteen_cold_sockets_can_cover_a_distant_remux();
     distant_playback_needs_more_than_the_opening_batch();

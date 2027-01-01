@@ -5557,7 +5557,7 @@ static void size_ranges(struct priv *p)
         struct mp_curl_range_plan plan = mp_curl_playback_range(
             demand, path_rtt_ms / 1000, lanes, p->opts->max_request_size, b->baseline / 2 + extra);
         p->heavy_path = plan.batch;
-        bool moving = p->cache_full && state->max_fw_bytes > 0 && p->played &&
+        bool moving = state->max_fw_bytes > 0 && p->played &&
                       state->restart_complete && !state->user_paused && !state->paused_for_cache &&
                       !state->seeking && !p->seek_pending && !p->retry.pending &&
                       state->buffer_seconds > 2 && film_version(p) == 11 && lanes > 1;
@@ -5571,12 +5571,18 @@ static void size_ranges(struct priv *p)
             p->range_grant = 8 * plan.batch + b->sockets;
             p->segment_size = plan.piece;
             p->segment_lanes = lanes;
-            if (moving && state->fw_bytes >= .70 * state->max_fw_bytes) {
-                // Track consumption, absorbing bitrate changes over two seconds.
-                // Leave room for ranges in flight without buying more cache.
+            if (moving) {
+                // The demuxer does not yet count the pieces already on
+                // their way. They can occupy all the remaining cache.
+                mp_mutex_lock(&p->mtx);
+                uint64_t room = range_room(p);
+                mp_mutex_unlock(&p->mtx);
                 double rate = ctx->media_bitrate > 0 ? ctx->media_bitrate / 8.0 : demand;
-                double correction = (.90 * state->max_fw_bytes - state->fw_bytes) / 2;
-                p->refill_rate = MPCLAMP(rate + correction, rate * .5, rate * 1.5);
+                p->refill_rate = mp_curl_refill_rate(rate, state->fw_bytes, state->max_fw_bytes,
+                                                     room, p->cache_full);
+            }
+            if (p->refill_rate) {
+                p->cache_full = true;
                 p->segment_size = mp_curl_refill_piece(p->refill_rate, path_rtt_ms / 1000,
                                                        lanes, plan.piece);
             }

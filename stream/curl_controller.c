@@ -246,6 +246,20 @@ uint64_t mp_curl_window_piece(uint64_t limit, uint64_t flight, double rounds)
     return bytes < most ? bytes : most;
 }
 
+double mp_curl_refill_rate(double rate, int64_t forward, int64_t limit, uint64_t room, bool full)
+{
+    // A queue behind a missing piece still needs bulk recovery. Only
+    // playable bytes count towards the existing low watermark.
+    if (!(rate > 0) || limit <= 0 || forward < .70 * limit)
+        return 0;
+    // Leave 10% free after the current ranges arrive. Correct over two
+    // seconds, using the same space still available to the scheduler.
+    double spare = room - .10 * limit;
+    if (!full && spare > 0)
+        return 0;
+    return clamp(rate + spare / 2, rate * .5, rate * 1.5);
+}
+
 // While the reserve is full, one round of requests should replace roughly
 // what the viewer consumes in one round trip. Bound HTTP overhead too.
 uint64_t mp_curl_refill_piece(double rate, double rtt, int lanes, uint64_t limit)

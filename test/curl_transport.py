@@ -1232,6 +1232,47 @@ class CurlTransport(unittest.TestCase):
         # A late tail must not idle the lanes that delivered the head.
         self.assertGreater(len(self.opening_requests_during_pause(384 << 10)), 4)
 
+    def test_ten_uncached_jumps_share_the_open_connections(self):
+        # Paced raw audio gives exact offsets. The cache cannot
+        # satisfy the next seek, even if all eight lanes ran for .5 s.
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "ao-null-untimed": "no", "curl-http-mode": "http1",
+                   "demuxer-max-bytes": "12MiB", "demuxer-max-back-bytes": "0",
+                   "curl-max-request-size": "1MiB", "curl-buffer-size": "4MiB",
+                   "curl-parallel-requests": "8"}
+        with Origin(size=72 << 20, latency=.04, per_lane=1 << 20,
+                    etag='"v1"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            player.configure(1, max_requests=8, delivery_bitrate=6144000)
+            player.command("loadfile", origin.url)
+
+            def metrics():
+                return player.get("curl-transport-metrics")
+
+            deadline = time.monotonic() + 6
+            while not metrics()["playback-state-updates"] or (player.get("time-pos") or 0) <= 0:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+            played = 0
+            opened = origin.connections
+            start = time.monotonic()
+            for n in range(1, 11):
+                # Everything ahead of the playhead, including the packet
+                # cache, is lost on the next jump. Exclude the final refill.
+                played += max(0, (player.get("time-pos") or 0) - 9 * (n - 1))
+                waste = metrics()["received-bytes"] - round(played * 192000 * 4)
+                index = len(origin.requests)
+                player.command("seek", 9 * n, "absolute+exact")
+                time.sleep(max(0, start + .5 * n - time.monotonic()))
+                offset = 9 * n * 192000 * 4
+                self.assertTrue(any(abs(pos - offset) < 256 << 10
+                                    for pos, _ in origin.requests[index:]))
+            new = origin.connections - opened
+            # The release opened 38 connections and discarded over 6 MiB.
+            self.assertLessEqual(new, 30)
+            self.assertLessEqual(waste, 6 << 20)
+
     def test_missing_seek_tail_gets_the_next_free_lane(self):
         # After the probe the first three ranges are 64 KiB each. Hold
         # the last 16 KiB of the third while the earlier lanes finish.

@@ -509,7 +509,8 @@ struct priv {
     bool seek_probe;
     bool seek_pending, restart_rescued;
     uint64_t seek_reader_start, restart_end, decoder_bytes;
-    int64_t restart_generation;
+    int64_t restart_generation, last_jump_ns;
+    uint64_t scrub_end;
     bool keep_warm;
     int evidence_http;
     int64_t next_service_ns;
@@ -1829,8 +1830,16 @@ static void seek_stream(void *arg)
     p->seek_pending = p->ctx->state_updates != 0;
     p->restart_end = 0;
     p->restart_rescued = false;
-    if (p->seek_pending && p->main_playback)
+    p->scrub_end = 0;
+    if (p->seek_pending && p->main_playback) {
         plan_restart(p);
+        // A second jump before the reserve fills is usually one of
+        // several. Preserve the learned count for when the viewer stops.
+        if (p->last_jump_ns && p->startup_ns - p->last_jump_ns < MP_TIME_S_TO_NS(2) &&
+            p->building_reserve && !p->opts->fixed_requests)
+            p->scrub_end = p->restart_end;
+        p->last_jump_ns = p->startup_ns;
+    }
     int best = mp_curl_controller_best(&p->controller, p->lane_limit);
     p->selected_requests = p->long_request ? 1
         : p->opts->fixed_requests ? MPMIN(p->opts->fixed_requests, p->lane_limit)
@@ -5700,6 +5709,9 @@ static void fill_dynamic(struct priv *p)
     // Otherwise a new request can contribute only half its time/body.
     if (p->transitioning || p->pool_transition)
         return;
+    bool scrubbing = p->scrub_end && now - p->last_jump_ns < MP_TIME_MS_TO_NS(750) &&
+        !p->retry.pending && !p->control_phase;
+    int lanes = scrubbing ? MPMIN(4, p->selected_requests) : p->selected_requests;
     int scheduled = p->primary_ref.pool != NULL;
     scheduled += warm_requests(p);
     for (int n = 0; n < p->num_requests; n++) {
@@ -5745,12 +5757,12 @@ static void fill_dynamic(struct priv *p)
     // Finish outstanding ranges and still service actual reader demand.
     if (unread && atomic_load(&p->global->hold_readahead))
         return;
-    int wanted = p->selected_requests - scheduled;
+    int wanted = lanes - scheduled;
     if (!p->retry.pending && wanted > 0 && room < wanted && unread >= p->segment_size) {
         begin_ring_wait(p, mp_time_ns());
         return;
     }
-    for (int n = 0; n < p->num_requests && scheduled < p->selected_requests; n++) {
+    for (int n = 0; n < p->num_requests && scheduled < lanes; n++) {
         struct dynamic_request *request = &p->requests[n];
         if ((p->primary_ref.pool && n == 0) || request->ref.pool)
             continue;
@@ -5764,7 +5776,11 @@ static void fill_dynamic(struct priv *p)
             scheduled++;
             continue;
         }
-        if (wait_for_head || (late && scheduled + 1 == p->selected_requests))
+        // Beyond the decoder prefix allow the reader to keep going
+        // one range at a time, without queuing a speculative batch.
+        if (scrubbing && p->next_schedule >= p->scrub_end && (scheduled || unread))
+            break;
+        if (wait_for_head || (late && scheduled + 1 == lanes))
             break;
         if (p->restart_end && wait_for_reuse(p, scheduled, now))
             break;
@@ -5774,7 +5790,7 @@ static void fill_dynamic(struct priv *p)
         if (restart && p->selected_requests > 1 && p->next_schedule < p->restart_end) {
             int64_t rtt = MP_TIME_MS_TO_NS(MPMAX(1, shortest_rtt_ms(p)));
             uint64_t sum;
-            uint64_t flight = next_flight(p, now, rtt, p->selected_requests - scheduled, &sum);
+            uint64_t flight = next_flight(p, now, rtt, lanes - scheduled, &sum);
             bytes = mp_curl_restart_piece(bytes, p->restart_end - p->next_schedule,
                                           flight, sum);
         } else if (p->seek_pending && !p->retry.pending && !p->control_phase &&
@@ -5803,6 +5819,8 @@ static void fill_dynamic(struct priv *p)
         if (!p->seek_pending && !p->control_phase &&
             p->selected_requests > 1 && p->primary_ref.http_version == 11 &&
             p->next_schedule - p->primary_end == bytes * (p->selected_requests - 1))
+            bytes = MPMIN(bytes, 256 << 10);
+        if (scrubbing && p->next_schedule >= p->scrub_end)
             bytes = MPMIN(bytes, 256 << 10);
         struct range_desc *range = queue_next_range(p, bytes);
         if (!range) {

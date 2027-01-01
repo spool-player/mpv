@@ -324,6 +324,7 @@ struct curl_ctx {
     struct curl_socket_info sockets[MP_CURL_MAX_SOCKETS];
     uint64_t sockets_opened;
     int64_t open_socket_count;
+    int64_t pass_ns; // start of this pass of the loop, the time for deadlines
     bool socket_snapshot_truncated;
     int64_t next_socket_sample_ns, next_link_sample_ns;
     mp_rand_state link_sample_rand;
@@ -414,6 +415,8 @@ struct curl_handle_ref {
     bool requested_h3;
     bool fresh_connection;
     int64_t last_progress_ns;
+    int64_t doubt_ns; // the loop was away, no sign of life has come since
+    bool asked_anew;  // because of that, and never twice without a byte
     uint64_t pause_serial;
     uint64_t generation;
 };
@@ -1079,6 +1082,9 @@ static void apply_request_origin(struct priv *p, CURL *c, struct curl_slist *hea
 static void on_done(struct priv *p, CURLcode code);
 static void start_dynamic(struct priv *p);
 static void resume_network(struct curl_ctx *ctx, int64_t now);
+static bool ask_anew(struct curl_handle_ref *ref);
+static void check_dynamic_eof(struct priv *p);
+static bool ask_silent_anew(struct priv *p, int64_t now);
 static void fill_dynamic(struct priv *p);
 static void open_queue(struct priv *p);
 static void apply_playback_state(struct curl_ctx *ctx);
@@ -1629,6 +1635,8 @@ static CURLMcode start_transfer(struct curl_handle_ref *ref)
     curl_multi_setopt(p->pool, CURLMOPT_MAXCONNECTS, connections);
     curl_easy_setopt(ref->handle, CURLOPT_FRESH_CONNECT, (long)ref->fresh_connection);
     ref->fresh_connection = false;
+    ref->doubt_ns = 0;
+    ref->asked_anew = false;
     CURLMcode result = curl_multi_add_handle(p->pool, ref->handle);
     if (result != CURLM_OK)
         return result;
@@ -2022,7 +2030,7 @@ static void seek_stream(void *arg)
     struct priv *p = seek->p;
     // Changing the requested byte cancels backoff, not an ongoing
     // outage. The first successful read at the new offset ends it.
-    int64_t deadline = mp_curl_seek_deadline(learning_time(p->ctx, mp_time_ns()),
+    int64_t deadline = mp_curl_seek_deadline(learning_time(p->ctx, p->ctx->pass_ns),
                                              p->retry.deadline_ns, p->retry.pending);
     forget_outage(p, mp_time_ns());
     p->cancelled_peer = (p->requests_before_refusal || p->lane_limit == 1) && p->learning_active;
@@ -2096,6 +2104,8 @@ static void service_stream(void *arg)
     if (resume) {
         learning_tick(p, mp_time_ns());
         p->paused = false;
+        if (p->primary_ref.doubt_ns)
+            p->primary_ref.doubt_ns = mp_time_ns();
     }
     mp_mutex_unlock(&p->mtx);
     if (resume) {
@@ -2788,23 +2798,32 @@ static bool woke_from_sleep(int64_t *offset)
     return woke;
 }
 
-// A phone freezes an app it has put away while the clocks go on, and Windows
-// counts its sleep. All that is left to see is a loop back far too late.
-// *due is when it should have been here again at the latest.
+// A phone freezes an app it has put away while the clocks go on, Windows
+// counts its sleep, and a slow disk or a busy machine can hold up this thread.
+// All alike, the loop comes back far later than it asked for. Nobody had the
+// chance to answer meanwhile, so deadlines begin anew. Idle connections may be
+// gone without a word. What is under way goes on, unless it stays silent.
 #define FROZEN_NS MP_TIME_S_TO_NS(5)
-static bool was_frozen(int64_t *due, int64_t now)
+static void resume_late(struct curl_ctx *ctx, int64_t now)
 {
-    bool frozen = *due && now - *due >= FROZEN_NS;
-    *due = now;
-    return frozen;
-}
-
-// Nobody had the chance to answer meanwhile: a retry gets its full time.
-static void resume_frozen(struct curl_ctx *ctx, int64_t now)
-{
-    for (struct priv *p = ctx->streams; p; p = p->metric_next)
-        p->retry.deadline_ns = 0;
-    resume_network(ctx, now);
+    retire_connections(ctx);
+    while (ctx->preconnects)
+        finish_preconnect(ctx, ctx->preconnects, false);
+    ctx->preconnect_origin[0] = '\0';
+    ctx->pause_serial++;
+    for (struct priv *p = ctx->streams; p; p = p->metric_next) {
+        clear_warm_requests(p);
+        p->phase_invalid = true;
+        p->startup_ns = now;
+        if (p->retry.deadline_ns) {
+            p->retry.deadline_ns = !p->probed && !p->nested ? now + MP_TIME_S_TO_NS(5)
+                : mp_curl_read_deadline(learning_time(ctx, now), 0, true);
+        }
+    }
+    for (struct curl_handle_ref *ref = ctx->handles; ref; ref = ref->next) {
+        if (!ref->asked_anew || ref->received)
+            ref->doubt_ns = now;
+    }
 }
 
 // curl checks the age of a connection only when it looks for one to reuse.
@@ -2860,7 +2879,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
         ctx->share = acquire_share();
 
     int64_t sleep_offset = INT64_MIN;
-    int64_t due = 0;
+    int64_t due = INT64_MAX;
     while (!ctx->exit) {
         // libcurl is unusable, but commands are still sent to this thread, so
         // keep serving them until shutdown, or their senders would wait forever.
@@ -2872,12 +2891,13 @@ static MP_THREAD_VOID curl_thread(void *arg)
         ctx->iterations++;
         int64_t dispatch_start = mp_time_ns();
         // A queued seek or open must not pick a pre-sleep connection.
-        bool slept = woke_from_sleep(&sleep_offset);
-        if (was_frozen(&due, dispatch_start)) {
-            resume_frozen(ctx, dispatch_start);
-        } else if (slept) {
+        if (woke_from_sleep(&sleep_offset))
             resume_network(ctx, dispatch_start);
-        }
+        // Only here, before anything looks at a deadline. Deadlines go by the
+        // start of the pass: what holds it up later shows in the next one.
+        ctx->pass_ns = dispatch_start;
+        if (dispatch_start - FROZEN_NS >= due)
+            resume_late(ctx, dispatch_start);
         mp_dispatch_queue_process(ctx->dispatch, 0);
         apply_playback_state(ctx);
         ctx->dispatch_ns += mp_time_ns() - dispatch_start;
@@ -2933,6 +2953,11 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 ref->fresh_connection = false; // the TCP winner is reusable
             }
             CURLcode result = msg->data.result;
+            // curl's own clocks went on as well.
+            if (result == CURLE_OPERATION_TIMEDOUT && ref->doubt_ns && ask_anew(ref)) {
+                finish_curl_request(ctx, false);
+                continue;
+            }
             // A connection close must not turn a short validated HTTP body
             // into successful EOF even if a QUIC backend reports CURLE_OK.
             if (result == CURLE_OK && ref->kind == CURL_HANDLE_PRIMARY &&
@@ -2986,8 +3011,6 @@ static MP_THREAD_VOID curl_thread(void *arg)
         ctx->in_completions = false;
         int64_t service_now = mp_time_ns();
         int64_t next_retry = INT64_MAX;
-        if (was_frozen(&due, service_now))
-            resume_frozen(ctx, service_now);
         release_overdue_preconnects(ctx, service_now);
         for (struct priv *p = ctx->streams; p; p = p->metric_next) {
             if ((p->retry.pending || p->retry.resume_ns) &&
@@ -2997,7 +3020,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 // Opening is a blocking read too. A speculative range cannot
                 // spend the viewer's budget while earlier bytes still play.
                 bool opening = !p->probed && !p->nested;
-                int64_t clock = opening ? service_now : learning_time(ctx, service_now);
+                int64_t clock = opening ? ctx->pass_ns : learning_time(ctx, ctx->pass_ns);
                 if (opening && !p->retry.deadline_ns) {
                     p->retry.deadline_ns = clock + MP_TIME_S_TO_NS(5);
                 } else if (!p->retry.deadline_ns && !ctx->playback_paused) {
@@ -3038,10 +3061,14 @@ static MP_THREAD_VOID curl_thread(void *arg)
             }
             if (service_now >= p->next_service_ns) {
                 p->next_service_ns = service_now + RATE_BUCKET_NS;
-                rescue_primary(p, service_now);
+                bool doubt = ask_silent_anew(p, service_now);
+                if (!doubt)
+                    rescue_primary(p, service_now);
                 if (p->dynamic_started) {
-                    release_queued_connections(p, service_now);
-                    rescue_stalled_range(p, service_now);
+                    if (!doubt) {
+                        release_queued_connections(p, service_now);
+                        rescue_stalled_range(p, service_now);
+                    }
                     fill_dynamic(p);
                 }
             }
@@ -3107,7 +3134,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 timeout = MPMIN(timeout, 10);
             }
         }
-        due = deadline;
+        due = ctx->pass_ns + timeout * INT64_C(1000000);
         curl_multi_poll(ctx->multi, trial_fds, trial_count, timeout, &ready);
         int64_t poll_end = mp_time_ns();
         ctx->poll_ns += poll_end - poll_start;
@@ -4642,6 +4669,9 @@ static void probe_http(struct priv *p, struct bstr line)
                     header_value(p->curl, "Content-Range"));
             }
             p->content_size = total;
+            // A full reply goes on past the range that was asked for.
+            if (resp != 206)
+                p->primary_end = MPMAX(total, 0);
         }
     }
 
@@ -5655,9 +5685,76 @@ static bool start_range_transfer(struct dynamic_request *request,
     return true;
 }
 
+// Give up this transfer and ask for what it still owes. Only possible where
+// the next byte is known. Keep the ring, the validator, every published range
+// and the reader's position.
+static bool ask_anew(struct curl_handle_ref *ref)
+{
+    struct priv *p = ref->p;
+    if (p->stream_error || atomic_load(&p->aborted))
+        return false;
+    if (ref->kind == CURL_HANDLE_DYNAMIC) {
+        struct dynamic_request *request = (struct dynamic_request *)ref;
+        struct range_desc *range = request->range;
+        detach_transfer(ref, false);
+        request->range = NULL;
+        if (range && range->challenger && (range->challenger == request || range->request == request)) {
+            // The other one goes on with the same bytes.
+            if (range->request == request)
+                range->request = range->challenger;
+            range->challenger = NULL;
+        } else if (range && range->request == request && !range->complete) {
+            start_range_transfer(request, range);
+        }
+        // All bytes can be here and only the end of the reply missing.
+        check_dynamic_eof(p);
+    } else if (ref->kind == CURL_HANDLE_PRIMARY && (!p->probed || p->seekable)) {
+        detach_transfer(ref, false);
+        mp_mutex_lock(&p->mtx);
+        p->paused = false;
+        mp_mutex_unlock(&p->mtx);
+        end_ring_wait(p);
+        if (p->response_ok && p->primary_end &&
+            p->request_start + p->request_received == p->primary_end)
+        {
+            on_done(p, CURLE_OK);
+            return true;
+        }
+        p->request_start += p->request_received;
+        start_request(p);
+    } else {
+        return false;
+    }
+    ref->asked_anew = true;
+    return true;
+}
+
+// After the loop was away, give a transfer one second to show that it lives.
+// What the system had already taken in does not count.
+static bool in_doubt(struct curl_handle_ref *ref, int64_t now)
+{
+    const int64_t second = MP_TIME_S_TO_NS(1);
+    if (!ref->pool || !ref->doubt_ns || (ref->kind == CURL_HANDLE_PRIMARY && ref->p->paused))
+        return false;
+    bool alive = ref->last_progress_ns - ref->doubt_ns >= second;
+    if (!alive && now - MPMAX(ref->doubt_ns, ref->last_progress_ns) < second)
+        return true;
+    ref->doubt_ns = 0;
+    if (!alive)
+        ask_anew(ref);
+    return false;
+}
+
+static bool ask_silent_anew(struct priv *p, int64_t now)
+{
+    bool doubt = in_doubt(&p->primary_ref, now);
+    for (int n = 0; n < p->num_requests; n++)
+        doubt |= in_doubt(&p->requests[n].ref, now);
+    return doubt;
+}
+
 // The pool flush marks attached sockets for retirement but leaves transfers
-// on them. Reissue only requests whose next byte is known. Keep the ring,
-// the validator, every published range and the reader's position.
+// on them, so after a sleep all are asked anew at once.
 static void resume_network(struct curl_ctx *ctx, int64_t now)
 {
     retire_connections(ctx);
@@ -5686,28 +5783,11 @@ static void resume_network(struct curl_ctx *ctx, int64_t now)
         if (ctx->stream_id == p->stream_id)
             select_measured_stream(p);
         reset_phase(p, now);
-        if (p->primary_ref.pool && (!p->probed || p->seekable) &&
-            (!p->primary_end || p->request_start + p->request_received < p->primary_end))
-        {
-            detach_transfer(&p->primary_ref, false);
-            p->request_start += p->request_received;
-            mp_mutex_lock(&p->mtx);
-            p->paused = false;
-            mp_mutex_unlock(&p->mtx);
-            end_ring_wait(p);
-            start_request(p);
-        }
+        if (p->primary_ref.pool)
+            ask_anew(&p->primary_ref);
         for (int n = 0; n < p->num_requests; n++) {
-            struct dynamic_request *r = &p->requests[n];
-            if (!r->ref.pool)
-                continue;
-            struct range_desc *range = r->range;
-            detach_transfer(&r->ref, false);
-            r->range = NULL;
-            if (range && range->request == r && !range->complete) {
-                range->challenger = NULL;
-                start_range_transfer(r, range);
-            }
+            if (p->requests[n].ref.pool)
+                ask_anew(&p->requests[n].ref);
         }
     }
     for (int i = 0; i < MP_CURL_MAX_SOCKETS; i++) {
@@ -7103,7 +7183,7 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
     if (!p->retry.pending)
         p->retry.deadline_ns = 0;
     bool opening = !p->probed && !p->nested;
-    int64_t clock = opening ? now : learning_time(p->ctx, now);
+    int64_t clock = opening ? p->ctx->pass_ns : learning_time(p->ctx, p->ctx->pass_ns);
     int64_t left = p->retry.deadline_ns ? p->retry.deadline_ns - clock
                                         : MP_TIME_S_TO_NS(opening ? 5 : 15);
     if (after > 0)

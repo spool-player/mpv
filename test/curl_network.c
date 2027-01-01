@@ -5,9 +5,13 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdatomic.h>
+#include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
 static atomic_int suspended;
 
@@ -22,6 +26,36 @@ int clock_gettime(clockid_t clock, struct timespec *ts)
     int result = real_clock(clock, ts);
     if (!result && clock == CLOCK_BOOTTIME)
         ts->tv_sec += atomic_load(&suspended);
+    return result;
+}
+
+static atomic_int held, connect_seconds;
+
+static int on_curl_thread(void)
+{
+    char name[16] = "";
+    prctl(PR_GET_NAME, name);
+    return strstr(name, "curl") != NULL;
+}
+
+// The next wait of the network thread ends this much too late.
+void hold_network_thread(int seconds)
+{
+    atomic_store(&held, seconds);
+}
+
+// Every connect of the network thread takes this long.
+void hold_each_connect(int seconds)
+{
+    atomic_store(&connect_seconds, seconds);
+}
+
+int poll(struct pollfd *fds, nfds_t count, int timeout)
+{
+    int (*real_poll)(struct pollfd *, nfds_t, int) = dlsym(RTLD_NEXT, "poll");
+    int result = real_poll(fds, count, timeout);
+    if (atomic_load(&held) && on_curl_thread())
+        sleep(atomic_exchange(&held, 0));
     return result;
 }
 
@@ -68,6 +102,8 @@ int connect(int fd, const struct sockaddr *dest, socklen_t len)
 {
     int (*real_connect)(int, const struct sockaddr *, socklen_t) =
         dlsym(RTLD_NEXT, "connect");
+    if (atomic_load(&connect_seconds) && on_curl_thread())
+        sleep(atomic_load(&connect_seconds));
     if (dest && dest->sa_family == AF_INET &&
         ((const struct sockaddr_in *)dest)->sin_addr.s_addr == htonl(INADDR_LOOPBACK))
     {

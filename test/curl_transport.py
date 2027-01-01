@@ -4216,6 +4216,157 @@ class CurlTransport(unittest.TestCase):
                     process.kill()
                     process.wait()
 
+    def test_a_slow_machine_opens_a_film(self):
+        # Each connection holds up the network thread for so long that it looks
+        # like a freeze, and the server takes more than a second to answer.
+        if self.run_with_network_hook():
+            return
+        ctypes.CDLL(None).hold_each_connect(6)
+        with Origin(size=128 << 10, latency=1.5, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio"})) as player:
+            player.play(origin.url, timeout=22)
+            self.assertLessEqual(origin.connections, 2)
+
+    def test_a_slow_machine_asks_for_nothing_twice(self):
+        if self.run_with_network_hook():
+            return
+        options = {"curl-fixed-requests": 2, "curl-http-mode": "http1",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000}
+        with Origin(size=8 << 20, latency=.02, per_lane=0, etag='"film"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            under_way = threading.Semaphore(0)
+            slow = []
+
+            def slowly(handler, start, end):
+                with origin.lock:
+                    if start < 1 << 20 or len(slow) == 2:
+                        return False
+                    slow.append(start)
+                handler.send_response(206)
+                handler.send_header("ETag", origin.etag)
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                handler.send_header("Content-Length", str(end - start))
+                handler.end_headers()
+                under_way.release()
+                # Nine seconds, without a gap that calls for a second copy.
+                began, step = time.monotonic(), (end - start) // 900 + 1
+                for n, offset in enumerate(range(start, end, step)):
+                    handler.wfile.write(origin.payload[offset:min(end, offset + step)])
+                    time.sleep(max(0, began + n * .01 - time.monotonic()))
+                return True
+
+            def hold(current):
+                for _ in range(2):
+                    self.assertTrue(under_way.acquire(timeout=5))
+                time.sleep(.5)
+                ctypes.CDLL(None).hold_network_thread(6)
+
+            origin.range_response = slowly
+            result = player.play(origin.url, loaded=hold, timeout=30)
+            self.assertEqual(result["metrics"]["consumer-delivered-bytes"], len(origin.payload))
+            ranges = sorted(origin.requests)
+            for (_, end), (start, _) in itertools.pairwise(ranges):
+                self.assertEqual(start, end, ranges)
+
+    def test_the_end_is_found_without_the_end_of_the_last_reply(self):
+        # All bytes are here, only the last chunk of the reply is missing when
+        # the machine sleeps or the process is held up.
+        if self.run_with_network_hook():
+            return
+        network = ctypes.CDLL(None)
+        for name, interrupt in (("sleep", network.simulate_sleep), ("held", lambda: network.hold_network_thread(6))):
+            with self.subTest(name), Origin(size=4 << 20, latency=.01, per_lane=0, etag='"film"') as origin, \
+                    contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": 2, "curl-http-mode": "http1",
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000})) as player:
+                origin.payload = origin.pcm
+                over = threading.Event()
+
+                def leave_open(handler, start, end):
+                    if end < len(origin.payload):
+                        return False
+                    handler.send_response(206)
+                    handler.send_header("ETag", origin.etag)
+                    handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{end}")
+                    handler.send_header("Transfer-Encoding", "chunked")
+                    handler.end_headers()
+                    handler.wfile.write(b"%x\r\n%s\r\n" % (end - start, origin.payload[start:end]))
+                    handler.close_connection = over.wait(30)
+                    return True
+
+                def wait(current):
+                    deadline = time.monotonic() + 5
+                    while current.get("curl-transport-metrics")["consumer-delivered-bytes"] < len(origin.payload):
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+                    time.sleep(.3)
+                    interrupt()
+
+                origin.range_response = leave_open
+                try:
+                    player.play(origin.url, loaded=wait, timeout=12)
+                finally:
+                    over.set()
+
+    def test_a_held_up_player_replaces_a_silent_full_reply(self):
+        # The server answers the first range with the whole file, and its
+        # connection dies after more than was asked for.
+        if self.run_with_network_hook():
+            return
+        with Origin(size=4 << 20, latency=.01, per_lane=0, etag='"film"') as origin, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000})) as player:
+            origin.payload = origin.pcm
+            over = threading.Event()
+            cut = 512 << 10
+
+            def whole(handler, start, end):
+                if len(origin.requests) > 1:
+                    return False
+                handler.send_response(200)
+                handler.send_header("ETag", origin.etag)
+                handler.send_header("Accept-Ranges", "bytes")
+                handler.send_header("Content-Length", str(len(origin.payload)))
+                handler.end_headers()
+                handler.wfile.write(origin.payload[:cut])
+                handler.close_connection = over.wait(30)
+                return True
+
+            def wait(current):
+                deadline = time.monotonic() + 5
+                while current.get("curl-transport-metrics")["received-bytes"] < cut:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.01)
+                ctypes.CDLL(None).hold_network_thread(6)
+
+            origin.range_response = whole
+            try:
+                result = player.play(origin.url, loaded=wait, timeout=15)
+            finally:
+                over.set()
+            self.assertEqual(result["metrics"]["consumer-delivered-bytes"], len(origin.payload))
+            self.assertEqual(origin.requests[1][0], cut)
+
+    def test_a_jump_while_held_up_keeps_the_deadline(self):
+        # The film has run dry in an outage. The jump waits for the network
+        # thread, and its request is never answered.
+        if self.run_with_network_hook():
+            return
+        with Origin(size=48 << 20, latency=.01, per_lane=0, etag='"film"') as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": 2, "curl-http-mode": "http1",
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000})) as player:
+            origin.payload = origin.pcm
+            origin.reject = lambda path, start: (503, None) if start >= 4 << 20 else None
+
+            def jump(current):
+                time.sleep(3)
+                ctypes.CDLL(None).hold_network_thread(6)
+                time.sleep(.5)
+                origin.reject = lambda path, start: (0, None)
+                current.command("seek", "200", "absolute")
+
+            with self.assertRaisesRegex(AssertionError, "reason=4"):
+                player.play(origin.url, loaded=jump, timeout=32)
+
     def test_sleep_expires_the_pool_and_restarts_a_silent_request(self):
         if self.run_with_network_hook():
             return
@@ -5354,6 +5505,11 @@ class CurlTransport(unittest.TestCase):
 # Seconds of the longer tests, measured on a desktop with eight parts side by
 # side. They only balance the parts of --part.
 SECONDS = {
+    "a_jump_while_held_up_keeps_the_deadline": 27,
+    "a_slow_machine_asks_for_nothing_twice": 12,
+    "a_slow_machine_opens_a_film": 17,
+    "the_end_is_found_without_the_end_of_the_last_reply": 10,
+    "a_held_up_player_replaces_a_silent_full_reply": 9,
     "negative_scaling_downshifts_even_below_demand": 48,
     "cached_bursts_still_learn_and_downshift": 45,
     "a_long_outage_does_not_end_a_single_request": 41,

@@ -405,6 +405,7 @@ endif
 win32_threads = get_option('win32-threads').require(win32)
 
 features += {'win32-threads': win32_threads.allowed()}
+features += {'pr-set-timerslack': cc.has_header_symbol('sys/prctl.h', 'PR_SET_TIMERSLACK')}
 if not features['win32-threads']
     pthreads = dependency('threads')
     sources += files('osdep/threads-posix.c')
@@ -413,7 +414,6 @@ if not features['win32-threads']
                                          'pthread_condattr_setclock',
                                          args: '-D_GNU_SOURCE',
                                          dependencies: pthreads)}
-    features += {'pr-set-timerslack': cc.has_header_symbol('sys/prctl.h', 'PR_SET_TIMERSLACK')}
     dependencies += pthreads
 endif
 

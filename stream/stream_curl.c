@@ -16,6 +16,7 @@
  */
 
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -1581,6 +1582,7 @@ static CURLMcode start_transfer(struct curl_handle_ref *ref)
 
     begin_measurement(ref);
     ctx->started_requests++;
+    ctx->idle_since_ns = 0;
     ctx->active_requests++;
     ctx->peak_active_requests = MPMAX(ctx->peak_active_requests, ctx->active_requests);
     return CURLM_OK;
@@ -1907,6 +1909,9 @@ static void remove_stream(void *arg)
         *link = p->metric_next;
         atomic_fetch_sub_explicit(&ctx->active_streams, 1, memory_order_relaxed);
         p->metric_linked = false;
+        // Record the last socket state before the periodic samples stop.
+        if (!ctx->streams)
+            ctx->next_link_sample_ns = 0;
         choose_measured_stream(ctx);
         mp_mutex_lock(&p->mtx);
         ctx->delivered_bytes += p->delivered_bytes;
@@ -2639,20 +2644,25 @@ static int64_t preconnect_wait_end(const struct preconnect *pre)
 
 // curl checks the age of a connection only when it looks for one to reuse.
 // In a long pause close what by then it would not reuse any more.
-static void close_idle_connections(struct curl_ctx *ctx, int64_t now)
+static int64_t close_idle_connections(struct curl_ctx *ctx, int64_t now)
 {
-    if (ctx->active_requests || ctx->preconnects) {
-        ctx->idle_since_ns = 0;
-        return;
-    }
+    if (ctx->active_requests || ctx->preconnects || ctx->idle_since_ns == INT64_MAX)
+        return INT64_MAX;
+#if HAVE_SOCKET_PROBES
+    if (!ctx->open_socket_count)
+        return INT64_MAX;
+#endif
     if (!ctx->idle_since_ns)
         ctx->idle_since_ns = now;
-    if (now - ctx->idle_since_ns < MP_TIME_S_TO_NS(ctx->spare_seconds > 0 ? ctx->spare_seconds : 120))
-        return;
+    int64_t end = ctx->idle_since_ns +
+        MP_TIME_S_TO_NS(ctx->spare_seconds > 0 ? ctx->spare_seconds : 120);
+    if (now < end)
+        return end;
     ctx->idle_since_ns = INT64_MAX;
     curl_multi_setopt(ctx->multi, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
     if (ctx->trial)
         curl_multi_setopt(ctx->trial, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
+    return INT64_MAX;
 }
 
 static void release_overdue_preconnects(struct curl_ctx *ctx, int64_t now)
@@ -2673,6 +2683,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
     mp_thread_set_name("curl");
     struct curl_ctx *ctx = arg;
     ctx->next_pool_id = 1;
+    ctx->idle_since_ns = INT64_MAX;
     ctx->thread_started_ns = mp_time_ns();
     ctx->thread_cpu_started_ns =
         mp_thread_cpu_time_ns(mp_thread_current_id());
@@ -2867,9 +2878,12 @@ static MP_THREAD_VOID curl_thread(void *arg)
         }
         retire_trial_pool(ctx);
         choose_measured_stream(ctx);
-        close_idle_connections(ctx, service_now);
+        int64_t idle_end = close_idle_connections(ctx, service_now);
+        bool resting = !ctx->active_requests && !ctx->preconnects &&
+            (!ctx->streams || (ctx->playback_paused && ctx->playback_state.idle));
         ctx->dispatch_ns += mp_time_ns() - dispatch_start;
-        // Wait until libcurl's own next deadline (at most 250 ms). A wait
+        // At rest only curl, a retry or the last spare has a deadline.
+        // Dispatch, reader demand and unpause interrupt the poll. A wait
         // that runs to its deadline and returns late measures how long this
         // thread waited for a CPU, the jitter a receive buffer must absorb.
         long timeout = -1;
@@ -2880,16 +2894,20 @@ static MP_THREAD_VOID curl_thread(void *arg)
             if (trial_timeout >= 0)
                 timeout = timeout < 0 ? trial_timeout : MPMIN(timeout, trial_timeout);
         }
-        if (timeout < 0 || timeout > 250)
-            timeout = 250;
         int64_t poll_start = mp_time_ns();
-        int64_t next = MPMIN(ctx->next_tick_ns, next_retry);
+        int64_t next = MPMIN(idle_end, next_retry);
+        if (!resting) {
+            next = MPMIN(next, ctx->next_tick_ns);
 #if HAVE_SOCKET_PROBES
-        next = MPMIN(next, ctx->next_link_sample_ns);
-        next = MPMIN(next, ctx->next_socket_sample_ns);
+            next = MPMIN(next, ctx->next_link_sample_ns);
+            next = MPMIN(next, ctx->next_socket_sample_ns);
 #endif
+        }
         // Round up. A zero timeout busy-polls the last fraction of every tick.
-        timeout = MPMIN(timeout, MPMAX(0, (next - poll_start + 999999) / 1000000));
+        if (timeout < 0)
+            timeout = INT_MAX;
+        if (next != INT64_MAX)
+            timeout = MPMIN(timeout, MPMAX(0, (next - poll_start + 999999) / 1000000));
         for (struct preconnect *pre = ctx->preconnects; pre; pre = pre->next) {
             int64_t wait = preconnect_wait_end(pre) - poll_start;
             // Rounded up: a wait that ends early only spins until the end.
@@ -3637,9 +3655,13 @@ void mp_curl_set_playback_state(struct mpv_global *global,
         return;
     struct curl_ctx *ctx = global->curl;
     mp_mutex_lock(&ctx->state_lock);
+    bool wake = state->user_paused != ctx->pending_state.user_paused ||
+        (state->user_paused && state->idle != ctx->pending_state.idle);
     ctx->pending_state = *state;
     ctx->state_pending = true;
     mp_mutex_unlock(&ctx->state_lock);
+    if (wake && ctx->multi)
+        curl_multi_wakeup(ctx->multi);
 }
 
 bool mp_curl_has_streams(struct mpv_global *global)
@@ -3736,6 +3758,7 @@ static void start_preconnect(void *arg)
         talloc_free(pre);
         return;
     }
+    ctx->idle_since_ns = 0;
     pre->next = ctx->preconnects;
     ctx->preconnects = pre;
 }

@@ -2465,13 +2465,16 @@ class CurlTransport(unittest.TestCase):
                 player.close()
             before, after = observed["paused"]
             self.assertTrue(after["playback-user-paused"])
-            self.assertGreaterEqual(
-                after["playback-state-updates"] - before["playback-state-updates"], 4,
-            )
+            self.assertTrue(before["playback-user-paused"])
+            self.assertEqual(after["playback-state-updates"], before["playback-state-updates"])
             playing = [metrics for at, metrics in result["samples"]
                        if result["started"] + at >= observed["resumed-at"] + 2]
             self.assertTrue(playing)
             self.assertFalse(playing[-1]["playback-user-paused"])
+            # Even a full cache must report consumption every quarter second.
+            self.assertGreaterEqual(
+                playing[0]["playback-state-updates"] - after["playback-state-updates"], 7,
+            )
             demand = playing[-1]["playback-demand-bits-per-second"]
             self.assertGreater(demand, 1536000 * 0.75)
             self.assertLess(demand, 1536000 * 1.25)
@@ -3386,6 +3389,50 @@ class CurlTransport(unittest.TestCase):
             player.play(origin.url)
             self.assertEqual(len(set(origin.peers)), 2)
             self.assertFalse(origin.heads)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs per-thread context switch counts")
+    def test_idle_core_and_full_paused_cache_sleep(self):
+        def counters():
+            # Reading properties here would itself wake both threads.
+            counts = {}
+            for task in pathlib.Path("/proc/self/task").iterdir():
+                try:
+                    name = (task / "comm").read_text().strip()
+                    if name in ("core", "curl"):
+                        counts[name] = int(re.search(r"^voluntary_ctxt_switches:\s+(\d+)",
+                                                    (task / "status").read_text(), re.M)[1])
+                except FileNotFoundError:
+                    continue
+            self.assertEqual(set(counts), {"core", "curl"})
+            return counts
+
+        def wakes():
+            before = counters()
+            time.sleep(1.25)
+            return {name: n - before[name] for name, n in counters().items()}
+
+        options = {"curl-fixed-requests": 4, "curl-spare-seconds": 4,
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000}
+        with Origin(size=12 << 20, latency=.01, per_lane=8 << 20, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            time.sleep(.6)
+            idle = wakes()
+            paused = []
+
+            def pause(current):
+                current.set("pause", "yes")
+                time.sleep(1.5)
+                self.assertTrue(origin.sockets)
+                paused.append(wakes())
+                deadline = time.monotonic() + 5
+                while origin.sockets:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.05)
+                paused.append(wakes())
+                current.set("pause", "no")
+
+            player.play(origin.url, loaded=pause, timeout=16)
+            self.assertEqual([idle, *paused], [{"curl": 0, "core": 0}] * 3)
 
     def test_a_long_pause_closes_the_idle_connections(self):
         options = {"curl-spare-seconds": "1", "curl-fixed-requests": "4",

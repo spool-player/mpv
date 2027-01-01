@@ -917,8 +917,13 @@ static void handle_update_cache(struct MPContext *mpctx)
     // The transport learns from consumption even while the cache is full or
     // idle, when the ordinary cache-update timer stops.
     if (mp_curl_has_streams(mpctx->global)) {
-        if (cache_changed || mpctx->next_curl_update <= now) {
-            mpctx->next_curl_update = now + 0.25;
+        // Send the final pause and the first resume immediately. Until
+        // then a full paused cache has no consumption to report.
+        bool resting = opts->pause && s.idle && mpctx->restart_complete;
+        if (cache_changed || resting != (mpctx->next_curl_update == INFINITY) ||
+            mpctx->next_curl_update <= now)
+        {
+            mpctx->next_curl_update = resting ? INFINITY : now + 0.25;
             double rates[STREAM_TYPE_COUNT];
             demux_get_bitrate_stats(mpctx->demuxer, rates);
             double speed = opts->playback_speed;
@@ -960,7 +965,8 @@ static void handle_update_cache(struct MPContext *mpctx)
             }
             mp_curl_set_playback_state(mpctx->global, &state);
         }
-        mp_set_timeout(mpctx, mpctx->next_curl_update - now);
+        if (!resting)
+            mp_set_timeout(mpctx, mpctx->next_curl_update - now);
     }
 #endif
 

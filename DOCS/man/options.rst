@@ -6136,7 +6136,8 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
 ``--curl-spare-seconds=<0-300>``
     Maximum idle age in seconds for reusing a connection (default 0 uses
     curl's own policy). Curl checks age when looking for a connection to
-    reuse. This does not schedule a timer to close an idle socket.
+    reuse. Once all requests are idle, the worker closes spare connections
+    after this interval (120 seconds by default).
 
 ``--curl-explore=<yes|no>``
     Permit comfortable-cache comparisons (default: yes). Recovery remains

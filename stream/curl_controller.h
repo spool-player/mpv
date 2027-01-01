@@ -164,13 +164,18 @@ struct mp_curl_range_plan {
 };
 struct mp_curl_range_plan mp_curl_playback_range(double demand, double rtt, int lanes,
                                                 uint64_t maximum, uint64_t room);
-// Recent body delivery in two successive round trips on one socket.
+// Recent body delivery in three successive round trips on one socket.
 struct mp_curl_flight {
     int64_t start_ns, last_ns;
-    uint64_t current, previous;
+    uint64_t current, previous, older;
 };
 void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint64_t bytes);
 uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64_t rtt);
+bool mp_curl_second_way(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
+                        uint64_t remaining, uint64_t idle);
+bool mp_curl_drain_loser(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
+                         uint64_t remaining);
+uint64_t mp_curl_window_piece(uint64_t limit, uint64_t flight);
 int mp_curl_restart_guard_ms(int64_t rtt_us, int64_t before, int64_t after);
 uint64_t mp_curl_restart_bytes(double rate, double wait, double fps,
                                uint64_t decoder, uint64_t room);

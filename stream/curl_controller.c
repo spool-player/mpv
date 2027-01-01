@@ -96,6 +96,13 @@ double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb
     return isfinite(ttfb_ms) && ttfb_ms > 0 ? fmin(ttfb_ms, 500) : 0;
 }
 
+// The rate of a film is its mean. Scenes of a film from a disc go up to what
+// the disc allows, and a distant connection cannot be had within a scene.
+static double densest_bps(double demand_bps)
+{
+    return fmax(demand_bps, fmin(2.5 * demand_bps, 150e6));
+}
+
 int mp_curl_playback_limit(int maximum, int serving, double demand_bps, double rtt_ms,
                            bool independent)
 {
@@ -104,7 +111,7 @@ int mp_curl_playback_limit(int maximum, int serving, double demand_bps, double r
     // A change of rate never invalidates the count still in service.
     int limit = serving < 16 ? 16 : serving;
     if (serving >= 16 && independent && rtt_ms >= 250 &&
-        demand_bps / 8 * rtt_ms / 1000 >= 4 * MIB)
+        densest_bps(demand_bps) / 8 * rtt_ms / 1000 >= 4 * MIB)
         limit += 4;
     return bounded_count(limit, maximum);
 }
@@ -146,7 +153,9 @@ void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint
     if (cold(f, now, rtt)) {
         *f = (struct mp_curl_flight){.start_ns = now};
     } else if (now - f->start_ns >= rtt) {
-        f->previous = now - f->start_ns < 2 * rtt ? f->current : 0;
+        bool next = now - f->start_ns < 2 * rtt;
+        f->older = next ? f->previous : 0;
+        f->previous = next ? f->current : 0;
         f->current = 0;
         f->start_ns = now;
     }
@@ -193,6 +202,46 @@ uint64_t mp_curl_restart_bytes(double rate, double wait, double fps,
         need = fmax(16 * rate / fps, pictures + ceil(wait * fps) * rate / fps);
     }
     return (uint64_t)fmin(room, ceil(need / 65536) * 65536);
+}
+
+// Round trips until the rest of a reply has arrived. A sender doubles its
+// flight in each of them until it loses a packet. Then it stays small for
+// longer than a piece takes.
+static double rounds_left(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
+                          uint64_t remaining)
+{
+    double flights = (double)remaining / mp_curl_flight_bytes(flight, now, rtt);
+    bool grows = !flight || !flight->older ||
+        (flight->previous > flight->older * 5 / 4 && now - flight->last_ns < rtt * 3 / 2);
+    return grows ? log2(1 + flights) : flights;
+}
+
+// Whether a part still missing comes earlier over an idle connection, whose
+// last flight is given. That one has to answer a request first.
+bool mp_curl_second_way(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
+                        uint64_t remaining, uint64_t idle)
+{
+    return idle && rounds_left(flight, now, rtt, remaining) >
+        1.5 + log2(1 + (double)remaining / idle);
+}
+
+// Another connection has brought the piece. A new one in place of this one
+// needs three round trips before its first byte, and then starts small.
+bool mp_curl_drain_loser(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
+                         uint64_t remaining)
+{
+    return flight && flight->last_ns && rtt > 0 && rounds_left(flight, now, rtt, remaining) <= 5;
+}
+
+// As much as a connection brings in about three round trips. A new one
+// gets little, and one that needs less than two for a piece twice as much.
+uint64_t mp_curl_window_piece(uint64_t limit, uint64_t flight)
+{
+    if (flight > limit / 2)
+        return 2 * limit;
+    uint64_t bytes = (7 * flight + 65535) / 65536 * 65536;
+    bytes = bytes > 256 << 10 ? bytes : 256 << 10;
+    return bytes < limit ? bytes : limit;
 }
 
 bool mp_curl_drain_tail(const struct mp_curl_flight *flight, int64_t now, int64_t rtt, uint64_t remaining)
@@ -277,7 +326,7 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
 
     // A long, high-rate path can exhaust sixteen windows before the
     // first picture. Cover one RTT with 50% reserve in groups of four.
-    double flight = in->demand_bps / 8 * in->rtt_ms / 1000;
+    double flight = densest_bps(in->demand_bps) / 8 * in->rtt_ms / 1000;
     int opening = 16;
     if (in->independent && !in->secondary && in->rtt_ms >= 250 && flight >= 4 * MIB)
         opening = (int)clamp(4 * ceil(1.5 * flight / (4 * 14600 * 32)), 16, MP_CURL_MAX_LANES);

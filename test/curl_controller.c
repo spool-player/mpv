@@ -533,6 +533,55 @@ static void sixteen_cold_sockets_can_cover_a_distant_remux(void)
     }
 }
 
+static void a_race_goes_to_a_connection_that_has_shown_more(void)
+{
+    const int64_t rtt = 2 * SECOND / 5;
+    struct mp_curl_flight grows = {0}, stays = {0};
+    for (int n = 0; n < 4; n++) {
+        mp_curl_flight_add(&grows, SECOND + n * rtt, rtt, 14600 << n);
+        mp_curl_flight_add(&stays, SECOND + n * rtt, rtt, 60000);
+    }
+    int64_t now = SECOND + 3 * rtt + rtt / 2;
+    // None is free, or only one as small as this. Wait for the next.
+    assert(!mp_curl_second_way(&stays, now, rtt, 60000, 0));
+    assert(!mp_curl_second_way(&stays, now, rtt, 3 * 60000, 14600));
+    // It has lost a packet. A wide one brings the rest in two round trips.
+    assert(mp_curl_second_way(&stays, now, rtt, 2 * MIB, MIB));
+    assert(!mp_curl_second_way(&stays, now, rtt, 60000, MIB));
+    // This one still doubles and is as soon as another.
+    assert(!mp_curl_second_way(&grows, now, rtt, 256 * 1024, 256 * 1024));
+    // Nothing for two round trips is no growth.
+    assert(mp_curl_second_way(&grows, now + 2 * rtt, rtt, MIB, MIB));
+    // A loser that grows is worth its rest. One that stands still is not.
+    assert(mp_curl_drain_loser(&grows, now, rtt, 2 * MIB));
+    assert(mp_curl_drain_loser(&stays, now, rtt, 4 * 60000));
+    assert(!mp_curl_drain_loser(&stays, now, rtt, 2 * MIB));
+    assert(!mp_curl_drain_loser(NULL, now, rtt, 1024));
+}
+
+static void a_piece_fits_the_window_of_its_connection(void)
+{
+    assert(mp_curl_window_piece(2 * MIB, 0) == MIB / 4);
+    assert(mp_curl_window_piece(2 * MIB, 14600) == MIB / 4);
+    assert(mp_curl_window_piece(2 * MIB, 128 * 1024) == 896 * 1024);
+    assert(mp_curl_window_piece(2 * MIB, 512 * 1024) == 2 * MIB);
+    assert(mp_curl_window_piece(2 * MIB, 2 * MIB) == 4 * MIB);
+    assert(mp_curl_window_piece(64 * 1024, 14600) == 64 * 1024);
+}
+
+static void the_count_covers_the_densest_scenes(void)
+{
+    struct mp_curl_startup_input in = {.max_requests = 32, .independent = true, .rtt_ms = 400};
+    const double rates[] = {60e6, 90e6, 150e6};
+    for (int i = 0; i < 3; i++) {
+        in.demand_bps = rates[i];
+        assert(mp_curl_controller_startup_requests(NULL, &in) == 28);
+        assert(mp_curl_playback_limit(32, 28, rates[i], 400, true) == 32);
+    }
+    in.demand_bps = 23e6;
+    assert(mp_curl_controller_startup_requests(NULL, &in) <= 16);
+}
+
 static void widen_only_for_independent_sockets_on_a_distant_path(void)
 {
     struct mp_curl_startup_input in = {
@@ -1694,6 +1743,9 @@ int main(void)
     a_refill_divides_the_same_bytes_across_more_lanes();
     a_cache_stop_hides_the_deficit_in_the_buffer_slope();
     widen_only_for_independent_sockets_on_a_distant_path();
+    a_race_goes_to_a_connection_that_has_shown_more();
+    a_piece_fits_the_window_of_its_connection();
+    the_count_covers_the_densest_scenes();
     sixteen_cold_sockets_can_cover_a_distant_remux();
     distant_playback_needs_more_than_the_opening_batch();
     a_raised_count_leaves_room_behind_a_gap();

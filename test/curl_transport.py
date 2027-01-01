@@ -2639,6 +2639,30 @@ class CurlTransport(unittest.TestCase):
                      if start >= target - (1 << 20)][:16]
             self.assertGreaterEqual(len(set(after) & before), 5)
 
+    def test_a_new_distant_connection_gets_a_small_piece(self):
+        # It starts with ten packets, and a large piece on it holds up the
+        # film for many round trips. Here every reply needs a new one.
+        if self.repeated_far_away(300):
+            return
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000", "ao-null-untimed": "no",
+                   "curl-parallel-requests": "16", "curl-buffer-size": "4MiB",
+                   "curl-max-request-size": "2MiB", "demuxer-max-bytes": "128MiB"}
+        with Origin(size=64 << 20, latency=.005, etag='"film"', nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            origin.single_use = True
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 30
+            # Behind the opening, which shares its pieces out.
+            while sum(start >= 9 << 20 for start, _ in origin.requests) < 10:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            later = [end - start for start, end in origin.requests if start >= 9 << 20]
+            self.assertLessEqual(max(later), 512 << 10)
+
     def test_sixteen_connections_do_not_wait_for_one_trickling_range(self):
         # One admitted connection takes about two seconds for a piece.
         # Further data arriving every 20 ms keeps its inactivity clock fresh.

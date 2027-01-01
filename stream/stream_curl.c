@@ -492,7 +492,7 @@ struct priv {
     int phase_http;
     int64_t next_controller_ns;
     CURLM *pool;
-    int64_t pool_id, grant_seen;
+    int64_t pool_id;
     int http_mode;
     bool pool_transition;
     int http_limit; // monotonic downgrade: 0, 20 (TCP), 11 (HTTP/1.1)
@@ -1699,7 +1699,6 @@ static void add_stream(void *arg)
     p->pool = ctx->multi;
     p->pool_id = 1;
     select_stream_pool(p);
-    p->grant_seen = ctx->budget.desired_extra;
     p->startup_ns = mp_time_ns();
     curl_multi_setopt(ctx->multi, CURLMOPT_MAXCONNECTS, 64L);
     // While a preconnect to this origin is in flight, the first request
@@ -3366,6 +3365,13 @@ static void set_control(void *arg)
     } else {
         ctx->configured.app_hidden = c->app_hidden;
         ctx->configured.suspend_retries = c->suspend_retries;
+        // A grant changes admission, not the connection pool. Outstanding
+        // ranges and sockets stay charged until they actually release space.
+        // A larger allowance can make a rejected UDP buffer affordable.
+        if ((uint64_t)c->joint_extra_grant > ctx->budget.desired_extra) {
+            for (struct priv *p = ctx->streams; p; p = p->metric_next)
+                p->udp_limited = false;
+        }
         ctx->budget.desired_extra = c->joint_extra_grant;
         set_background_network(ctx, c->background_network);
     }
@@ -5573,13 +5579,10 @@ static void fill_dynamic(struct priv *p)
     }
     if (p->retry.resume_ns || p->stream_error || atomic_load(&p->aborted))
         return;
-    if ((int64_t)p->ctx->budget.desired_extra != p->grant_seen)
-        p->pool_transition = true;
     if (p->pool_transition) {
         if (p->learning_active)
             return;
         p->pool_transition = false;
-        p->grant_seen = p->ctx->budget.desired_extra;
         p->udp_limited = false;
         select_stream_pool(p);
         if (p->building_reserve && p->auto_prefer_h1)

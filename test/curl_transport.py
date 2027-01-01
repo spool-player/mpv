@@ -263,7 +263,7 @@ class Player:
             "configure",
         )
 
-    def play(self, url, loaded=None, timeout=90, file_options=""):
+    def play(self, url, loaded=None, timeout=90, file_options="", progress=None):
         if self.initial_requests or self.delivery_bitrate:
             current = self.get("curl-transport-metrics") or {}
             epoch = current.get("playback-epoch", 0) + 1
@@ -299,6 +299,8 @@ class Player:
             position = self.get("time-pos")
             if position is not None:
                 positions.append((time.monotonic(), position))
+                if progress:
+                    progress(self, position)
             if first_progress is None and position is not None and position > 0:
                 first_progress = time.monotonic() - started
             if event.id == 7:
@@ -1227,6 +1229,48 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(reached, [True])
             self.assertLessEqual(max(m["allocated-raw-bytes"] for _, m in result["samples"]), 8 << 20)
             self.assertEqual(result["metrics"]["competing-requests"], 0)
+
+    def test_changing_the_grant_does_not_wait_for_a_slow_lane(self):
+        # Leave the last of four requests waiting for headers. With
+        # enough room, the other lanes can start their next requests.
+        for delta in (1, -1):
+            with self.subTest(delta=delta), Origin(size=8 << 20, latency=.01) as origin, \
+                    contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                        "demuxer-rawaudio-rate": "192000"})) as player:
+                origin.payload = origin.pcm
+                player.configure(1, max_requests=4, fixed_requests=4, delivery_bitrate=6144000)
+                waiting = set()
+                changed = done = False
+
+                def grant(amount):
+                    self.assertGreaterEqual(player.transport_control({
+                        "format": 2, "op": 1, "playback-epoch": 1,
+                        "joint-extra-grant-bytes": amount,
+                    }), 0)
+
+                def hold(path, start):
+                    if start >= 3 << 20 and not done:
+                        waiting.add(start)
+                        origin.admission.notify_all()
+                        origin.admission.wait_for(
+                            lambda: done or (changed and start != max(waiting)), timeout=10)
+
+                def resize(current):
+                    nonlocal changed, done
+                    with origin.admission:
+                        try:
+                            self.assertTrue(origin.admission.wait_for(lambda: len(waiting) == 4, timeout=5))
+                            grant((8 << 20) + delta)
+                            changed = True
+                            origin.admission.notify_all()
+                            self.assertTrue(origin.admission.wait_for(lambda: len(waiting) > 4, timeout=4))
+                        finally:
+                            done = True
+                            origin.admission.notify_all()
+
+                grant(8 << 20)
+                origin.reject = hold
+                player.play(origin.url, loaded=resize, timeout=15)
 
     def test_opening_refills_after_the_first_range(self):
         # A late tail must not idle the lanes that delivered the head.
@@ -3355,8 +3399,24 @@ class CurlTransport(unittest.TestCase):
                                            "initial_requests": "4",
                                            "delivery_bitrate": "1536000"})
                 try:
-                    result = player.play(origin.url,
+                    # A full packet cache gives memory back and asks for
+                    # it again. The repeated changes must leave enough
+                    # uninterrupted observation to complete a comparison.
+                    grants = []
+
+                    def resize(current, position):
+                        if position < 10 * (len(grants) + 1):
+                            return
+                        amount = 0 if len(grants) % 2 else 23 << 20
+                        self.assertGreaterEqual(current.transport_control({
+                            "format": 2, "op": 1, "playback-epoch": 2,
+                            "joint-extra-grant-bytes": amount,
+                        }), 0)
+                        grants.append(amount)
+
+                    result = player.play(origin.url, progress=resize,
                         loaded=lambda current: current.configure(2, delivery_bitrate=1536000.0))
+                    self.assertEqual(grants[:4], [23 << 20, 0, 23 << 20, 0])
                     trial = player.get("curl-link-readings")["trial"]
                 finally:
                     player.close()

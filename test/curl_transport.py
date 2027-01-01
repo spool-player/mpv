@@ -2768,6 +2768,61 @@ class CurlTransport(unittest.TestCase):
                 "curl-fixed-requests": "2", "referrer": entry.url})
             self.assertEqual(len(waiting), 2)
 
+    def test_an_expired_link_costs_no_requests(self):
+        # The rest of the opening and the ranges are refused together. curl
+        # reports them in the order they were started. The ranges are either
+        # the first ones, or the next ones, started after the rest. Of those
+        # the last one gets no answer, or a 509 that allows no retry.
+        gap = 100000
+        for first in ("ranges", "opening"):
+            for status in (403, 509):
+                with self.subTest(first=first, status=status), Origin(size=4096) as entry, \
+                        Origin(size=8 << 20, per_lane=0) as media:
+                    media.payload = media.pcm
+                    entry.redirects["/fixture.wav"] = media.url + "?old"
+                    served, waiting, refused, change = set(), {}, [], threading.Condition()
+
+                    def expire(handler, start, end):
+                        if handler.path.endswith("?new"):
+                            return False
+                        if not start:
+                            return self.send_part(handler, media.payload, start, end, gap)
+                        with change:
+                            if first == "opening" and start != gap and len(served) < 4:
+                                served.add(start)
+                                change.wait_for(lambda: gap in waiting, 5)
+                                return False
+                            waiting[start] = handler.connection
+                            change.notify_all()
+                            if start != gap:
+                                change.wait_for(lambda: not waiting, 5)
+                                return True
+                            # Without the opening there are three or four.
+                            change.wait_for(lambda: len(waiting) == 5, .5)
+                            refused.append(len(waiting))
+                            entry.redirects["/fixture.wav"] = media.url + "?new"
+                            order = sorted(waiting, key=lambda n: (n == gap) == (first == "ranges"))
+                            for offset in order[:-1] if (first, status) == ("opening", 403) else order:
+                                if offset == gap and first == "ranges":
+                                    time.sleep(.05)
+                                waiting[offset].sendall(b"HTTP/1.1 %d Refused\r\nContent-Length: 0\r\n\r\n"
+                                                        % (403 if offset == gap else status))
+                            waiting.clear()
+                            change.notify_all()
+                        return True
+
+                    media.range_response = expire
+                    with contextlib.closing(Player(LIBRARY, **{
+                            "curl-fixed-requests": "4",
+                            "curl-max-retries": "0" if first == "opening" else "1",
+                            "http-header-fields": "X-Fixture-Token: secret",
+                            "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+                        result = player.play(entry.url, timeout=15)
+                    self.assertGreaterEqual(refused[0], 4)
+                    self.assertEqual(len(entry.tokens), 2)
+                    self.assertEqual(result["metrics"]["selected-requests"], 4)
+                    self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
+
     def test_a_long_first_reply_leaves_no_gap_before_the_queue(self):
         # The server sends twice the range asked for and loses the connection.
         # The queue starts after all of it, further than the next request goes.

@@ -1263,6 +1263,34 @@ class CurlTransport(unittest.TestCase):
             result = player.play(origin.url, loaded=lose_network, timeout=30)
             self.assertEqual(result["metrics"]["selected-requests"], 2)
 
+    def test_a_range_that_gets_further_keeps_the_others(self):
+        # One range loses its connection twice. In between it gets further,
+        # or it does not. Each time only one retry is allowed.
+        for length, requests in ((4096, 4), (0, 1)):
+            with self.subTest(length=length), Origin(size=4 << 20, per_lane=0, etag='"file"') as origin:
+                broken = []
+
+                def lose(handler, start, end):
+                    if start < 1 << 20 or len(broken) == 2 or (broken and not broken[0] <= start < broken[0] + 8192):
+                        return False
+                    broken.append(start)
+                    handler.send_response(206)
+                    handler.send_header("ETag", origin.etag)
+                    handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                    handler.send_header("Content-Length", str(end - start))
+                    handler.end_headers()
+                    handler.wfile.write(origin.payload[start:start + length])
+                    handler.close_connection = True
+                    return True
+
+                origin.range_response = lose
+                with contextlib.closing(Player(LIBRARY, **{
+                        "curl-fixed-requests": "4", "curl-max-retries": "1",
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+                    result = player.play(origin.url, timeout=20)
+                self.assertEqual(broken, [broken[0], broken[0] + length])
+                self.assertEqual(result["metrics"]["selected-requests"], requests)
+
     def test_two_outages_in_a_row_are_no_connection_limit(self):
         options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}

@@ -3972,6 +3972,7 @@ static size_t dynamic_write_callback(char *ptr, size_t size, size_t nmemb,
     request->fetch_pos = pos + bytes;
     if (request->fetch_pos > range->received) {
         retry_succeeded(p, &range->retry_pending);
+        range->retry_count = 0; // only a range that gets no further gives up
         range->received = request->fetch_pos;
         if (range->challenger && (!p->validator || range->received == request->length)) {
             // With no validator the first body owns the whole range.

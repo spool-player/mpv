@@ -74,6 +74,12 @@ static void test_rate_probe(void)
 
 static void test_cache(void)
 {
+    assert_true(fabs(starfish_reserve(0, 13.6, 12) - 1.6) < 0.001);
+    assert_true(starfish_reserve(1, MP_NOPTS_VALUE, 12) == 1);
+    assert_true(starfish_reserve(0, 11, 12) == 0);
+    assert_false(starfish_audio_ready(false, 14, 12));
+    assert_false(starfish_audio_ready(true, 12, 12));
+    assert_true(starfish_audio_ready(true, 12.04, 12));
     assert_true(starfish_refill(1, 1, 1, 1) == 1);
     assert_true(starfish_refill(4, 1, 2, 1) == 4);
     assert_true(fabs(starfish_refill(1, 1, 1, 3) - 20.0 / 3) < 0.001);

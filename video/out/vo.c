@@ -161,7 +161,6 @@ struct vo_internal {
     bool want_redraw;               // redraw request from VO to player
     bool send_reset;                // send VOCTRL_RESET
     bool paused;
-    bool paused_for_cache;
     bool visible;
     bool wakeup_on_done;
     int queued_events;              // event mask for the user
@@ -1531,15 +1530,13 @@ static MP_THREAD_VOID vo_thread(void *ptr)
         bool send_reset = in->send_reset;
         in->send_reset = false;
         bool send_pause = in->paused != vo_paused;
-        bool for_cache = in->paused_for_cache;
         vo_paused = in->paused;
         mp_mutex_unlock(&in->lock);
 
         if (send_reset)
             vo->driver->control(vo, VOCTRL_RESET, NULL);
         if (send_pause)
-            vo->driver->control(vo, vo_paused ? VOCTRL_PAUSE : VOCTRL_RESUME,
-                                vo_paused && for_cache ? &for_cache : NULL);
+            vo->driver->control(vo, vo_paused ? VOCTRL_PAUSE : VOCTRL_RESUME, NULL);
         if (wait_until > now && redraw) {
             // Allow manual redraws at most at display fps.
             int64_t max_interval = in->vsync_interval > 1 ? in->vsync_interval : 0;
@@ -1581,13 +1578,12 @@ done:
     MP_THREAD_RETURN();
 }
 
-void vo_set_paused(struct vo *vo, bool paused, bool for_cache)
+void vo_set_paused(struct vo *vo, bool paused)
 {
     struct vo_internal *in = vo->in;
     mp_mutex_lock(&in->lock);
     if (in->paused != paused) {
         in->paused = paused;
-        in->paused_for_cache = for_cache;
         if (in->paused && in->dropped_frame) {
             in->request_redraw = true;
             wakeup_core(vo);

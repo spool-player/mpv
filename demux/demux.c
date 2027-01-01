@@ -4238,11 +4238,11 @@ static void adjust_cache_seek_target(struct demux_internal *in,
 }
 
 // must be called locked
-// range must be non-NULL and from find_cache_seek_range() using the same pts
-// and flags, before any other changes to the cached state
+// range must have been checked under the same lock, either via the seek
+// index or directly against the retained packets for an exact replay.
 static void execute_cache_seek(struct demux_internal *in,
                                struct demux_cached_range *range,
-                               double pts, int flags)
+                               double pts, int flags, bool video_only)
 {
     adjust_cache_seek_target(in, range, &pts, &flags);
 
@@ -4250,6 +4250,11 @@ static void execute_cache_seek(struct demux_internal *in,
         struct demux_stream *ds = in->streams[n]->ds;
         struct demux_queue *queue = range->streams[n];
 
+        if (video_only) {
+            if (!ds->selected || ds->type != STREAM_VIDEO)
+                continue;
+            ds_clear_reader_state(ds, true);
+        }
         struct demux_packet *target = find_seek_target(queue, pts, flags);
         ds->reader_head = target;
         ds->skip_to_keyframe = !target;
@@ -4287,6 +4292,42 @@ static void execute_cache_seek(struct demux_internal *in,
 
         MP_VERBOSE(in, "resuming demuxer to end of cached range\n");
     }
+}
+
+// A frame the decoder has already shown can be inside an unfinished GOP
+// which is not in the seek index yet. Check the actual packets under the
+// same lock as the rewind. Never jump forward to a later keyframe if the
+// requested one was evicted. Leave other readers alone for split audio.
+bool demux_replay_cached(struct demuxer *d, double pts, bool video_only)
+{
+    struct demux_internal *in = d->in;
+    mp_mutex_lock(&in->lock);
+    bool ok = false;
+    if (in->seeking || in->back_demuxing || !in->current_range || in->blocked)
+        goto done;
+
+    pts -= in->ts_offset;
+    bool video = false;
+    for (int n = 0; n < in->num_streams; n++) {
+        struct demux_stream *ds = in->streams[n]->ds;
+        if (!ds->selected || !ds->eager || (video_only && ds->type != STREAM_VIDEO))
+            continue;
+        struct demux_packet *pkt = find_seek_target(ds->queue, pts, SEEK_HR);
+        if (!pkt || MP_PTS_OR_DEF(pkt->pts, pkt->dts) > pts + 0.001)
+            goto done;
+        video |= ds->type == STREAM_VIDEO;
+    }
+    if (!video)
+        goto done;
+
+    if (!video_only)
+        clear_reader_state(in, true);
+    execute_cache_seek(in, in->current_range, pts, SEEK_HR, video_only);
+    in->blocked = true;
+    ok = true;
+done:
+    mp_mutex_unlock(&in->lock);
+    return ok;
 }
 
 // Create a new blank cache range, and backup the old one. If the seekable
@@ -4368,7 +4409,7 @@ static bool queue_seek(struct demux_internal *in, double seek_pts, int flags,
     in->blocked = block;
 
     if (cache_target) {
-        execute_cache_seek(in, cache_target, seek_pts, flags);
+        execute_cache_seek(in, cache_target, seek_pts, flags, false);
     } else {
         switch_to_fresh_cache_range(in);
 

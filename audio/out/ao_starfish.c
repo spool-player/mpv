@@ -648,7 +648,7 @@ static bool set_pause(struct ao *ao, bool paused)
 
     if (p->ctx) {
         if (paused)
-            return starfish_ctx_pause(p->ctx, false);
+            return starfish_ctx_pause(p->ctx);
         feed_pending_packets(ao);
         return starfish_ctx_resume(p->ctx);
     }

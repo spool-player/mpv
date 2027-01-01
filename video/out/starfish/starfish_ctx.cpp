@@ -30,7 +30,9 @@
 #include <vector>
 
 extern "C" {
+#ifndef __clang__
 #define _Atomic
+#endif
 #include <libavcodec/avcodec.h>
 #include <libavutil/dovi_meta.h>
 #include <libavutil/rational.h>
@@ -275,7 +277,6 @@ struct starfish_ctx {
   std::deque<queued_packet> audio_queue;
   size_t video_queue_bytes = 0;
   size_t audio_queue_bytes = 0;
-
   /* ready frames for VO */
   std::deque<starfish_video_frame> ready_frames;
   int64_t video_clock_base_pts_ns = INT64_MIN;
@@ -284,7 +285,7 @@ struct starfish_ctx {
   /* sampled Starfish clock (for VOCTRL_GET_EXTERNAL_VIDEO_CLOCK) */
   bool clock_sample_valid = false;
   bool frame_advanced = false;
-  bool cache_anchor = false;
+  int64_t cache_anchor_ns = INT64_MIN;
   double clock_sample_pts = 0.0;
   /* Host-time anchor for clock_sample_pts: estimate of when the frame that
    * getCurrentPlaytime currently reports actually flipped, NOT the time of the
@@ -669,7 +670,8 @@ static void prepare_segment_timeline_locked(starfish_ctx *ctx,
                                             int64_t start_pts_ns,
                                             const char *reason) {
   ctx->started = false;
-  ctx->frame_advanced = ctx->cache_anchor = false;
+  ctx->frame_advanced = false;
+  ctx->cache_anchor_ns = INT64_MIN;
   ctx->fed_video_pts_ns = INT64_MIN;
   ctx->fed_audio_pts_ns = INT64_MIN;
   ctx->current_pts_ns = start_pts_ns == INT64_MIN ? 0 : start_pts_ns;
@@ -927,22 +929,6 @@ static bool maybe_start_delayed_play_locked(starfish_ctx *ctx,
   const int64_t target_ns = ctx->play_after_preroll_target_ns;
   ctx->play_after_preroll_pending = false;
   ctx->play_after_preroll_target_ns = INT64_MIN;
-  if (ctx->cache_anchor) {
-    // Pause alone can leave the SDK presentation deadline running. Restart
-    // its timeline at the held frame, preserving compressed data and audio.
-    ctx->cache_anchor = false;
-    lk.unlock();
-    bool anchored = sf_backend_set_time_to_decode(ctx->backend, target_ns) &&
-                    sf_backend_send_segment_event(ctx->backend);
-    lk.lock();
-    if (!anchored)
-      mp_warn(ctx->log, "Starfish cache segment restart failed\n");
-    else
-      mp_info(ctx->log, "Starfish cache segment at %.3f\n", target_ns / 1e9);
-    if (!ctx->play_requested || ctx->flush_requested || ctx->unload_requested ||
-        ctx->stop || ctx->state != pipeline_state::PAUSED)
-      return true;
-  }
   bool ok = play_locked(ctx, lk);
   if (!ok) {
       mp_warn(ctx->log, "Starfish delayed Play failed target=%.3f\n", (double)target_ns / 1e9);
@@ -1619,7 +1605,7 @@ static void worker_loop(starfish_ctx *ctx) {
           mp_warn(ctx->log, "Starfish Pause failed\n");
           mark_pipeline_failed_locked(ctx, "pause-failed");
         } else {
-          mp_info(ctx->log, "Starfish Pause (%s)\n", ctx->cache_anchor ? "cache" : "user");
+          mp_info(ctx->log, "Starfish Pause (%s)\n", ctx->cache_anchor_ns != INT64_MIN ? "cache" : "user");
         }
         continue;
       }
@@ -2410,7 +2396,8 @@ bool starfish_ctx_resume(struct starfish_ctx *ctx) {
     return false;
   {
     std::lock_guard<std::mutex> lk(ctx->lock);
-    if ((ctx->started || ctx->cache_anchor) && ctx->current_pts_ns != INT64_MIN) {
+    ctx->cache_anchor_ns = INT64_MIN;
+    if (ctx->started && ctx->current_pts_ns != INT64_MIN) {
       ctx->video_clock_base_pts_ns = ctx->current_pts_ns;
       ctx->video_clock_base_host_ns = mp_time_ns();
       if (ctx->state == pipeline_state::PAUSED) {
@@ -2430,7 +2417,7 @@ bool starfish_ctx_resume(struct starfish_ctx *ctx) {
   return true;
 }
 
-bool starfish_ctx_cache_low(struct starfish_ctx *ctx, bool audio_empty, double *pts) {
+bool starfish_ctx_arm_cache_hold(struct starfish_ctx *ctx, bool audio_empty, double *pts) {
   std::lock_guard<std::mutex> lk(ctx->lock);
   // BUFFERLOW can prevent the stable-rate window from ever completing.
   // A real frame transition distinguishes this from stationary preroll.
@@ -2456,22 +2443,24 @@ bool starfish_ctx_cache_low(struct starfish_ctx *ctx, bool audio_empty, double *
   const double margin = ctx->bufferlow_active ? 0.250 : 0.125;
   if (!audio_empty && lead > margin * ctx->play_rate_millis / 1000.0)
     return false;
+  // AO and VO share this session. Latch before either pause can clear the
+  // clock, and return the very same frame to the player's exact seek.
   *pts = ctx->clock_sample_pts;
+  ctx->cache_anchor_ns = (int64_t)llround(*pts * 1e9);
+  mp_info(ctx->log, "Starfish cache hold at %.3f, fed to %.3f\n",
+          *pts, ns_to_sec_or_neg(ctx->fed_video_pts_ns));
   return true;
 }
 
-bool starfish_ctx_pause(struct starfish_ctx *ctx, bool for_cache) {
+bool starfish_ctx_pause(struct starfish_ctx *ctx) {
   if (!ctx)
     return false;
   {
     std::lock_guard<std::mutex> lk(ctx->lock);
     const int64_t now = mp_time_ns();
     const int64_t projected = project_fresh_clock_locked(ctx, now);
-    ctx->cache_anchor = for_cache && ctx->clock_sample_valid;
-    if (ctx->cache_anchor) {
-      ctx->current_pts_ns = (int64_t)llround(ctx->clock_sample_pts * 1e9);
-      mp_info(ctx->log, "Starfish cache hold at %.3f, fed to %.3f\n",
-              ctx->clock_sample_pts, ns_to_sec_or_neg(ctx->fed_video_pts_ns));
+    if (ctx->cache_anchor_ns != INT64_MIN) {
+      ctx->current_pts_ns = ctx->cache_anchor_ns;
     } else if (projected != INT64_MIN) {
       ctx->current_pts_ns = projected;
     } else if (ctx->video_clock_base_pts_ns != INT64_MIN &&
@@ -2657,8 +2646,11 @@ bool starfish_ctx_get_audio_status(struct starfish_ctx *ctx,
 
   std::lock_guard<std::mutex> lk(ctx->lock);
   *status = {};
-  status->playing = ctx->state == pipeline_state::PLAYING && ctx->started;
-  status->fed = ctx->fed_audio_pts_ns != INT64_MIN;
+  // The push AO treats !playing as an underrun and stops writing. PCM
+  // already queued during preroll must keep it alive until the first frame.
+  status->playing = ctx->play_requested && !ctx->ended && !ctx->flush_requested &&
+                    !ctx->unload_requested && !failed_locked(ctx);
+  status->fed = ctx->fed_audio_pts_ns != INT64_MIN || !ctx->audio_queue.empty();
   int64_t clock_pts_ns = INT64_MIN;
   if (status->playing) {
     clock_pts_ns = project_fresh_clock_locked(ctx, mp_time_ns());

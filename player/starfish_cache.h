@@ -4,7 +4,21 @@
 
 enum starfish_cache_action { SF_RUN, SF_CHECK_OUTPUT, SF_REFILL };
 
-// During a hold, changes in demux time measure the delivered media rate.
+// The demux reader can advance by 1.6 s while the picture is stopped.
+// Measure from the held picture to the buffered end, including that data.
+static inline double starfish_reserve(double duration, double end, double held)
+{
+    return end > held ? end - held : (duration > 0 ? duration : 0);
+}
+
+// A provisional sample is enough to uncork existing PCM on the first
+// advance. Waiting for rate estimation would introduce a quarter-second lag.
+static inline bool starfish_audio_ready(bool valid, double pts, double held)
+{
+    return valid && pts > held;
+}
+
+// During a hold, changes in buffered time measure the delivered media rate.
 // Bank the missing part of ten seconds of viewing. Idle/full and EOF remain
 // unconditional exits when the cache cannot hold the requested duration.
 static inline double starfish_refill(double minimum, double speed,

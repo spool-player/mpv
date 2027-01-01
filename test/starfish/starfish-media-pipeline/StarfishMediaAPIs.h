@@ -39,6 +39,11 @@ struct StarfishMediaAPIs {
     // With a finite input, presentation stops at the last submitted frame.
     // A running deadline keeps advancing through starvation until Pause.
     inline static bool finite, carry_debt;
+    inline static bool require_keyframe;
+    inline static std::atomic<int> first_resumed{-1}, resume_target{-1};
+    inline static std::atomic<int> first_audio{-1};
+    int first_available = 0;
+    bool waiting_for_keyframe = false;
     bool anchored = false;
     inline static std::atomic<int> displayed, deadline_frame;
     bool running = false;
@@ -82,7 +87,16 @@ struct StarfishMediaAPIs {
         ++pauses;
         return !fail_pause;
     }
-    bool flush() { speed = 1000; ++flushes; return true; }
+    bool flush() {
+        if (finite) {
+            feeds = deadline_frame = 0;
+            running = false;
+            low = false;
+        }
+        speed = 1000;
+        ++flushes;
+        return true;
+    }
     bool pushEOS() {
         ++ends;
         if (!fail_eos)
@@ -94,15 +108,38 @@ struct StarfishMediaAPIs {
             first_stream = std::strstr(payload, "\"esData\":1") ? 1 : 2;
         if (error_on_feed)
             event(PF_EVENT_TYPE_INT_ERROR);
+        if (finite && std::strstr(payload, "\"esData\":2")) {
+            if (pauses && first_audio < 0)
+                first_audio = std::stoll(std::strstr(payload, "\"pts\":") + 6) / 40000000;
+            return "Ok";
+        }
+        // A new decoder segment can accept dependent pictures without
+        // presenting any until the next random access point. No drop event.
+        if (waiting_for_keyframe) {
+            int64_t ns = std::stoll(std::strstr(payload, "\"pts\":") + 6);
+            if (ns % 8000000000LL)
+                return "Ok";
+            waiting_for_keyframe = false;
+            pts = std::max(pts, ns);
+            feeds = ns / 40000000;
+            first_available = feeds;
+        }
         if (finite && feeds < deadline_frame)
             event(PF_EVENT_TYPE_DROPPED_FRAME);
         ++feeds;
         return "Ok";
     }
     bool setTimeToDecode(const char *value) {
-        if (finite && pauses) {
+        if (finite) {
             pts = std::stoll(std::strchr(value, ':') + 1);
+            if (pauses) {
+                resume_target = pts / 40000000;
+                // A new segment trims the decoded sequence to its target,
+                // even if another frame reached the panel before Pause.
+                displayed = resume_target.load();
+            }
             anchored = true;
+            waiting_for_keyframe = require_keyframe;
         }
         return true;
     }
@@ -134,7 +171,14 @@ struct StarfishMediaAPIs {
         anchor = now;
         if (finite) {
             deadline_frame = pts / 40000000;
-            displayed = std::min(deadline_frame.load(), feeds.load() - 1);
+            int next = std::min(deadline_frame.load(), feeds.load() - 1);
+            // A clock query can span several display periods. Record the
+            // actual sequence independently of when the test polls it.
+            if (!waiting_for_keyframe && next > displayed) {
+                if (pauses && first_resumed < 0)
+                    first_resumed = std::max(displayed + 1, first_available);
+                displayed = next;
+            }
             bool now_low = feeds - displayed <= (low ? 12 : 6);
             if (now_low != low) {
                 low = now_low;

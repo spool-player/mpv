@@ -873,18 +873,27 @@ void mp_curl_get_capabilities(struct mp_curl_capabilities *c)
     *c = capabilities;
 }
 
-// libcurl's OpenSSL backend has a native CA store on Windows and Apple only.
-// Elsewhere the option adds nothing, and asking for it switches off libcurl's
+// libcurl's OpenSSL backend has a native CA store on Windows, and on Apple if
+// it was built with SecTrust, which Nix's curl is not. Elsewhere the option adds nothing, and asking for it switches off libcurl's
 // cache of the parsed CA file, so every new connection reads the whole bundle
 // again. Other TLS backends take their system trust from this option.
 static bool native_ca_store_helps(void)
 {
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32)
     return true;
 #else
     struct mp_curl_capabilities cap;
     mp_curl_get_capabilities(&cap);
-    return strcmp(cap.tls_backend, "openssl") != 0;
+    if (strcmp(cap.tls_backend, "openssl") != 0)
+        return true;
+#if defined(__APPLE__)
+    const char *const *names = curl_version_info(CURLVERSION_NOW)->feature_names;
+    for (int n = 0; names && names[n]; n++) {
+        if (!strcmp(names[n], "AppleSecTrust"))
+            return true;
+    }
+#endif
+    return false;
 #endif
 }
 

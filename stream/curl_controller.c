@@ -233,24 +233,26 @@ bool mp_curl_drain_loser(const struct mp_curl_flight *flight, int64_t now, int64
     return flight && flight->last_ns && rtt > 0 && rounds_left(flight, now, rtt, remaining) <= 5;
 }
 
-// As much as a connection brings in about three round trips. A new one
-// gets little, and one that needs less than two for a piece twice as much.
-uint64_t mp_curl_window_piece(uint64_t limit, uint64_t flight)
+// As much as a connection brings before the film is there, in so many round
+// trips. One that still grows brings seven flights in three of them, one that
+// has stopped needs all seven. A new one always gets a little.
+uint64_t mp_curl_window_piece(uint64_t limit, uint64_t flight, double rounds)
 {
-    if (flight > limit / 2)
-        return 2 * limit;
-    uint64_t bytes = (7 * flight + 65535) / 65536 * 65536;
-    bytes = bytes > 256 << 10 ? bytes : 256 << 10;
-    return bytes < limit ? bytes : limit;
+    uint64_t bytes = fmin(fmax(rounds, 2), 7) * flight;
+    bytes = (bytes + 65535) / 65536 * 65536;
+    if (bytes < 256 << 10)
+        bytes = 256 << 10;
+    uint64_t most = flight > limit / 2 ? 2 * limit : limit;
+    return bytes < most ? bytes : most;
 }
 
 bool mp_curl_drain_tail(const struct mp_curl_flight *flight, int64_t now, int64_t rtt, uint64_t remaining)
 {
     // An idle sender may already be back in slow start. Save a busy
-    // connection if its old answer can finish in one and a half recent
-    // flights. A new one would still be in its first, smallest ones.
+    // connection if its old answer can finish in three recent flights.
+    // A new one needs as many round trips for its first, smallest one.
     return flight && rtt > 0 && !cold(flight, now, rtt) &&
-           remaining <= mp_curl_flight_bytes(flight, now, rtt) * 3 / 2;
+           remaining <= mp_curl_flight_bytes(flight, now, rtt) * 3;
 }
 
 uint64_t mp_curl_restart_piece(uint64_t limit, uint64_t left, uint64_t flight, uint64_t sum, int lanes)

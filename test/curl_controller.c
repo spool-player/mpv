@@ -474,7 +474,12 @@ static void restart_covers_decoder_and_cache(void)
     uint64_t measured = mp_curl_restart_bytes(12000000, .5, 25, 3 * 480000, 16 * MIB);
     assert(measured >= 16 * 480000 && measured < target);
     assert(mp_curl_restart_bytes(12000000, .5, 25, 0, 4 * MIB) == 4 * MIB);
-    assert(!mp_curl_restart_bytes(12000000, 0, 25, 0, 16 * MIB));
+    // Disabling the initial cache pause does not remove the frames
+    // needed by the decoder. The measured reserve still fits in 8 MiB.
+    assert(mp_curl_restart_bytes(12000000, 0, 25, 0, 8 * MIB) >= 16 * 480000);
+    assert(mp_curl_restart_bytes(12000000, 0, 25, 3 * 480000, 8 * MIB) == measured);
+    assert(mp_curl_restart_bytes(12000000, 0, 25, 0, 4 * MIB) == 4 * MIB);
+    assert(mp_curl_restart_bytes(192000, 0, 0, 0, MIB) > 0);
     assert(!mp_curl_restart_bytes(0, .5, 25, 0, 16 * MIB));
 }
 

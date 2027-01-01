@@ -1771,6 +1771,16 @@ static void remove_stream(void *arg)
     p->curl = NULL;
 }
 
+static void plan_restart(struct priv *p)
+{
+    const struct mp_curl_playback_state *state = &p->ctx->playback_state;
+    double rate = p->ctx->media_bitrate / (8 * (state->speed > 0 ? state->speed : 1));
+    uint64_t room = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
+    uint64_t need = mp_curl_restart_bytes(rate, state->cache_wait_seconds,
+                                          state->video_fps, p->decoder_bytes, room);
+    p->restart_end = need ? p->request_start + need : 0;
+}
+
 static void seek_stream(void *arg)
 {
     struct seek_request *seek = arg;
@@ -1810,15 +1820,8 @@ static void seek_stream(void *arg)
     p->seek_pending = p->ctx->state_updates != 0;
     p->restart_end = 0;
     p->restart_rescued = false;
-    const struct mp_curl_playback_state *state = &p->ctx->playback_state;
-    if (p->seek_pending && state->speed > 0 && !p->nested) {
-        double rate = p->ctx->media_bitrate / (8 * state->speed);
-        uint64_t room = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
-        uint64_t need = mp_curl_restart_bytes(rate, state->cache_wait_seconds,
-                                               state->video_fps, p->decoder_bytes, room);
-        if (need)
-            p->restart_end = p->request_start + need;
-    }
+    if (p->seek_pending && !p->nested)
+        plan_restart(p);
     int best = mp_curl_controller_best(&p->controller, p->lane_limit);
     p->selected_requests = p->long_request ? 1
         : p->opts->fixed_requests ? MPMIN(p->opts->fixed_requests, p->lane_limit) : best;
@@ -5361,12 +5364,13 @@ static bool wait_for_reuse(struct priv *p, int scheduled, int64_t now)
         return false;
     const struct curl_handle_ref *probe = &p->primary_ref;
     double age = MP_TIME_NS_TO_S(now - p->primary_response_ns);
-    if (!p->primary_response_ns || age >= p->ctx->playback_state.cache_wait_seconds)
+    double demand = p->ctx->media_bitrate / 8;
+    if (!p->primary_response_ns || demand <= 0 || age * demand >= p->restart_end - p->request_start)
         return false;
     if (!probe->first_byte_ns)
         return age < MPMAX(p->ttfb_ms, shortest_rtt_ms(p)) / 1000;
     uint64_t ordered = probe->received + (p->ordered_pos - p->primary_end);
-    return ordered >= age * p->ctx->media_bitrate / 8;
+    return ordered >= age * demand;
 }
 
 static bool rescue_restart(struct priv *p, struct dynamic_request *spare, int64_t now)
@@ -5620,10 +5624,16 @@ static void fill_dynamic(struct priv *p)
             uint64_t progress = p->ordered_pos - p->primary_end;
             uint64_t prefix = mp_curl_seek_batch(bytes, p->next_schedule - p->primary_end,
                                                  p->selected_requests, target + progress);
-            bytes = prefix ? prefix : mp_curl_seek_range(bytes, outstanding, p->ctx->capacity,
-                                                         shortest_rtt_ms(p));
-            if (!bytes)
-                break;
+            // A rate measured under a one-RTT limit can keep lowering
+            // that limit. Only bound speculation for unknown media,
+            // and only until the first picture.
+            if (prefix) {
+                bytes = prefix;
+            } else if (!p->restart_end && !p->ctx->playback_state.restart_complete) {
+                bytes = mp_curl_seek_range(bytes, outstanding, p->ctx->capacity, shortest_rtt_ms(p));
+                if (!bytes)
+                    break;
+            }
         }
         // The idle probe socket can be the first one curl reuses.
         // Give it a short head before the rest of the next batch.
@@ -5817,6 +5827,8 @@ static void start_dynamic(struct priv *p)
     }
     if (p->primary_end >= dynamic_limit(p))
         return;
+    if (!p->request_start && !p->nested && !p->ctx->state_updates)
+        plan_restart(p);
     int64_t now = mp_time_ns();
     int connections = origin_connections(p, 0, now);
     if (connections && connections < p->lane_limit)

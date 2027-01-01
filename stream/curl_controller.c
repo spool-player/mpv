@@ -141,13 +141,18 @@ uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64
 uint64_t mp_curl_restart_bytes(double rate, double wait, double fps,
                                uint64_t decoder, uint64_t room)
 {
-    if (!(rate > 0) || !(wait > 0))
+    if (!(rate > 0))
         return 0;
     // Only complete packets count towards the cache wait. Estimate
     // preroll from the last restart on this file, initially 250 ms.
-    if (fps > 0 && isfinite(fps))
-        wait = ceil(wait * fps) / fps;
-    double need = rate * wait + (decoder ? decoder : rate / 4);
+    wait = fmax(0, wait);
+    double pictures = decoder ? decoder : rate / 4;
+    double need = pictures + rate * wait;
+    if (fps > 0 && isfinite(fps)) {
+        // The decoder and its queues still need a prefix when the
+        // player starts immediately. This plans work, never a pause.
+        need = fmax(16 * rate / fps, pictures + ceil(wait * fps) * rate / fps);
+    }
     return (uint64_t)fmin(room, ceil(need / 65536) * 65536);
 }
 

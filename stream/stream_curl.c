@@ -5992,7 +5992,10 @@ static void start_dynamic(struct priv *p)
         inspect_tcp_sockets(p, &tcp_rtt_ms, NULL, NULL);
         double path_rtt_ms = mp_curl_path_rtt_ms(tcp_rtt_ms, p->connect_rtt_ms, 0);
         double ttfb_ms = MP_TIME_NS_TO_S(p->primary_response_ns - ref->started_ns) * 1000;
-        p->slow_origin = mp_curl_slow_response_on_near_path(path_rtt_ms, ttfb_ms);
+        // One delayed answer after a burst is not a per-request cost.
+        // Keep the shortest response on this path across a seek.
+        double previous = shorter(p->least_ttfb_ms, p->least_ttfb_before_ms);
+        p->slow_origin = mp_curl_slow_response_on_near_path(path_rtt_ms, shorter(ttfb_ms, previous));
         if (p->slow_origin && !p->opts->fixed_requests) {
             // Wait for the bounded prefix to measure body throughput. A
             // healthy TCP lane can stream through the existing ring without

@@ -2193,6 +2193,37 @@ class CurlTransport(unittest.TestCase):
                              - {len(origin.payload) % (64 << 10)}, {64 << 10})
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux drops who finds the queue full")
+    def test_one_late_seek_reply_does_not_turn_off_parallel_requests(self):
+        # A burst on a shared connection can delay the next headers
+        # and then deliver the entire primary body at once. That says
+        # nothing about how fast the rest of the file can arrive.
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "demuxer-max-bytes": "256KiB", "ao-null-untimed": "no"}
+        with Origin(size=12 << 20, latency=.01, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            player.configure(1, max_requests=8, delivery_bitrate=6144000)
+            late = []
+
+            def delay(path, offset):
+                if offset >= 10 << 20 and not late:
+                    late.append(offset)
+                    time.sleep(.25)
+
+            def jump(current):
+                deadline = time.monotonic() + 5
+                while (current.get("time-pos") or 0) <= 0:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                current.command("seek", 14, "absolute+exact")
+
+            origin.reject = delay
+            player.play(origin.url, loaded=jump, timeout=12)
+            self.assertTrue(late)
+            following = [end - start for start, end in origin.requests if start > late[0]]
+            self.assertGreater(len(following), 1)
+            self.assertLessEqual(max(following), 256 << 10)
+
     def test_a_lost_handshake_is_not_a_long_path(self):
         # The film starts in its middle, so the first answer is cut off. The next
         # connection loses its first packet, which is sent again after a second.

@@ -646,6 +646,8 @@ struct priv {
     int64_t retry_pair_ns;
     double single_rate;
     bool played, cache_full;
+    double refill_rate;
+    int64_t refill_ns;
     int answers; // in the newer ones
     int64_t path, connection; // of the newest connection
     int64_t serving_connection; // newest curl connection that delivered a body
@@ -2225,6 +2227,8 @@ static void seek_stream(void *arg)
     p->seek_probe = true;
     p->seek_pending = p->ctx->state_updates != 0;
     p->played = p->cache_full = false;
+    p->refill_rate = 0;
+    p->refill_ns = 0;
     p->restart_end = 0;
     p->restart_rescued = false;
     p->scrub_end = 0;
@@ -3277,6 +3281,10 @@ static MP_THREAD_VOID curl_thread(void *arg)
                     }
                     fill_dynamic(p);
                 }
+            }
+            if (p->refill_rate && p->refill_ns > service_now) {
+                p->next_service_ns = MPMIN(p->next_service_ns, p->refill_ns);
+                next_retry = MPMIN(next_retry, p->refill_ns);
             }
             // Never enqueue a callback behind a concurrent seek or removal.
             // A failed start can itself request a fallback.
@@ -5520,6 +5528,7 @@ static double shortest_rtt_ms(const struct priv *p)
 // so a high peak on a low bitrate file does not inflate the queue.
 static void size_ranges(struct priv *p)
 {
+    p->refill_rate = 0;
     if (p->control_phase || p->transitioning || p->opts->max_request_size <= 0 || p->paused)
         return;
     int lanes = MPCLAMP(p->selected_requests, 1, MP_CURL_MAX_LANES);
@@ -5545,7 +5554,11 @@ static void size_ranges(struct priv *p)
         uint64_t extra = b->desired_extra > b->sockets ? b->desired_extra - b->sockets : 0;
         struct mp_curl_range_plan plan = mp_curl_playback_range(
             demand, path_rtt_ms / 1000, lanes, p->opts->max_request_size, b->baseline / 2 + extra);
-        if (plan.batch && (!p->cache_full || state->seeking || p->seek_pending) &&
+        bool moving = p->cache_full && state->max_fw_bytes > 0 && p->played &&
+                      state->restart_complete && !state->user_paused && !state->paused_for_cache &&
+                      !state->seeking && !p->seek_pending && !p->retry.pending &&
+                      state->buffer_seconds > 2 && film_version(p) == 11 && lanes > 1;
+        if (plan.batch && (!p->cache_full || state->seeking || p->seek_pending || moving) &&
             (!state->eof || state->seeking || p->seek_pending) &&
             !ctx->background_network && !ctx->configured.app_hidden &&
             atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) == 1)
@@ -5555,6 +5568,15 @@ static void size_ranges(struct priv *p)
             p->range_grant = 8 * plan.batch + b->sockets;
             p->segment_size = plan.piece;
             p->segment_lanes = lanes;
+            if (moving && state->fw_bytes >= .70 * state->max_fw_bytes) {
+                // Track consumption, absorbing bitrate changes over two seconds.
+                // Leave room for ranges in flight without buying more cache.
+                double rate = ctx->media_bitrate > 0 ? ctx->media_bitrate / 8.0 : demand;
+                double correction = (.90 * state->max_fw_bytes - state->fw_bytes) / 2;
+                p->refill_rate = MPCLAMP(rate + correction, rate * .5, rate * 1.5);
+                p->segment_size = mp_curl_refill_piece(p->refill_rate, path_rtt_ms / 1000,
+                                                       lanes, plan.piece);
+            }
             return;
         }
         if (plan.batch)
@@ -7081,6 +7103,8 @@ static void fill_dynamic(struct priv *p)
     if (!p->startup)
         update_adaptation(p);
     size_ranges(p);
+    if (!p->refill_rate)
+        p->refill_ns = 0;
     // Keep ALPN and the primary's warm connection for short files. For a
     // long transfer with at least two batches left, parallel HTTP/2 sockets
     // can amortize setup and grow independent congestion and receive windows.
@@ -7248,7 +7272,9 @@ static void fill_dynamic(struct priv *p)
         // more connection. Ask for what this one can bring in time.
         bool fresh = false;
         uint64_t whole = bytes;
-        if (p->range_grant && !p->retry.pending) {
+        if (p->refill_rate && p->refill_ns > now)
+            break;
+        if (p->range_grant && !p->retry.pending && !p->refill_rate) {
             int64_t rtt = MP_TIME_MS_TO_NS(MPMAX(1, shortest_rtt_ms(p)));
             fresh = scheduled + 1 == p->selected_requests && open_spare(p, now);
             uint64_t flight = next_flight(p, now, rtt, 1, NULL, NULL);
@@ -7311,6 +7337,10 @@ static void fill_dynamic(struct priv *p)
         if (!start_range_transfer(request, range))
             break;
         scheduled++;
+        if (p->refill_rate) {
+            p->refill_ns = now + MP_TIME_S_TO_NS((range->end - range->start) / p->refill_rate);
+            break;
+        }
     }
 }
 

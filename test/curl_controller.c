@@ -570,6 +570,13 @@ static void a_piece_fits_the_window_of_its_connection(void)
     // Close to the front a narrow one must not hold the picture up.
     assert(mp_curl_window_piece(2 * MIB, 192 * 1024, 0) == 384 * 1024);
     assert(mp_curl_window_piece(2 * MIB, 192 * 1024, 3) == 576 * 1024);
+    // Spread a full cache's next round of useful data across the lanes.
+    assert(mp_curl_refill_piece(17500000, .4, 28, 2 * MIB) == 250000);
+    assert(mp_curl_refill_piece(17500000, .4, 4, MIB) == MIB);
+    assert(mp_curl_refill_piece(1000000, .4, 28, MIB) == 65536);
+    assert(!mp_curl_refill_piece(17500000, 0, 28, MIB));
+    assert(!mp_curl_refill_piece(0, .4, 28, MIB));
+    assert(!mp_curl_refill_piece(17500000, .4, 0, MIB));
 }
 
 static void the_count_covers_the_densest_scenes(void)

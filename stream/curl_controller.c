@@ -246,6 +246,16 @@ uint64_t mp_curl_window_piece(uint64_t limit, uint64_t flight, double rounds)
     return bytes < most ? bytes : most;
 }
 
+// While the reserve is full, one round of requests should replace roughly
+// what the viewer consumes in one round trip. Bound HTTP overhead too.
+uint64_t mp_curl_refill_piece(double rate, double rtt, int lanes, uint64_t limit)
+{
+    if (!(rate > 0 && rtt > 0) || lanes < 1)
+        return 0;
+    double piece = fmax(65536, ceil(rate * rtt / lanes));
+    return piece < limit ? (uint64_t)piece : limit;
+}
+
 bool mp_curl_drain_tail(const struct mp_curl_flight *flight, int64_t now, int64_t rtt, uint64_t remaining)
 {
     // An idle sender may already be back in slow start. Save a busy

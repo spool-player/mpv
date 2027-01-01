@@ -3180,9 +3180,11 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 if (*link) {
                     struct warm_request *warm = *link;
                     *link = warm->next;
+                    // Give it a piece. After a distant jump the front waits for it.
+                    if (warm->opening || ref->p->heavy_path)
+                        ref->p->next_service_ns = 0;
                     if (warm->opening) {
                         long status = 0;
-                        ref->p->next_service_ns = 0; // give it a piece
                         curl_easy_getinfo(ref->handle, CURLINFO_RESPONSE_CODE, &status);
                         // Many servers forbid their root page. That
                         // refuses a connection only if others may see it.
@@ -6540,6 +6542,17 @@ static void check_dynamic_eof(struct priv *p)
         end_ring_wait(p);
 }
 
+static int open_connections(const struct priv *p)
+{
+    int count = 0;
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        const struct curl_socket_info *s = &p->ctx->sockets[n];
+        count += s->fd != CURL_SOCKET_BAD && s->tcp && !elsewhere(p, s) &&
+            (s->connection_id >> 32) == p->pool_id && s->http_version == 11;
+    }
+    return count;
+}
+
 // Let a normal refill open a new connection, leaving its old socket
 // idle for the next seek. No extra range, no delay to the first picture.
 static bool open_spare(struct priv *p, int64_t now)
@@ -6563,13 +6576,7 @@ static bool open_spare(struct priv *p, int64_t now)
             return false;
         target = 1;
     }
-    int sockets = 0;
-    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
-        const struct curl_socket_info *s = &ctx->sockets[n];
-        if (s->fd != CURL_SOCKET_BAD && s->tcp && !elsewhere(p, s) &&
-            (s->connection_id >> 32) == p->pool_id && s->http_version == 11)
-            sockets++;
-    }
+    int sockets = open_connections(p);
     if (sockets < p->selected_requests || sockets >= p->selected_requests + target)
         return false;
 
@@ -7236,10 +7243,16 @@ static void fill_dynamic(struct priv *p)
         if (p->range_grant && !p->retry.pending) {
             int64_t rtt = MP_TIME_MS_TO_NS(MPMAX(1, shortest_rtt_ms(p)));
             fresh = scheduled + 1 == p->selected_requests && open_spare(p, now);
-            uint64_t flight = next_flight(p, now, rtt, 1, NULL, NULL);
+            uint64_t idle;
+            uint64_t flight = next_flight(p, now, rtt, 1, NULL, &idle);
             // How long the film takes to get there, in round trips.
             double due = (p->next_schedule - p->ordered_pos) * 8.0 / MPMAX(1, p->ctx->media_bitrate) +
                          p->ctx->buffer_seconds;
+            // A new connection takes three round trips to its first bytes and
+            // brings few of them. The next one to get free is sooner.
+            if (!idle && !fresh && due < 5 * MP_TIME_NS_TO_S(rtt) &&
+                open_connections(p) >= p->selected_requests / 2)
+                break;
             bytes = MPMIN(mp_curl_window_piece(bytes, fresh ? 0 : flight, due / MP_TIME_NS_TO_S(rtt)),
                           (uint64_t)p->opts->max_request_size);
         }

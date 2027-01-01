@@ -798,6 +798,9 @@ static int control(struct vo *vo, uint32_t request, void *data)
         return VO_TRUE;
     case VOCTRL_GET_STARFISH_PREROLL:
         return starfish_ctx_get_preroll(p->ctx, data) ? VO_TRUE : VO_FALSE;
+    case VOCTRL_SHOW_STARFISH_PREROLL:
+        starfish_ctx_show_preroll(p->ctx);
+        return VO_TRUE;
     case VOCTRL_ARM_STARFISH_CACHE_HOLD: {
         struct voctrl_starfish_cache *cache = data;
         return starfish_ctx_arm_cache_hold(p->ctx, cache->audio_empty, &cache->pts) ? VO_TRUE : VO_FALSE;

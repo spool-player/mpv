@@ -4094,10 +4094,12 @@ static void read_ordered(void *arg)
     struct curl_ctx *ctx = s->ctx;
     for (struct priv *p = ctx->streams; p; p = p->metric_next) {
         if (p->stream_id == ctx->stream_id) {
+            double rtt = shortest_rtt_ms(p);
             s->value = (struct mp_curl_ordered) {
                 .stream_id = p->stream_id,
                 .bytes = p->total_ordered,
                 .bitrate = ctx->declared_bitrate,
+                .nearby = rtt > 0 && rtt < 100,
             };
             break;
         }

@@ -142,6 +142,7 @@ STARFISH_CTX_API bool starfish_ctx_resume(struct starfish_ctx *ctx);
 STARFISH_CTX_API bool starfish_ctx_pause(struct starfish_ctx *ctx);
 STARFISH_CTX_API void starfish_ctx_set_preroll(struct starfish_ctx *ctx, bool hold);
 STARFISH_CTX_API bool starfish_ctx_get_preroll(struct starfish_ctx *ctx, double *target);
+STARFISH_CTX_API void starfish_ctx_show_preroll(struct starfish_ctx *ctx);
 // Latch and return the last displayed frame when the downstream queue is nearly empty.
 STARFISH_CTX_API bool starfish_ctx_arm_cache_hold(struct starfish_ctx *ctx, bool audio_empty, double *pts);
 STARFISH_CTX_API bool starfish_ctx_set_seek_target(struct starfish_ctx *ctx,

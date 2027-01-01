@@ -79,6 +79,12 @@ static void test_cache(void)
     assert_false(starfish_audio_ready(false, 14, 12));
     assert_false(starfish_audio_ready(true, 12, 12));
     assert_true(starfish_audio_ready(true, 12.04, 12));
+    // L4: 97 ms is the configured route delay. Keep it in the audio
+    // timeline and compensate only for waiting on the picture transition.
+    double start = starfish_audio_prime_pts(15.307, 0.097, 24000.0 / 1001);
+    assert_true(fabs(start + 0.097 - 15.349) < 0.002);
+    assert_true(fabs(starfish_audio_prime_pts(1, -0.02, 25) - 1.059) < 0.0001);
+    assert_true(starfish_audio_prime_pts(1, 0, 0) == 1);
     assert_true(starfish_refill(1, 1, 1) == 1);
     assert_true(starfish_refill(4, 1, 1.19) == 4);
     assert_true(starfish_refill(4, 1, 1.2) == 1);
@@ -86,6 +92,16 @@ static void test_cache(void)
     assert_true(starfish_refill(1, 1, 0) == 10);
     assert_true(starfish_refill(1, 1.5, 0.5) == 10);
     struct starfish_delivery d = {0};
+    starfish_sample(&d, 0, 0.5, 1, 0, 8000);
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 1);
+    d.nearby = true;
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 0.5);
+    assert_true(starfish_wait_seconds(&d, 1, 2, true) == 1);
+    assert_true(starfish_wait_seconds(&d, 0.2, 1, true) == 0.2);
+    assert_true(starfish_wait_seconds(&d, 1, 1, false) == 1);
+    starfish_sample(&d, 0.5, 0.5, 1, 0, 8000);
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 10);
+    d = (struct starfish_delivery){0};
     for (int i = 0; i <= 40; i++)
         starfish_sample(&d, i * 0.25, 0, 1, 0, 8000);
     assert_true(d.rate == 0);

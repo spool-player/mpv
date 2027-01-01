@@ -53,6 +53,9 @@ static void still_picture(starfish_ctx *ctx) {
         for (int i = pass * 200; i <= target; ++i)
             feed(ctx, i / 25.0);
         starfish_video_frame frame;
+        mp_require(wait_for([&] { return SDK::feeds == target + 1; }));
+        mp_require(!starfish_ctx_pop_video_frame(ctx, &frame));
+        starfish_ctx_show_preroll(ctx);
         mp_require(wait_for([&] { return starfish_ctx_pop_video_frame(ctx, &frame); }));
         mp_require(frame.pts == target / 25.0 && SDK::displayed == target);
         for (int i = 1; i <= 25; ++i)
@@ -205,6 +208,20 @@ int main(int argc, char **argv) {
     configure(ctx, 25);
     if (test == "still") {
         still_picture(ctx);
+    } else if (test == "skip-still") {
+        SDK::clock_enabled = SDK::finite = SDK::preroll = true;
+        starfish_ctx_set_preroll(ctx, true);
+        feed(ctx, 0);
+        mp_require(wait_for([] { return SDK::feeds == 1; }));
+        starfish_ctx_set_preroll(ctx, false);
+        mp_require(wait_for([] { return SDK::plays == 1; }));
+        SDK::frame_ready(0);
+        starfish_video_frame frame;
+        mp_require(!starfish_ctx_pop_video_frame(ctx, &frame));
+        for (int i = 1; i <= 25; ++i)
+            feed(ctx, i / 25.0);
+        mp_require(wait_for([&] { return starfish_ctx_pop_video_frame(ctx, &frame); }));
+        mp_require(frame.pts > 0 && SDK::plays == 1);
     } else if (test == "dry" || test == "dry-control" || test == "dry-stale" || test == "dry-audio-empty" ||
         test == "dry-start" || test == "dry-debt" || test == "dry-sdk" || test == "dry-seek") {
         dry_film(ctx, test);

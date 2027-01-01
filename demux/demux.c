@@ -384,6 +384,7 @@ struct demux_queue {
     double last_ts;         // timestamp of the last packet added to queue
 
     // for incrementally determining seek PTS range
+    double keyframe_interval;
     struct demux_packet *keyframe_latest;
     struct demux_packet *keyframe_first; // cached value of first KF packet
 
@@ -782,6 +783,7 @@ static void clear_queue(struct demux_queue *queue)
     queue->head = queue->tail = NULL;
     queue->keyframe_first = NULL;
     queue->keyframe_latest = NULL;
+    queue->keyframe_interval = 0;
     queue->seek_start = queue->seek_end = queue->last_pruned = MP_NOPTS_VALUE;
 
     queue->correct_dts = queue->correct_pos = true;
@@ -2092,6 +2094,16 @@ static void adjust_seek_range_on_packet(struct demux_stream *ds,
         if (queue->keyframe_latest) {
             double kf_min, kf_max;
             compute_keyframe_times(queue->keyframe_latest, &kf_min, &kf_max);
+            // The sparse seek index skips short groups. Measure consecutive
+            // video keyframes here, within one continuous cached range.
+            if (dp && ds->type == STREAM_VIDEO && dp->pts != MP_NOPTS_VALUE &&
+                queue->keyframe_latest->pts != MP_NOPTS_VALUE)
+            {
+                double gap = dp->pts - queue->keyframe_latest->pts;
+                if (gap > 0 && gap < 60)
+                    queue->keyframe_interval = queue->keyframe_interval > 0
+                        ? .75 * queue->keyframe_interval + .25 * gap : gap;
+            }
 
             if (kf_min != MP_NOPTS_VALUE) {
                 add_index_entry(queue, queue->keyframe_latest, kf_min);
@@ -5160,6 +5172,8 @@ static void get_buffering(struct demux_internal *in, struct demux_reader_state *
             r->underrun |= !ds->reader_head && !ds->eof && !ds->still_image;
             any_packets |= !!ds->reader_head;
 
+            if (ds->type == STREAM_VIDEO && !ds->still_image)
+                r->keyframe_interval = ds->queue->keyframe_interval;
             double ts_reader = ds->base_ts;
             double ts_end = ds->queue->last_ts;
             double ts_duration = -1;

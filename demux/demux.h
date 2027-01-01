@@ -48,6 +48,7 @@ struct demux_reader_state {
     bool bof_cached, eof_cached;
     struct demux_ctrl_ts_info ts_info;
     struct demux_ctrl_ts_info ts_per_stream[STREAM_TYPE_COUNT];
+    double keyframe_interval; // recent video keyframe spacing, seconds
     double prepare_rate; // packet bytes/s from first to last packet
     int64_t prepare_bytes;
     int64_t total_bytes;

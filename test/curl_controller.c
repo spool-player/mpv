@@ -996,24 +996,29 @@ static void a_single_lane_can_report_a_changed_line(void)
 
 static void a_small_device_reuses_one_trial_batch(void)
 {
-    struct mp_curl_controller c = {0};
-    struct mp_curl_observation o = observation(16);
-    o.max_requests = 16;
-    o.constrained = true;
-    o.free_raw_bytes = 4 * MIB - 256 * 1024;
-    o.profile.range_bytes = 64 * 1024;
-    o.capacity = 24000000;
-    o.ordered_ratio = 2.4;
-    o.buffer_seconds = 20;
-    o.cache_target_reached = o.explore = true;
-    mp_curl_controller_decide(&c, &o);
-    o.now_ns += 9 * SECOND;
-    mp_curl_controller_decide(&c, &o);
-    assert(c.experiment && c.candidate == 15);
-    assert(c.required_raw_bytes == c.batch_bytes && c.batch_bytes == 2 * MIB);
-    complete(&c, &o, 24000000);
-    complete(&c, &o, 22000000);
-    assert(complete(&c, &o, 24000000) == 15);
+    // At equal rates one fewer socket costs less. At 22 MB/s
+    // instead of 24, even the socket time for this batch increases.
+    for (int slow = 0; slow <= 1; slow++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(16);
+        o.max_requests = 16;
+        o.constrained = true;
+        o.free_raw_bytes = 4 * MIB - 256 * 1024;
+        o.profile.range_bytes = 64 * 1024;
+        o.capacity = 24000000;
+        o.ordered_ratio = 2.4;
+        o.buffer_seconds = 20;
+        o.cache_target_reached = o.explore = true;
+        mp_curl_controller_decide(&c, &o);
+        o.now_ns += 9 * SECOND;
+        mp_curl_controller_decide(&c, &o);
+        assert(c.experiment && c.candidate == 15);
+        assert(c.required_raw_bytes == c.batch_bytes && c.batch_bytes == 2 * MIB);
+        complete(&c, &o, 24000000);
+        complete(&c, &o, slow ? 22000000 : 24000000);
+        assert(complete(&c, &o, 24000000) == (slow ? 16 : 15));
+        assert(c.reason == (slow ? MP_CURL_REASON_REJECTED : MP_CURL_REASON_ACCEPTED));
+    }
 }
 
 static void a_secondary_stream_does_not_inherit_the_film_demand(void)

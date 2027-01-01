@@ -7539,6 +7539,9 @@ static int open_curl_transport(struct demuxer *demuxer, AVIOContext **pb_out,
         if ((e = av_dict_get(*options, "end_offset", NULL, 0)))
             oa.end_offset = strtoll(e->value, NULL, 10);
     }
+    // Nothing would be requested, and curl_open() waits for an answer.
+    if (oa.offset < 0 || (oa.end_offset > 0 && oa.offset >= oa.end_offset))
+        return AVERROR(EINVAL);
 
     if (!is_protocol_allowed(demuxer->log, *cs, whitelist, blacklist))
         return AVERROR(EINVAL);

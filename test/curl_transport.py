@@ -2438,6 +2438,15 @@ class CurlTransport(unittest.TestCase):
                 self.assert_stream_bytes(origin.url, origin.payload, **{"curl-fixed-requests": "2"})
                 self.assertEqual(replies, [empty])
 
+    def test_an_empty_hls_byte_range_is_skipped(self):
+        with Origin(size=4096) as origin, contextlib.closing(Player(LIBRARY)) as player:
+            origin.playlists["/list.m3u8"] = (b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
+                b"#EXTINF:1,\n#EXT-X-BYTERANGE:0@100\nempty.aac\n"
+                b"#EXTINF:1,\npart.aac\n#EXT-X-ENDLIST\n")
+            # One second of silent AAC-LC in ADTS frames.
+            origin.payload = bytes.fromhex("fff14c8001bffc211004608c1c") * 47
+            player.play(origin.url.replace("/fixture.wav", "/list.m3u8"), timeout=8)
+
     def test_range_reply_longer_than_its_range_is_rejected(self):
         # A chunked 206 has no Content-Length to stop it. Bytes past the end
         # of the range belong to later offsets and must never be played here.

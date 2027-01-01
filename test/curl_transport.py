@@ -2546,7 +2546,58 @@ class CurlTransport(unittest.TestCase):
             player.play(origin.url, until=observe, timeout=35)
             self.assertEqual(len(late), 3)
             self.assertEqual(copies, set(late))
-            self.assertGreaterEqual(min(busy, default=16), 8)
+            self.assertTrue(busy)
+            self.assertGreaterEqual(min(busy), 8)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_distant_jump_asks_on_all_connections_at_once(self):
+        # The first reply after the jump waits for the other requests. The
+        # file and its server are known, so they need not wait for it.
+        if self.repeated_far_away(300):
+            return
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000", "ao-null-untimed": "no",
+                   "curl-parallel-requests": "16", "curl-buffer-size": "4MiB",
+                   "curl-max-request-size": "1MiB", "demuxer-max-bytes": "128MiB"}
+        with Origin(size=176 << 20, latency=.005, etag='"film"', per_lane=3 << 20,
+                    nagle=False) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            target = 200 * 192000 * 4
+            early = []
+
+            def hold(handler, start, end):
+                if start < target - (1 << 20) or early:
+                    return False
+                with origin.lock:
+                    early.append(None)
+                    seen = len(origin.requests)
+                deadline = time.monotonic() + 4
+                while len(origin.requests) < seen + 15 and time.monotonic() < deadline:
+                    time.sleep(.01)
+                early.append(len(origin.requests) - seen)
+                return False
+
+            origin.range_response = hold
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 20
+            # Every connection has grown by then, and most of them are at work.
+            while sum(origin.peers.count(peer) >= 3 for peer in set(origin.peers)) < 12 or \
+                    player.get("curl-transport-metrics")["active-requests"] < 12:
+                self.assertLess(time.monotonic(), deadline, [origin.peers.count(peer) for peer in set(origin.peers)])
+                time.sleep(.02)
+            before = set(origin.peers)
+            asked = len(origin.requests)
+            player.command("seek", 200, "absolute+exact")
+            while len(early) < 2 or (player.get("time-pos") or 0) < 200:
+                self.assertLess(time.monotonic(), deadline + 20)
+                time.sleep(.02)
+            self.assertGreaterEqual(early[1], 12)
+            # Short rests are read to their end, and their connections used again.
+            after = [peer for peer, (start, _) in zip(origin.peers[asked:], origin.requests[asked:])
+                     if start >= target - (1 << 20)][:16]
+            self.assertGreaterEqual(len(set(after) & before), 5)
 
     def test_sixteen_connections_do_not_wait_for_one_trickling_range(self):
         # One admitted connection takes about two seconds for a piece.

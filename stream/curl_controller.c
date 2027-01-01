@@ -198,9 +198,10 @@ uint64_t mp_curl_restart_bytes(double rate, double wait, double fps,
 bool mp_curl_drain_tail(const struct mp_curl_flight *flight, int64_t now, int64_t rtt, uint64_t remaining)
 {
     // An idle sender may already be back in slow start. Save a busy
-    // connection only if its old answer can finish in one recent flight.
+    // connection if its old answer can finish in one and a half recent
+    // flights. A new one would still be in its first, smallest ones.
     return flight && rtt > 0 && !cold(flight, now, rtt) &&
-           remaining <= mp_curl_flight_bytes(flight, now, rtt);
+           remaining <= mp_curl_flight_bytes(flight, now, rtt) * 3 / 2;
 }
 
 uint64_t mp_curl_restart_piece(uint64_t limit, uint64_t left, uint64_t flight, uint64_t sum, int lanes)

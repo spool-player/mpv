@@ -673,7 +673,7 @@ struct priv {
 
     // Changed on the curl thread while the reader waits for it.
     struct tail_request *beside;
-    bool distant; // known since the first reply
+    bool distant; // known since the first reply, the reader has its copy in s
     int opening_status; // of the first answer on an early connection
 
     // Only the reader uses these. On a distant server it keeps what it took
@@ -4911,7 +4911,9 @@ static void probe_http(struct priv *p, struct bstr line)
     if (schedule_dynamic) {
         p->primary_response_ns = mp_time_ns();
         refresh_handle(&p->primary_ref);
+        mp_mutex_lock(&p->mtx);
         p->distant = p->main_playback && shortest_rtt_ms(p) >= 100;
+        mp_mutex_unlock(&p->mtx);
         if (p->main_playback)
             restore_samples(p, p->primary_ref.http_version);
     }
@@ -8391,7 +8393,7 @@ static bool seek_beside(struct priv *p, int64_t pos)
         p->tail_pos = pos - p->beside->start;
         return true;
     }
-    if (!p->distant)
+    if (!p->s->distant)
         return false;
     struct seek_request seek = {p, pos};
     mp_dispatch_run(p->ctx->dispatch, start_tail, &seek);
@@ -8426,7 +8428,7 @@ static int read_tail(struct priv *p, void *buffer, int max_len)
 
 static void keep_opening(struct priv *p, const uint8_t *data, size_t bytes)
 {
-    if (p->read_pos - p->start_offset == p->opening_size && p->distant) {
+    if (p->read_pos - p->start_offset == p->opening_size && p->s->distant) {
         if (p->opening_size + bytes <= 512 << 10) {
             if (!p->opening)
                 p->opening = talloc_size(NULL, 512 << 10);
@@ -8571,6 +8573,9 @@ static void promote_stream(void *arg)
     if (p->main_playback)
         return;
     p->main_playback = true;
+    mp_mutex_lock(&p->mtx);
+    p->distant = p->probed && shortest_rtt_ms(p) >= 100;
+    mp_mutex_unlock(&p->mtx);
     forget_playback(p->ctx);
     // It was opened while the film before it played. Take the settings made
     // for it, and let nothing it measured under the old ones replace them.
@@ -8607,6 +8612,10 @@ static int curl_control(struct stream *s, int cmd, void *arg)
     switch (cmd) {
     case STREAM_CTRL_JUMP:
         p->jump++;
+        // The film may have been taken over since the last read.
+        mp_mutex_lock(&p->mtx);
+        s->distant = p->distant;
+        mp_mutex_unlock(&p->mtx);
         return STREAM_OK;
     case STREAM_CTRL_PROMOTE:
         mp_dispatch_run(p->ctx->dispatch, promote_stream, p);

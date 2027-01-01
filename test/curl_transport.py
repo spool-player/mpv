@@ -2718,6 +2718,54 @@ class CurlTransport(unittest.TestCase):
                 time.sleep(.02)
             self.assertGreaterEqual(early[1], 11)
 
+    def test_a_distant_jump_right_after_the_next_episode_took_over(self):
+        # It was opened beside the film before it. Its cache is full, and the
+        # jump comes before it has read anything as the playing one.
+        if self.repeated_far_away(300):
+            return
+        options = {"prefetch-playlist": "yes", "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "ao-null-untimed": "no", "curl-parallel-requests": "16", "curl-buffer-size": "4MiB",
+                   "curl-max-request-size": "1MiB", "demuxer-max-bytes": "32MiB",
+                   "demuxer-max-back-bytes": "8MiB", "cache": "yes", "demuxer-readahead-secs": "1000"}
+        with Origin(size=20 << 20, latency=.005) as first, \
+                Origin(size=176 << 20, latency=.005, etag='"film"', nagle=False) as second, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            first.payload, second.payload = first.pcm, second.pcm
+            target = 200 * 192000 * 4
+            early = []
+
+            def hold(handler, start, end):
+                if start < target - (1 << 20) or early:
+                    return False
+                early.append(None)
+                deadline = time.monotonic() + 2
+                while max(end for _, end in second.requests) < target + (6 << 20) and \
+                        time.monotonic() < deadline:
+                    time.sleep(.01)
+                early.append(max(end for _, end in second.requests) - target)
+                return False
+
+            second.range_response = hold
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
+            player.command("loadfile", first.url)
+            player.command("loadfile", second.url, "append")
+            deadline = time.monotonic() + 50
+            while sum(end - start for start, end in second.requests) < 31 << 20 or second.active:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.05)
+            player.command("playlist-next")
+            while player.get("playlist-pos") != 1 or not player.get("seekable"):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.005)
+            player.command("seek", 200, "absolute+exact")
+            while len(early) < 2:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+            # Without the room of the old packets it asks for 4 MiB.
+            self.assertGreaterEqual(early[1], 6 << 20)
+
     def test_a_new_distant_connection_gets_a_small_piece(self):
         # It starts with ten packets, and a large piece on it holds up the
         # film for many round trips. Here every reply needs a new one.

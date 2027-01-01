@@ -172,6 +172,8 @@ test('paths', paths)
 if features['libcurl']
     curl_budget = executable('curl-budget', files('curl_budget.c', '../stream/curl_budget.c'), include_directories: incdir)
     test('curl-budget', curl_budget)
+    curl_range = executable('curl-range', files('curl_range.c', '../stream/curl_range.c'), include_directories: incdir)
+    test('curl-range', curl_range)
     curl_controller = executable('curl-controller', files('curl_controller.c', '../stream/curl_controller.c'), include_directories: incdir, dependencies: libm)
     test('curl-controller', curl_controller)
     curl_home = executable('curl-home', files('curl_home.c'), include_directories: incdir)

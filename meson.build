@@ -700,7 +700,7 @@ if features['libcurl']
         dependencies += cc.find_library('ws2_32')
     endif
     sources += files('demux/avio_crypto.c',
-                     'stream/stream_curl.c', 'stream/curl_controller.c', 'stream/curl_budget.c', 'stream/curl_policy.c', 'stream/curl_link.c')
+                     'stream/stream_curl.c', 'stream/curl_controller.c', 'stream/curl_budget.c', 'stream/curl_range.c', 'stream/curl_policy.c', 'stream/curl_link.c')
 endif
 
 cdda_opt = get_option('cdda').require(

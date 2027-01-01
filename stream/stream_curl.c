@@ -68,6 +68,7 @@
 #include "stream_curl.h"
 #include "curl_controller.h"
 #include "curl_budget.h"
+#include "curl_range.h"
 #include "curl_link.h"
 #include "curl_policy.h"
 #include "curl_home.h"
@@ -457,13 +458,11 @@ struct server_retry {
     bool closes_only;     // no HTTP refusal in this batch
 };
 
-// One ordered byte range of the parallel queue. Its storage belongs to the
-// range until the consumer has read every byte of it, so a retry can verify
-// already published bytes and a later range can never overwrite them.
+// Retain unpublished data for retry checks. Published blocks can retire
+// as the reader takes them, unless a racing transfer needs the same prefix.
 struct range_desc {
     uint64_t start, end;  // absolute [start, end)
-    uint8_t *data;        // admitted bytes owned by this descriptor
-    uint64_t allocation;
+    struct mp_curl_range data;
     // Curl thread only.
     size_t received;      // contiguous bytes stored from start
     struct dynamic_request *request; // transfer filling it, NULL if none
@@ -507,6 +506,7 @@ struct priv {
     struct mp_curl_controller controller;
     int64_t epoch;
     uint64_t ring_allocation, queue_allocation, phase_reservation;
+    size_t cache_room; // unused packet cache, protected by mtx
     uint64_t total_ordered, phase_ordered_start, phase_consumer_start;
     int64_t phase_wall_ns, phase_poll_ns, phase_hol_ns, phase_ring_ns;
     uint64_t control_start, control_end;
@@ -4243,18 +4243,17 @@ static size_t dynamic_write_callback(char *ptr, size_t size, size_t nmemb,
     int64_t now = record_received_bytes(&request->ref, bytes);
     p->target_reused = true;
 
-    // A retry without a strong validator re-reads bytes the consumer may
-    // already have taken; they must be identical, or the file changed.
+    // A retry without a strong validator re-reads the unpublished prefix.
+    // A racing suffix may also overlap. Both must reproduce the same bytes.
     size_t pos = request->fetch_pos;
     size_t overlap = pos < range->received
         ? MPMIN(bytes, range->received - pos) : 0;
-    if (overlap && memcmp(range->data + pos, ptr, overlap) != 0) {
+    if (!mp_curl_range_write(&range->data, pos, ptr, bytes, overlap)) {
         // A peer can finish and disarm this handle before the worker
         // drains curl's completion messages. Record the error now.
         request_failed(p, MPV_ERROR_LOADING_FAILED);
         return CURL_WRITEFUNC_ERROR;
     }
-    memcpy(range->data + pos + overlap, ptr + overlap, bytes - overlap);
     p->ctx->copy_in_bytes += bytes - overlap;
     range->protocol_index = protocol_index(request->ref.http_version);
     request->fetch_pos = pos + bytes;
@@ -5047,6 +5046,15 @@ static void reset_phase(struct priv *p, int64_t now)
     p->phase_http = 0;
 }
 
+// With mtx held. A grant above the independent baseline is a loan from
+// the unused packet cache. This also bounds reservations for trial batches.
+static uint64_t range_room(struct priv *p)
+{
+    uint64_t base = p->ctx->budget.baseline - p->ring_allocation;
+    return mp_curl_range_room(MPMAX(base, p->cache_room), p->queue_allocation,
+                              !p->range_count);
+}
+
 static struct mp_curl_observation stream_observation(struct priv *p, int64_t now)
 {
     struct curl_ctx *ctx = p->ctx;
@@ -5089,6 +5097,7 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
     o.free_descriptors = p->num_ranges - p->range_count;
     o.consumer_progress = p->delivered_bytes > p->phase_consumer_start;
     o.queued_raw_bytes = p->queue_allocation;
+    o.free_raw_bytes = MPMIN(o.free_raw_bytes, range_room(p));
     o.reader_starved = p->consumer_waiting && !p->learning_active && !stream_readable(p);
     o.consumer_wanted = p->consumer_waiting || (!ctx->playback_state.idle && !ctx->playback_state.eof);
     o.prefix_incomplete = p->range_count && !p->ranges[p->range_head].complete;
@@ -5616,12 +5625,13 @@ static void update_adaptation(struct priv *p)
     if (start) {
         uint64_t reserve = p->controller.required_raw_bytes;
         if (o.constrained && p->controller.consuming && o.consumer_progress)
-            reserve = MPMIN(reserve, mp_curl_budget_raw_available(&ctx->budget));
+            reserve = MPMIN(reserve, o.free_raw_bytes);
         if (ctx->experiment_stream && ctx->experiment_stream != p->stream_id) {
             p->controller.experiment = false;
             p->controller.action = MP_CURL_DEFER;
             p->controller.reason = MP_CURL_REASON_POOL;
-        } else if (!p->control_phase && !mp_curl_budget_reserve_raw(&ctx->budget, reserve)) {
+        } else if (!p->control_phase && (reserve > o.free_raw_bytes ||
+                   !mp_curl_budget_reserve_raw(&ctx->budget, reserve))) {
             p->controller.experiment = false;
             p->controller.action = MP_CURL_DEFER;
             p->controller.reason = MP_CURL_REASON_RAW_MEMORY;
@@ -6126,6 +6136,19 @@ static void grow_ranges(struct priv *p)
     p->num_ranges = 2 * count;
 }
 
+// Only the curl thread changes the shared ledger. The reader advances
+// consumed after copying and wakes us when it has finished a block.
+static void release_range(struct priv *p, struct range_desc *range)
+{
+    if (!range->data.blocks || range->challenger)
+        return;
+    size_t bytes = mp_curl_range_release(&range->data, range->consumed);
+    if (bytes) {
+        mp_curl_budget_release_raw(&p->ctx->budget, bytes);
+        p->queue_allocation -= bytes;
+    }
+}
+
 // Queue the next range at next_schedule, or return NULL when every queue
 // entry still holds unread bytes.
 static struct range_desc *queue_next_range(struct priv *p, uint64_t bytes)
@@ -6155,52 +6178,43 @@ static struct range_desc *queue_next_range(struct priv *p, uint64_t bytes)
     if (p->range_count < p->num_ranges) {
         range = &p->ranges[(p->range_head + p->range_count) % p->num_ranges];
         uint64_t needed = MPMIN(bytes, limit - p->next_schedule);
-        if (range->allocation < needed) {
-            if (range->allocation) {
-                mp_curl_budget_release_raw(&p->ctx->budget, range->allocation);
-                p->queue_allocation -= range->allocation;
-                talloc_free(range->data);
-                range->data = NULL;
-                range->allocation = 0;
-            }
-            uint64_t available = mp_curl_budget_raw_available(&p->ctx->budget);
-            uint64_t sibling_reserve = MPMIN(1 << 20, p->ctx->budget.baseline / 4);
-            // Demanded leading bytes may use the reserve; speculative refill
-            // always leaves it for a newly blocked sibling transport.
-            if (p->range_count > 0)
-                available = available > sibling_reserve ? available - sibling_reserve : 0;
-            if (p->control_phase)
-                available += p->phase_reservation;
-            uint64_t desired = needed;
-            needed = MPMIN(needed, available);
-            if (p->control_phase && needed < desired) {
-                // Let the reader return the preceding batch first.
-                if (!p->controller.consuming || !p->range_count || p->ctx->budget.baseline > (4 << 20))
-                    p->phase_invalid = true;
-                mp_mutex_unlock(&p->mtx);
-                return NULL;
-            }
-            uint64_t reserved = MPMIN(needed, p->phase_reservation);
-            if (!needed || !mp_curl_budget_reserve_raw(&p->ctx->budget, needed - reserved)) {
-                p->last_reason = 26;
-                mp_mutex_unlock(&p->mtx);
-                return NULL;
-            }
-            range->data = ta_alloc_size(NULL, needed);
-            if (!range->data) {
-                mp_curl_budget_release_raw(&p->ctx->budget, needed - reserved);
-                p->last_reason = 9;
+        release_range(p, range);
+        uint64_t available = mp_curl_budget_raw_available(&p->ctx->budget);
+        uint64_t sibling_reserve = MPMIN(1 << 20, p->ctx->budget.baseline / 4);
+        // Demanded leading bytes may use the reserve; speculative refill
+        // always leaves it for a newly blocked sibling transport.
+        if (p->range_count > 0)
+            available = available > sibling_reserve ? available - sibling_reserve : 0;
+        if (p->control_phase)
+            available += p->phase_reservation;
+        available = MPMIN(available, range_room(p));
+        uint64_t desired = needed;
+        needed = MPMIN(needed, available);
+        if (p->control_phase && needed < desired) {
+            // Let the reader return the preceding batch first.
+            if (!p->controller.consuming || !p->range_count || p->ctx->budget.baseline > (4 << 20))
                 p->phase_invalid = true;
-                mp_mutex_unlock(&p->mtx);
-                return NULL;
-            }
-            p->phase_reservation -= reserved;
-            range->allocation = needed;
-            p->queue_allocation += needed;
+            mp_mutex_unlock(&p->mtx);
+            return NULL;
         }
+        uint64_t reserved = MPMIN(needed, p->phase_reservation);
+        if (!needed || !mp_curl_budget_reserve_raw(&p->ctx->budget, needed - reserved)) {
+            p->last_reason = 26;
+            mp_mutex_unlock(&p->mtx);
+            return NULL;
+        }
+        if (!mp_curl_range_init(&range->data, needed)) {
+            mp_curl_budget_release_raw(&p->ctx->budget, needed - reserved);
+            p->last_reason = 9;
+            p->phase_invalid = true;
+            mp_mutex_unlock(&p->mtx);
+            return NULL;
+        }
+        p->phase_reservation -= reserved;
+        p->queue_allocation += needed;
         p->range_count++;
         range->start = p->next_schedule;
-        range->end = p->next_schedule + MPMIN(range->allocation, MPMIN(bytes, limit - p->next_schedule));
+        range->end = p->next_schedule + needed;
         range->published = 0;
         range->consumed = 0;
         range->retained = 0;
@@ -6484,6 +6498,12 @@ static void fill_dynamic(struct priv *p)
         if (request->ref.pool && !request->range)
             detach_transfer(&request->ref, false);
     }
+    mp_mutex_lock(&p->mtx);
+    if (p->range_count)
+        release_range(p, &p->ranges[p->range_head]);
+    for (int n = p->range_count; n < p->num_ranges; n++)
+        release_range(p, &p->ranges[(p->range_head + n) % p->num_ranges]);
+    mp_mutex_unlock(&p->mtx);
     if (p->retry.resume_ns || p->stream_error || atomic_load(&p->aborted))
         return;
     int64_t now = mp_time_ns();
@@ -6605,20 +6625,6 @@ static void fill_dynamic(struct priv *p)
         }
     }
     evaluate_auto_transport(p, now, false);
-    {
-        mp_mutex_lock(&p->mtx);
-        for (int n = p->range_count; n < p->num_ranges; n++) {
-            struct range_desc *range = &p->ranges[(p->range_head + n) % p->num_ranges];
-            if (range->allocation) {
-                mp_curl_budget_release_raw(&p->ctx->budget, range->allocation);
-                p->queue_allocation -= range->allocation;
-                talloc_free(range->data);
-                range->data = NULL;
-                range->allocation = 0;
-            }
-        }
-        mp_mutex_unlock(&p->mtx);
-    }
     if (!p->startup)
         update_adaptation(p);
     size_ranges(p);
@@ -6906,7 +6912,7 @@ static void stop_dynamic(struct priv *p)
     curl_slist_free_all(p->range_headers);
     p->range_headers = NULL;
     for (int n = 0; n < p->num_ranges; n++)
-        talloc_free(p->ranges[n].data);
+        mp_curl_range_release(&p->ranges[n].data, p->ranges[n].data.size);
     talloc_free(p->ranges);
     talloc_free(p->requests);
     if (p->queue_allocation) {
@@ -7831,12 +7837,13 @@ static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
         copy = MPMIN((size_t)max_len, range->published - offset);
         p->copying = true;
         mp_mutex_unlock(&p->mtx);
-        memcpy(buffer, range->data + offset, copy);
+        mp_curl_range_read(&range->data, offset, buffer, copy);
         mp_mutex_lock(&p->mtx);
         p->copying = false;
         if (p->copy_waiter)
             mp_cond_broadcast(&p->cond);
         range->consumed += copy;
+        service = offset / MP_CURL_BLOCK_SIZE != range->consumed / MP_CURL_BLOCK_SIZE;
         p->queue_pos += copy;
         p->queued_bytes -= copy;
         if (range->complete && range->consumed == range->end - range->start) {
@@ -7853,6 +7860,8 @@ static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
         service = !p->service_pending;
         p->service_pending = true;
     }
+    s->cache_room -= MPMIN(s->cache_room, copy);
+    p->cache_room = s->cache_room;
     p->delivered_bytes += copy;
     s->read_error = copy ? 0 : p->stream_error;
     update_gap(p, 0);

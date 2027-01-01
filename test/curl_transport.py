@@ -1043,6 +1043,29 @@ class CurlTransport(unittest.TestCase):
                     self.assertEqual(result["metrics"]["selected-requests"], limit)
                     self.assertEqual(origin.excess_connections, refused)
 
+    def test_one_lost_handshake_is_no_lesson_for_the_next_film(self):
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "curl-max-request-size": "256KiB", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=8 << 20, latency=.01, per_lane=2 << 20, etag='"file"') as origin:
+            origin.payload = origin.pcm
+            silent = []
+
+            def reject(path, start):
+                # The third connection opens with the first parallel batch.
+                if origin.connections >= 3 and not silent:
+                    silent.append(start)
+                    return 0, None
+
+            origin.reject = reject
+            counts = []
+            for _ in range(2):
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    result = player.play(origin.url, timeout=12)
+                    counts.append(result["metrics"]["selected-requests"])
+            self.assertTrue(silent)
+            self.assertEqual(counts, [3, 4])
+
     def test_an_outage_is_no_connection_limit(self):
         # Every connection fails at once, and so do the first retries.
         options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",

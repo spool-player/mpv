@@ -551,6 +551,7 @@ struct priv {
     int lane_limit;
     int64_t recover_lane_ns, last_body_ns;
     int64_t restored_ns;
+    int queued_connections;    // new ones without an answer on this stream
     int64_t probe_wait_ns;
     bool lane_probed;          // the ceiling rose since the last refusal
     int64_t next_spare_ns;
@@ -5101,7 +5102,11 @@ static void release_queued_connections(struct priv *p, int64_t now)
     }
     if (queued) {
         limit_lanes(p, p->selected_requests - queued, now);
-        origin_connections(p, p->lane_limit, now);
+        // A lost handshake looks the same. Only a second one is a lesson
+        // for other streams.
+        p->queued_connections += queued;
+        if (p->queued_connections > 1)
+            origin_connections(p, p->lane_limit, now);
     }
 }
 

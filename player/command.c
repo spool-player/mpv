@@ -2142,7 +2142,7 @@ static bool curl_sample_field(struct mpv_node *node, const char *key,
     if (node->format != MPV_FORMAT_INT64 || node->u.int64 < 0)
         return false;
     int64_t value = node->u.int64;
-    if (!strcmp(key, "requests") && value >= 1 && value <= 16)
+    if (!strcmp(key, "requests") && value >= 1 && value <= MP_CURL_MAX_LANES)
         sample->requests = value;
     else if (!strcmp(key, "http-version") && (value == 0 || value == 11 || value == 20 || value == 30))
         sample->http_version = value;
@@ -2207,9 +2207,9 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
         if (!count)
             return false;
         int64_t restriction = node->u.int64;
-        if (!strcmp(key, "max-requests") && restriction >= 1 && restriction <= 16)
+        if (!strcmp(key, "max-requests") && restriction >= 1 && restriction <= MP_CURL_MAX_LANES)
             c->max_requests = restriction;
-        else if (!strcmp(key, "fixed-requests") && restriction <= 16)
+        else if (!strcmp(key, "fixed-requests") && restriction <= MP_CURL_MAX_LANES)
             c->fixed_requests = restriction;
         else if (!strcmp(key, "http-mode") && restriction <= 3)
             c->http_mode = restriction;

@@ -553,6 +553,40 @@ static void sixteen_cold_sockets_can_cover_a_distant_remux(void)
     }
 }
 
+static void widen_only_for_independent_sockets_on_a_distant_path(void)
+{
+    struct mp_curl_startup_input in = {
+        .max_requests = 32, .independent = true,
+        .demand_bps = 150e6, .rtt_ms = 400, .receive_window_bytes = 256 * 1024,
+    };
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 16);
+    assert(mp_curl_playback_limit(32, 8, 150e6, 400, true) == 16);
+    assert(mp_curl_playback_limit(32, 16, 150e6, 400, false) == 16);
+    assert(mp_curl_playback_limit(32, 16, 150e6, 100, true) == 16);
+    assert(mp_curl_playback_limit(32, 16, 23e6, 400, true) == 16);
+    assert(mp_curl_playback_limit(17, 16, 150e6, 400, true) == 17);
+    assert(mp_curl_playback_limit(12, 12, 150e6, 400, true) == 12);
+    for (int sockets = 16; sockets <= 32; sockets += 4) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(sockets);
+        o.demand_bps = 150e6;
+        o.rtt_ms = 400;
+        o.capacity = o.received_per_second = 10e6;
+        o.buffer_seconds = 1;
+        o.max_requests = mp_curl_playback_limit(32, sockets, o.demand_bps, o.rtt_ms, true);
+        assert(o.max_requests == (sockets < 32 ? sockets + 4 : 32));
+        mp_curl_controller_tick(&c, &o);
+        if (sockets < 32)
+            assert(c.action == MP_CURL_RESTORE && c.target_requests == sockets + 4);
+        else
+            assert(c.action == MP_CURL_HOLD);
+        struct mp_curl_range_plan plan = mp_curl_playback_range(
+            150e6 / 8, .4, 1.2, sockets, 3 * MIB, 4 * MIB, 4 * MIB, 128 * MIB);
+        assert(plan.piece * sockets <= 64 * MIB);
+        assert(plan.piece * sockets >= 63 * MIB);
+    }
+}
+
 static void a_raised_count_leaves_room_behind_a_gap(void)
 {
     for (uint64_t ring = 4 * MIB; ring <= 8 * MIB; ring *= 2) {
@@ -1627,6 +1661,7 @@ int main(void)
     seek_leaves_the_old_trial_behind();
     seeks_bound_speculative_bytes();
     a_refill_divides_the_same_bytes_across_more_lanes();
+    widen_only_for_independent_sockets_on_a_distant_path();
     sixteen_cold_sockets_can_cover_a_distant_remux();
     distant_playback_needs_more_than_the_opening_batch();
     a_raised_count_leaves_room_behind_a_gap();

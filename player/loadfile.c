@@ -1566,7 +1566,7 @@ static void open_demux_reentrant(struct MPContext *mpctx)
     }
 
     if (mpctx->open_res_demuxer) {
-        if (mpctx->switching_file)
+        if (mpctx->open_for_prefetch)
             demux_promote(mpctx->open_res_demuxer, mpctx->global);
         mpctx->demux_global = mpctx->open_global;
         mpctx->open_global = NULL;

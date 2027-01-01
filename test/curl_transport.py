@@ -1594,6 +1594,40 @@ class CurlTransport(unittest.TestCase):
                     player.play(str(main), timeout=8)
                 self.assertGreater(len(origin.tokens), len(origin.requests))
 
+    def test_prefetched_episode_takes_over_the_main_stream(self):
+        options = {"prefetch-playlist": "yes", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "192000", "ao-null-untimed": "no",
+                   "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "6",
+                   "curl-parallel-requests": "8"}
+        with Origin(size=2 << 20, latency=.01) as first, \
+                Origin(size=24 << 20, latency=.02, per_lane=2 << 20) as second, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            first.payload, second.payload = first.pcm, second.pcm
+            player.configure(1, max_requests=8, delivery_bitrate=6144000)
+            player.command("loadfile", first.url)
+            player.command("loadfile", second.url, "append")
+
+            def wait_for(condition):
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    metrics = player.get("curl-transport-metrics")
+                    if metrics and condition(metrics):
+                        return metrics
+                    player.lib.mpv_wait_event(player.handle, .025)
+                self.fail("playlist did not advance with the prefetched stream")
+
+            before = wait_for(lambda m: len(m["streams"]) == 2 and len(second.requests) > 1)
+            self.assertEqual(player.get("playlist-pos"), 0)
+            playing = before["stream-id"]
+            prepared, = [s["stream-id"] for s in before["streams"] if s["stream-id"] != playing]
+            after = wait_for(lambda m: player.get("playlist-pos") == 1 and
+                             len(m["streams"]) == 1 and (player.get("time-pos") or 0) > 0)
+            self.assertEqual(after["streams"][0]["stream-id"], prepared)
+            self.assertEqual(after["stream-id"], prepared)
+            # An uncached jump must use the main file's demand.
+            player.command("seek", 24, "absolute+exact")
+            wait_for(lambda m: (player.get("time-pos") or 0) > 24 and m["selected-requests"] == 8)
+
     def test_full_main_cache_does_not_hide_busy_external_audio(self):
         if not shutil.which("ffmpeg"):
             self.skipTest("ffmpeg is required for the local video track")

@@ -1635,6 +1635,21 @@ static size_t initial_range_size(const struct priv *p, int requests)
     return MPMIN(p->opts->max_request_size, MPMAX(64 << 10, p->buffer_size / requests));
 }
 
+static void select_playing_stream(struct priv *p)
+{
+    struct curl_ctx *ctx = p->ctx;
+    ctx->stream_id = p->stream_id;
+    atomic_store(&ctx->restart_guard_ms, 0);
+    ctx->selected_requests = p->selected_requests;
+    // Seed only the summary; learned concurrency points require real data.
+    ctx->capacity = 0;
+    ctx->capacity_samples = 0;
+    ctx->ttfb_ms = p->ttfb_ms;
+    memset(ctx->concurrency, 0, sizeof(ctx->concurrency));
+    memset(ctx->lane_capacity, 0, sizeof(ctx->lane_capacity));
+    memset(ctx->lane_samples, 0, sizeof(ctx->lane_samples));
+}
+
 static void add_stream(void *arg)
 {
     struct priv *p = arg;
@@ -1710,20 +1725,8 @@ static void add_stream(void *arg)
         pre->awaited = true;
     curl_multi_setopt(ctx->multi, CURLMOPT_MAX_HOST_CONNECTIONS,
                       pre ? 1L : MAX_HOST_CONNECTIONS);
-    if (!p->main_playback && active > 1) {
-        start_request(p);
-        return;
-    }
-    ctx->stream_id = p->stream_id;
-    atomic_store(&ctx->restart_guard_ms, 0);
-    ctx->selected_requests = p->selected_requests;
-    // Seed only the summary; learned concurrency points require real data.
-    ctx->capacity = 0;
-    ctx->capacity_samples = 0;
-    ctx->ttfb_ms = p->ttfb_ms;
-    memset(ctx->concurrency, 0, sizeof(ctx->concurrency));
-    memset(ctx->lane_capacity, 0, sizeof(ctx->lane_capacity));
-    memset(ctx->lane_samples, 0, sizeof(ctx->lane_samples));
+    if (p->main_playback || active == 1)
+        select_playing_stream(p);
     MP_TRACE(p, "starting curl request at %" PRIu64 "\n", p->request_start);
     start_request(p);
 }
@@ -6873,10 +6876,32 @@ static int64_t curl_get_size(struct stream *s)
     return p->content_size;
 }
 
+static void promote_stream(void *arg)
+{
+    struct priv *p = arg;
+    if (p->main_playback)
+        return;
+    p->main_playback = true;
+    select_playing_stream(p);
+    if (p->dynamic_started && !p->long_request) {
+        // Keep the prefetched ranges and sockets, but measure playback
+        // from takeover. The old film's buffer was not this one's.
+        p->startup = true;
+        p->startup_ns = mp_time_ns();
+        p->building_reserve = p->ctx->media_bitrate > 0;
+        restore_samples(p);
+        reset_phase(p, p->startup_ns);
+        fill_dynamic(p);
+    }
+}
+
 static int curl_control(struct stream *s, int cmd, void *arg)
 {
     struct priv *p = s->priv;
     switch (cmd) {
+    case STREAM_CTRL_PROMOTE:
+        mp_dispatch_run(p->ctx->dispatch, promote_stream, p);
+        return STREAM_OK;
     case STREAM_CTRL_GET_METADATA: {
         mp_mutex_lock(&p->mtx);
         struct mp_tags *tags = mp_icy_get_metadata(p->icy, s);

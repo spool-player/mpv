@@ -2019,6 +2019,43 @@ class CurlTransport(unittest.TestCase):
                         self.assertTrue(any(start >= 9 << 20 for start, _ in origin.requests))
                 self.assertLess(time.monotonic() - t, 2)
 
+    def test_a_refused_second_copy_does_not_delay_another_range(self):
+        # The second copy of a slow range is refused for ten seconds, while
+        # another range waits a quarter of a second after a failure.
+        with Origin(size=16 << 20, latency=.005, per_lane=16 << 20, etag='"v1"',
+                    fault="trickle", fault_after=6 << 20) as origin:
+            racing = []
+            failed = []
+            again = []
+
+            def reject(path, start):
+                slow = origin.fault_range
+                if not slow:
+                    return
+                if slow[0] <= start < slow[1] and not racing:
+                    racing.append(start)
+                    origin.admission.wait_for(lambda: failed, timeout=3)
+                    # Let the client read the failure first.
+                    origin.admission.wait_for(lambda: again, timeout=.1)
+                    return 429, 10
+                if start >= slow[1] and racing and not failed:
+                    failed.append((start, time.monotonic()))
+                    origin.admission.notify_all()
+                    return 500, None
+                if failed and start == failed[0][0]:
+                    again.append(time.monotonic())
+
+            origin.reject = reject
+            options = {"ao-null-untimed": "yes", "curl-max-request-size": "256KiB"}
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.configure(1, max_requests=4, delivery_bitrate=1536000.)
+                player.play(origin.url, timeout=20)
+            self.assertTrue(racing)
+            self.assertTrue(failed)
+            self.assertTrue(again)
+            # One connection is left, and the slow range needs it for 3 s.
+            self.assertLess(again[0] - failed[0][1], 6)
+
     def test_a_trickling_head_resumes_only_its_validated_suffix(self):
         # An occasional block resets an inactivity timeout. Playback needs
         # the rest of this range while later requests are already complete.

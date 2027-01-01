@@ -6607,16 +6607,18 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
         if (request->ref.home_denied)
             request_failed(p, MPV_ERROR_LOADING_FAILED);
         else if (!aborted && (server_busy(status) || expired_link(status))) {
+            struct server_retry before = p->retry;
             retry_transfer(&request->ref, range, code);
             // The survivor owns the bytes. Back off new work without
             // queuing a third copy or leaving a retry timer stranded.
             retry_succeeded(p, &range->retry_pending);
             // Retry-After answers this one copy. The admitted requests
-            // need only the pause that ends a batch of refusals.
-            if (!p->retry.pending) {
-                p->retry.resume_ns = mp_time_ns() + MP_TIME_MS_TO_NS(250);
-                p->retry.must_wait = p->retry.after = false;
-            }
+            // need only the pause that ends a batch of refusals, and
+            // another missing range keeps its own time.
+            p->retry.resume_ns = p->retry.pending ? before.resume_ns
+                                                  : mp_time_ns() + MP_TIME_MS_TO_NS(250);
+            p->retry.must_wait = p->retry.pending && before.must_wait;
+            p->retry.after = p->retry.pending && before.after;
         } else if (!aborted && p->evidence_http == 20 &&
                    (code == CURLE_HTTP2_STREAM ||
                     (!request->response_ok && is_recoverable_error(code))))

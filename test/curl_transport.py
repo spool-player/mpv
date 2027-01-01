@@ -3801,6 +3801,50 @@ class CurlTransport(unittest.TestCase):
             self.assertLessEqual(len(between), 1, counts[:40])
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_the_front_is_asked_for_before_what_lies_behind(self):
+        # Far away, the first reply over HTTP/2 ends while the separate
+        # connections are still busy with their short first pieces.
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        if self.repeated_far_away(300):
+            return
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=12 << 20, latency=0) as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url, \
+                contextlib.closing(Player(LIBRARY, **{
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                    "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes"})) as player:
+            origin.payload = origin.pcm
+            others = threading.Semaphore(0)
+            replied = threading.Event()
+
+            def in_turn(handler, start, end):
+                if start >= 704 << 10:
+                    return False
+                handler.send_response(206)
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                handler.send_header("Content-Length", str(end - start))
+                handler.end_headers()
+                last = end - 1024
+                handler.wfile.write(origin.payload[start:last])
+                if start:
+                    others.release()
+                    replied.wait(5)
+                    time.sleep(.3)  # less than a new connection takes
+                else:
+                    for _ in range(7):
+                        others.acquire(timeout=5)
+                    replied.set()
+                handler.wfile.write(origin.payload[last:end])
+                return True
+
+            origin.range_response = in_turn
+            player.configure(1, max_requests=16, delivery_bitrate=23000000.)
+            player.play(url, timeout=40)
+            first = sorted(origin.requests[:9])
+            self.assertEqual([start for start, _ in first[1:]], [end for _, end in first[:-1]])
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_slow_server_counts_behind_a_long_way(self):
         # A proxy 90 ms away takes 95 ms more for what it has to fetch. None of
         # that is our own queue, and four ranges of 64 KiB carry 11 Mbit/s at most.

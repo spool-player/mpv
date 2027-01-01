@@ -6365,7 +6365,12 @@ static void fill_dynamic(struct priv *p)
     bool scrubbing = p->scrub_end && now - p->last_jump_ns < MP_TIME_MS_TO_NS(750) &&
         !p->retry.pending && !p->control_phase;
     int lanes = scrubbing ? MPMIN(4, p->selected_requests) : p->selected_requests;
-    int scheduled = p->primary_ref.pool != NULL;
+    // A first reply still arriving on the HTTP/2 connection left behind is
+    // none of the separate ones. Waiting for it gives the piece at the front
+    // to a connection opened last, behind pieces that nobody waits for yet.
+    bool probe = p->primary_ref.pool &&
+                 (p->primary_ref.pool == p->pool || p->selected_requests >= p->lane_limit);
+    int scheduled = probe;
     scheduled += warm_requests(p);
     for (int n = 0; n < p->num_requests; n++) {
         struct dynamic_request *request = &p->requests[n];
@@ -6418,7 +6423,7 @@ static void fill_dynamic(struct priv *p)
     }
     for (int n = 0; n < p->num_requests && scheduled < lanes; n++) {
         struct dynamic_request *request = &p->requests[n];
-        if ((p->primary_ref.pool && n == 0) || request->ref.pool)
+        if ((probe && n == 0) || request->ref.pool)
             continue;
         if (late && rescue_head(p, request, late, now)) {
             late = NULL;

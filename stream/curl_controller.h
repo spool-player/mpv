@@ -171,6 +171,7 @@ struct mp_curl_flight {
 };
 void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint64_t bytes);
 uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64_t rtt);
+bool mp_curl_near_race(double quiet, double wait, double buffer);
 bool mp_curl_second_way(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
                         uint64_t remaining, uint64_t idle);
 bool mp_curl_drain_loser(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,

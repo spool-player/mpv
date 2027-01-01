@@ -6802,8 +6802,18 @@ static bool rescue_head(struct priv *p, struct dynamic_request *spare,
     double wait = 2 * MPMAX(1, MPMAX(shortest_rtt_ms(p), response));
     if (r->ref.first_byte_ns)
         wait = MPMAX(wait, 50);
-    if (!faster && now - r->ref.last_progress_ns < MP_TIME_MS_TO_NS(wait))
+    int64_t quiet = now - r->ref.last_progress_ns;
+    if (!p->heavy_path && rtt > 0 && rtt < .25) {
+        // A trickle keeps resetting the inactivity clock. Give it two
+        // response times to deliver at least a quarter of the body.
+        bool trickle = faster && r->ref.first_byte_ns && r->fetch_pos < r->length / 4 &&
+                       now - r->ref.first_byte_ns >= MP_TIME_MS_TO_NS(wait);
+        if (!trickle && !mp_curl_near_race(MP_TIME_NS_TO_S(quiet), wait / 1000,
+                                           p->ctx->buffer_seconds))
+            return false;
+    } else if (!faster && quiet < MP_TIME_MS_TO_NS(wait)) {
         return false;
+    }
     spare->ref.fresh_connection = false;
     if (!start_range_transfer(spare, head))
         return false;

@@ -4691,9 +4691,11 @@ static uint64_t initial_window(const struct priv *p, uint64_t advertised)
     // The 2 MiB base can grow on larger devices. A sandbox can hide sysctl.
     estimate = limit > 0 ? (uint64_t)limit : 2 << 20;
 #else
-    // Windows SIO_TCP_INFO reports the live RcvWnd. The scaling bound
-    // varies with policy and is not a commitment to allocate that much.
+    // Windows lets a window grow to 16 MiB, or to 1 MiB and less where a
+    // policy restricts it, and does not say which. A new socket advertises
+    // 64 KiB, which is no sign of a limit.
     (void)limit;
+    estimate = 2 << 20;
 #endif
     estimate = MPMAX(estimate, advertised);
     return estimate ? estimate : 256 << 10; // unknown, assumed cold allowance

@@ -49,6 +49,9 @@
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
+#if defined(_WIN32) && (defined(__x86_64__) || defined(__i386__))
+#include <intrin.h>
+#endif
 
 #include <curl/curl.h>
 
@@ -1989,6 +1992,11 @@ static int detect_hw_aes(void)
     return !!(getauxval(AT_HWCAP) & HWCAP_AES);
 #elif defined(__linux__) && defined(__arm__) && defined(HWCAP2_AES)
     return !!(getauxval(AT_HWCAP2) & HWCAP2_AES);
+#elif defined(_WIN32) && (defined(__x86_64__) || defined(__i386__))
+    // Clang for the MSVC ABI has no runtime for __builtin_cpu_supports().
+    int registers[4] = {0};
+    __cpuid(registers, 1);
+    return !!(registers[2] & (1 << 25));
 #elif (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
     __builtin_cpu_init();
     return !!__builtin_cpu_supports("aes");
@@ -4879,7 +4887,7 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
                 .constrained = ctx->budget.baseline <= (4 << 20),
                 .worker_cpu = ctx->worker_cpu,
                 .tcp_cpu_ns_per_byte = ctx->protocol_metrics[1].cpu_ns_per_ordered_byte,
-                .hw_aes = cap.hw_aes,
+                .hw_aes = cap.hw_aes > 0, // unknown is not a yes
                 .quic_batching = cap.quic_batching,
                 .udp_buffer_available = udp_avail > 0,
                 .udp_effective_bytes = udp_avail,

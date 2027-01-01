@@ -1297,7 +1297,8 @@ static MP_THREAD_VOID open_demux_thread(void *ctx)
 
     struct demuxer_params p = {
         .force_format = mpctx->open_format,
-        .stream_flags = mpctx->open_url_flags,
+        .stream_flags = mpctx->open_url_flags |
+                        (mpctx->open_for_prefetch ? 0 : STREAM_MAIN_PLAYBACK),
         .stream_record = true,
         .is_top_level = true,
         .allow_playlist_create = mpctx->open_allow_playlist,
@@ -1565,7 +1566,7 @@ static void open_demux_reentrant(struct MPContext *mpctx)
     }
 
     if (mpctx->open_res_demuxer) {
-        if (mpctx->switching_file)
+        if (mpctx->open_for_prefetch)
             demux_promote(mpctx->open_res_demuxer, mpctx->global);
         mpctx->demux_global = mpctx->open_global;
         mpctx->open_global = NULL;

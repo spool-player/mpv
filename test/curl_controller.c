@@ -474,7 +474,12 @@ static void restart_covers_decoder_and_cache(void)
     uint64_t measured = mp_curl_restart_bytes(12000000, .5, 25, 3 * 480000, 16 * MIB);
     assert(measured >= 16 * 480000 && measured < target);
     assert(mp_curl_restart_bytes(12000000, .5, 25, 0, 4 * MIB) == 4 * MIB);
-    assert(!mp_curl_restart_bytes(12000000, 0, 25, 0, 16 * MIB));
+    // Disabling the initial cache pause does not remove the frames
+    // needed by the decoder. The measured reserve still fits in 8 MiB.
+    assert(mp_curl_restart_bytes(12000000, 0, 25, 0, 8 * MIB) >= 16 * 480000);
+    assert(mp_curl_restart_bytes(12000000, 0, 25, 3 * 480000, 8 * MIB) == measured);
+    assert(mp_curl_restart_bytes(12000000, 0, 25, 0, 4 * MIB) == 4 * MIB);
+    assert(mp_curl_restart_bytes(192000, 0, 0, 0, MIB) > 0);
     assert(!mp_curl_restart_bytes(0, .5, 25, 0, 16 * MIB));
 }
 
@@ -486,8 +491,13 @@ static void only_recent_delivery_earns_a_larger_piece(void)
     mp_curl_flight_add(&flight, SECOND + rtt / 2, rtt, 96 * 1024);
     mp_curl_flight_add(&flight, SECOND + rtt, rtt, 16384);
     uint64_t busy = mp_curl_flight_bytes(&flight, SECOND + rtt, rtt);
-    uint64_t idle = mp_curl_flight_bytes(&flight, SECOND + 4 * rtt, rtt);
+    uint64_t idle = mp_curl_flight_bytes(NULL, SECOND, rtt);
     assert(busy == 256 * 1024 && idle == 14600);
+    assert(mp_curl_flight_bytes(&flight, SECOND + 2 * rtt, rtt) == busy);
+    assert(mp_curl_flight_bytes(&flight, SECOND + 4 * rtt, rtt) == busy / 2);
+    assert(mp_curl_flight_bytes(&flight, SECOND + 5 * rtt, rtt) == busy / 4);
+    assert(mp_curl_flight_bytes(&flight, SECOND + 11 * rtt, rtt) == idle);
+    assert(mp_curl_flight_bytes(&flight, SECOND + 11 * rtt, 3 * rtt) == busy / 2);
     // Seven cold lanes have to cover the whole decoder and cache reserve.
     uint64_t share = mp_curl_restart_piece(4 * MIB, 9 * MIB, idle, 7 * idle);
     assert(share * 7 >= 9 * MIB && share * 6 < 9 * MIB);
@@ -522,6 +532,55 @@ static void seek_starts_all_lanes_at_the_probe(void)
     assert(mp_curl_seek_batch(MIB / 4, 3 * MIB, 4, 6 * MIB) == MIB / 4);
     assert(mp_curl_seek_batch(2 * MIB, 3 * MIB, 4, 6 * MIB) == 2 * MIB);
     assert(mp_curl_seek_batch(2 * MIB, 5 * MIB, 4, 6 * MIB) == MIB);
+}
+
+static void a_distant_gap_gets_a_bounded_restart_reserve(void)
+{
+    assert(mp_curl_restart_guard_ms(27000, 0, 3) == 0);
+    assert(mp_curl_restart_guard_ms(100000, 0, 0) == 0);
+    assert(mp_curl_restart_guard_ms(100000, 4, 4) == 0);
+    assert(mp_curl_restart_guard_ms(100000, 4, -1) == 0);
+    assert(mp_curl_restart_guard_ms(-1, 0, 3) == 0);
+    assert(mp_curl_restart_guard_ms(100000, 4, 5) == 200);
+    assert(mp_curl_restart_guard_ms(1000000, 0, 1) == 300);
+}
+
+static void an_empty_cache_keeps_the_serving_connections(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_startup_input in = {
+        .max_requests = 16, .demand_bps = 23000000, .rtt_ms = 27,
+        .independent = true,
+    };
+    assert(mp_curl_controller_startup_requests(&c, &in) == 8);
+    in.rtt_ms = 100;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 8);
+    in.previous_requests = 12;
+    in.seeking = true;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 12);
+    in.max_requests = 3;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 3);
+    in.fixed_requests = 2;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 2);
+    in.max_requests = 16;
+    in.fixed_requests = in.previous_requests = 0;
+    in.independent = false;
+    in.rtt_ms = 27;
+    assert(mp_curl_controller_startup_requests(&c, &in) < 8);
+
+    struct mp_curl_observation o = observation(8);
+    o.max_requests = 8;
+    o.building_reserve = true;
+    o.capacity = 20000000;
+    o.buffer_seconds = 6;
+    o.reorder_growing = true;
+    o.hol_ratio = .3;
+    assert(mp_curl_controller_decide(&c, &o) == 8 && !c.experiment);
+    o.building_reserve = false;
+    o.buffer_seconds = 11;
+    o.now_ns += SECOND;
+    mp_curl_controller_decide(&c, &o);
+    assert(c.experiment && c.candidate < 8);
 }
 
 static void startup_uses_the_recurring_wait_and_window(void)
@@ -808,6 +867,296 @@ static void refill_uses_the_sustained_lane_rate(void)
     assert(c.target_requests == 13 && c.action == MP_CURL_RESTORE);
 }
 
+// Play on a line for some seconds. Each connection carries at most
+// per_lane bytes/s, all together at most `line`.
+static int play_on_line(struct mp_curl_controller *c, struct mp_curl_observation *o,
+                        double line, double per_lane, int seconds, int *steps)
+{
+    for (int n = 0; n < 4 * seconds; n++) {
+        o->now_ns += SECOND / 4;
+        o->received_per_second = o->capacity = fmin(line, per_lane * o->requests);
+        o->ordered_bytes += o->capacity / 4;
+        o->buffer_seconds += (o->capacity / (o->demand_bps / 8) - 1) / 4;
+        o->buffer_seconds = fmin(fmax(o->buffer_seconds, 0), 20);
+        mp_curl_controller_tick(c, o);
+        if (c->refill_ns == o->now_ns && c->target_requests != o->requests) {
+            o->requests = o->profile.requests = o->profile.connections = c->target_requests;
+            ++*steps;
+        }
+    }
+    return o->requests;
+}
+
+static void a_fixed_count_can_still_leave_a_slow_shared_connection(void)
+{
+    for (int forced = 0; forced < 2; forced++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(4);
+        o.max_requests = o.fixed_requests = 4;
+        o.profile.http_version = 20;
+        o.profile.http_mode = forced;
+        o.profile.connections = 1;
+        o.capacity = 1 << 20;
+        o.demand_bps = 20000000;
+        o.buffer_seconds = 1;
+        o.prefix_incomplete = true;
+        for (int n = 0; n < 6; n++) {
+            o.now_ns += SECOND / 4;
+            o.ordered_bytes += o.capacity / 4;
+            assert(mp_curl_controller_decide(&c, &o) == 4);
+            if (c.refill_ns)
+                break;
+        }
+        assert((c.reason == MP_CURL_REASON_PROTOCOL) == !forced);
+        assert(!c.experiment);
+    }
+}
+
+static void a_shared_http2_refill_needs_another_connection(void)
+{
+    // A whole second of network wait. Adding more requests to the
+    // same socket used to restart the measurement at every step.
+    for (int slow = 0; slow < 2; slow++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(4);
+        o.max_requests = 16;
+        o.profile.http_version = 20;
+        o.profile.connections = 1;
+        o.capacity = slow ? 2000000 : 24000000;
+        o.demand_bps = 96000000;
+        o.buffer_seconds = 1;
+        o.prefix_incomplete = true;
+        for (int n = 0; n < 6; n++) {
+            o.now_ns += SECOND / 4;
+            o.ordered_bytes += o.capacity / 4;
+            mp_curl_controller_tick(&c, &o);
+            if (c.refill_ns)
+                break;
+        }
+        assert(c.target_requests <= 4);
+        assert((c.reason == MP_CURL_REASON_PROTOCOL) == slow);
+        assert(!!c.refill_ns == slow);
+        assert(!c.preferred && !c.counts[3].playback_samples);
+        if (slow) {
+            // The same 16 Mbit/s bottleneck after switching pools.
+            // The extra sockets cannot help, so return them.
+            c = (struct mp_curl_controller){0};
+            o.profile.http_version = 11;
+            o.profile.connections = 4;
+            int steps = 0;
+            assert(play_on_line(&c, &o, 2000000, 2000000, 30, &steps) == 4);
+            assert(steps == 2);
+        }
+    }
+}
+
+static void a_broken_refill_does_not_keep_an_unproven_floor(void)
+{
+    for (int kind = 0; kind < 3; kind++) {
+        struct mp_curl_observation o = observation(8);
+        struct mp_curl_controller c = {.refill_floor = 6};
+        o.max_requests = 16;
+        o.buffer_seconds = 1;
+        o.capacity = o.received_per_second = 4000000;
+        mp_curl_controller_tick(&c, &o);
+        assert(c.target_requests == 16 && c.refill_floor == 16);
+        o.requests = o.profile.requests = o.profile.connections = 16;
+        o.paused = kind == 0;
+        o.seeking = kind == 1;
+        o.now_ns += 31 * SECOND;
+        o.ordered_bytes += MIB;
+        mp_curl_controller_tick(&c, &o);
+        if (kind == 2) {
+            assert(c.target_requests == 8 && c.refill_floor == 6);
+        } else {
+            o.seeking = o.paused = false;
+            o.now_ns += SECOND;
+            mp_curl_controller_decide(&c, &o);
+            int steps = 0;
+            assert(play_on_line(&c, &o, 4000000, 1e9, 12, &steps) == 8);
+            assert(c.refill_floor == 6);
+        }
+    }
+}
+
+static void a_single_lane_can_report_a_changed_line(void)
+{
+    struct mp_curl_observation o = observation(1);
+    o.buffer_seconds = 1;
+    o.max_requests = 4;
+    o.prefix_incomplete = true;
+    struct mp_curl_controller c = {0};
+    int steps = 0;
+    assert(play_on_line(&c, &o, 4000000, 1e9, 20, &steps) == 1);
+    assert(c.line_rate == 4000000);
+    steps = 0;
+    assert(play_on_line(&c, &o, 1e9, 1200000, 8, &steps) > 1);
+    assert(!c.line_rate && steps);
+}
+
+static void a_small_device_reuses_one_trial_batch(void)
+{
+    // At equal rates one fewer socket costs less. At 22 MB/s
+    // instead of 24, even the socket time for this batch increases.
+    for (int slow = 0; slow <= 1; slow++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(16);
+        o.max_requests = 16;
+        o.constrained = true;
+        o.free_raw_bytes = 4 * MIB - 256 * 1024;
+        o.profile.range_bytes = 64 * 1024;
+        o.capacity = 24000000;
+        o.ordered_ratio = 2.4;
+        o.buffer_seconds = 20;
+        o.cache_target_reached = o.explore = true;
+        mp_curl_controller_decide(&c, &o);
+        o.now_ns += 9 * SECOND;
+        mp_curl_controller_decide(&c, &o);
+        assert(c.experiment && c.candidate == 15);
+        assert(c.required_raw_bytes == c.batch_bytes && c.batch_bytes == 2 * MIB);
+        complete(&c, &o, 24000000);
+        complete(&c, &o, slow ? 22000000 : 24000000);
+        assert(complete(&c, &o, 24000000) == (slow ? 16 : 15));
+        assert(c.reason == (slow ? MP_CURL_REASON_REJECTED : MP_CURL_REASON_ACCEPTED));
+    }
+}
+
+static void a_secondary_stream_does_not_inherit_the_film_demand(void)
+{
+    struct mp_curl_startup_input in = {
+        .max_requests = 16, .demand_bps = 96000000, .independent = true,
+        .rtt_ms = 100, .receive_window_bytes = 128 * 1024, .secondary = true,
+    };
+    struct mp_curl_controller c = {0};
+    assert(mp_curl_controller_startup_requests(&c, &in) ==
+           mp_curl_controller_startup_requests(&c, &(struct mp_curl_startup_input){
+               .max_requests = 16, .rtt_ms = 100,
+           }));
+    in.secondary = false;
+    assert(mp_curl_controller_startup_requests(&c, &in) == 16);
+}
+
+static void a_safe_reserve_allows_a_cheaper_count_before_the_cache_is_full(void)
+{
+    for (int safe = 0; safe < 2; safe++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(8);
+        o.max_requests = 16;
+        o.buffer_seconds = safe ? 12 : 4;
+        o.explore = true;
+        o.capacity = o.received_per_second = 24000000;
+        o.ordered_ratio = 2.4;
+        mp_curl_controller_decide(&c, &o);
+        assert(c.experiment == safe);
+        if (safe)
+            assert(c.candidate == 7 && c.reason == MP_CURL_REASON_EXPLORE);
+    }
+}
+
+static void a_full_line_gets_its_connections_back(void)
+{
+    for (int from = 2; from <= 4; from += 2) {
+        struct mp_curl_observation o = observation(from);
+        o.max_requests = 16;
+        o.demand_bps = 20000000;
+        struct mp_curl_controller c = {0};
+        int steps = 0;
+        assert(play_on_line(&c, &o, 1250000, 1250000, 30, &steps) == from);
+        assert(steps >= 2 && !c.refill_floor);
+        // Asking again would bring nothing either.
+        steps = 0;
+        assert(play_on_line(&c, &o, 1250000, 1250000, 300, &steps) == from && !steps);
+        assert(play_on_line(&c, &o, 1400000, 1250000, 60, &steps) == from && !steps);
+        // Now each connection is slow and the line is not.
+        assert(play_on_line(&c, &o, 1e9, 1250000 / 2. / from, 30, &steps) > from);
+    }
+}
+
+static void a_line_that_suffers_from_more_connections_is_left_alone(void)
+{
+    struct mp_curl_observation o = observation(2);
+    o.max_requests = 4;
+    o.demand_bps = 48000000;
+    struct mp_curl_controller c = {0};
+    int steps = 0;
+    for (int n = 0; n < 120; n++)
+        play_on_line(&c, &o, o.requests > 2 ? 257000 : 485000, 1e9, 1, &steps);
+    assert(o.requests == 2 && steps == 2);
+}
+
+static void a_failed_refill_can_try_fewer_with_an_empty_cache(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(2);
+    o.demand_bps = 48000000;
+    o.buffer_seconds = 0;
+    o.building_reserve = true;
+    int steps = 0;
+    assert(play_on_line(&c, &o, 485000, 1e9, 1, &steps) == 4);
+    for (int n = 0; n < 9 && o.requests > 2; n++)
+        play_on_line(&c, &o, 257000, 1e9, 1, &steps);
+    assert(o.requests == 2);
+    o.now_ns += 2 * SECOND;
+    o.ordered_bytes += 970000;
+    o.capacity = o.received_per_second = 485000;
+    mp_curl_controller_decide(&c, &o);
+    assert(c.experiment && c.candidate == 1 && !c.refill_floor);
+}
+
+static void an_unproven_ceiling_can_be_the_problem(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(2);
+    o.max_requests = 2;
+    o.demand_bps = 48000000;
+    o.building_reserve = true;
+    o.buffer_seconds = 0;
+    o.capacity = o.received_per_second = 900000;
+    o.ordered_bytes = 2 * MIB;
+    mp_curl_controller_decide(&c, &o);
+    assert(c.experiment && c.candidate == 1);
+}
+
+static void a_downshift_can_continue_after_rejecting_the_larger_counts(void)
+{
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(2);
+    o.demand_bps = 48000000;
+    o.building_reserve = true;
+    o.buffer_seconds = 0;
+    o.capacity = o.received_per_second = 485000;
+    o.ordered_bytes = 2 * MIB;
+    c.counts[2].rejected_ns = c.counts[3].rejected_ns = o.now_ns;
+    mp_curl_controller_decide(&c, &o);
+    assert(c.experiment && c.candidate == 1);
+}
+
+static void a_refill_that_helps_is_kept(void)
+{
+    // Sixteen are not enough either, yet they deliver four times as much.
+    struct mp_curl_observation o = observation(4);
+    o.max_requests = 16;
+    o.demand_bps = 60000000;
+    struct mp_curl_controller c = {0};
+    int steps = 0;
+    assert(play_on_line(&c, &o, 1e9, 400000, 60, &steps) == 16);
+}
+
+static void a_refill_does_not_need_another_copy_of_the_old_batch(void)
+{
+    struct mp_curl_observation o = observation(8);
+    o.max_requests = 16;
+    o.demand_bps = 60000000;
+    o.received_per_second = 50000000 / 8;
+    o.buffer_seconds = 1;
+    o.profile.range_bytes = MIB;
+    // Eight half-sized pieces fit, eight old pieces would not.
+    o.free_raw_bytes = 4 * MIB;
+    struct mp_curl_controller c = {0};
+    mp_curl_controller_tick(&c, &o);
+    assert(c.target_requests == 16 && c.refill_floor == 16);
+}
+
 static void a_restored_count_can_refill_before_the_next_trial(void)
 {
     struct mp_curl_observation o = observation(8);
@@ -1015,9 +1364,23 @@ int main(void)
 {
     refill_does_not_wait_for_another_batch();
     widen_when_even_all_arrivals_cannot_feed_playback();
+    a_fixed_count_can_still_leave_a_slow_shared_connection();
+    a_shared_http2_refill_needs_another_connection();
     refill_uses_the_sustained_lane_rate();
     early_burst_cannot_undo_a_measured_refill();
     independent_lanes_need_a_reserve_before_a_trial();
+    a_downshift_can_continue_after_rejecting_the_larger_counts();
+    an_unproven_ceiling_can_be_the_problem();
+    a_failed_refill_can_try_fewer_with_an_empty_cache();
+    a_broken_refill_does_not_keep_an_unproven_floor();
+    a_single_lane_can_report_a_changed_line();
+    a_small_device_reuses_one_trial_batch();
+    a_secondary_stream_does_not_inherit_the_film_demand();
+    a_safe_reserve_allows_a_cheaper_count_before_the_cache_is_full();
+    a_full_line_gets_its_connections_back();
+    a_line_that_suffers_from_more_connections_is_left_alone();
+    a_refill_that_helps_is_kept();
+    a_refill_does_not_need_another_copy_of_the_old_batch();
     a_restored_count_can_refill_before_the_next_trial();
     a_short_reserve_needs_at_least_one_full_step();
     a_rising_reserve_is_not_yet_full();
@@ -1029,6 +1392,8 @@ int main(void)
     restart_covers_decoder_and_cache();
     only_recent_delivery_earns_a_larger_piece();
     seek_starts_all_lanes_at_the_probe();
+    a_distant_gap_gets_a_bounded_restart_reserve();
+    an_empty_cache_keeps_the_serving_connections();
     startup_uses_the_recurring_wait_and_window();
     startup_prefers_a_healthy_single_request();
     overlap_short_requests_after_a_fast_multiplexed_prefix();

@@ -67,6 +67,8 @@ void mp_curl_set_playback_state(struct mpv_global *global,
                                 const struct mp_curl_playback_state *state);
 // Whether any curl stream is open, i.e. whether playback state is wanted.
 bool mp_curl_has_streams(struct mpv_global *global);
+// Seconds of media to keep behind the first picture after a distant TCP gap.
+double mp_curl_restart_guard(struct mpv_global *global);
 
 #define MP_CURL_MAX_LANES 16
 

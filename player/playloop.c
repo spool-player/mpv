@@ -307,6 +307,10 @@ void reset_playback_state(struct MPContext *mpctx)
             sub_set_play_dir(t->d_sub, mpctx->play_dir);
     }
 
+    if (mpctx->curl_restart_deadline && mpctx->demuxer)
+        demux_set_cache_wakeup(mpctx->demuxer, 0);
+    mpctx->curl_restart_deadline = 0;
+
     // May need unpause first
     if (mpctx->paused_for_cache) {
         if (mpctx->demuxer)
@@ -1319,6 +1323,35 @@ static void handle_playback_restart(struct MPContext *mpctx)
     }
 
     handle_update_cache(mpctx);
+
+#if HAVE_LIBCURL
+    // A ready video frame can be the last playable packet. On a path
+    // with a recent gap, let a short reserve arrive before starting
+    // either output. This is still startup, never a reported rebuffer.
+    double guard = mpctx->restart_complete ? 0 : mp_curl_restart_guard(mpctx->global);
+    if (guard > 0 && mpctx->video_status == STATUS_READY && !mpctx->restart_complete &&
+        !mpctx->paused && !mpctx->seek.type && mpctx->play_dir > 0 &&
+        opts->cache_pause && !opts->cache_pause_initial && mpctx->demuxer)
+    {
+        struct demux_reader_state state;
+        demux_get_reader_state(mpctx->demuxer, &state);
+        double now = mp_time_sec();
+        if (!mpctx->curl_restart_deadline)
+            mpctx->curl_restart_deadline = now + guard;
+        double left = mpctx->curl_restart_deadline - now;
+        double target = guard * opts->playback_speed;
+        if (left > 0 && !state.idle && !state.eof && state.ts_info.duration < target) {
+            demux_set_cache_wakeup(mpctx->demuxer, target);
+            mp_set_timeout(mpctx, left);
+            return;
+        }
+    }
+    if (mpctx->curl_restart_deadline) {
+        if (mpctx->demuxer && !mpctx->paused_for_cache)
+            demux_set_cache_wakeup(mpctx->demuxer, 0);
+        mpctx->curl_restart_deadline = 0;
+    }
+#endif
 
     if (mpctx->video_status == STATUS_READY) {
         mpctx->video_status = STATUS_PLAYING;

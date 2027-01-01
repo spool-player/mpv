@@ -94,6 +94,11 @@ struct mp_curl_controller {
     int refill_floor;
     int64_t lane_second;
     double lane_rate[10];
+    // The count and rate before the last refills, until they are judged.
+    int step_from, step_floor, step_samples, line_requests;
+    int64_t step_ns, step_second;
+    double step_rate, step_sum;
+    double line_rate; // more requests did not raise this; 0: unknown
     int preferred;
     double preferred_demand;
     bool buffer_seen, experiment, consuming, recovery_adoption, trial_clock, baseline_comparable;
@@ -106,19 +111,21 @@ struct mp_curl_observation {
     double received_per_second; // all lanes, including out-of-order bodies
     double hol_ratio, worker_cpu, network_wait_ratio, storage_ratio;
     double phase_seconds, prefix_lag_seconds, rtt_ms, ttfb_ms;
-    bool slow_origin, reader_starved;
+    bool slow_origin, reader_starved, building_reserve;
     bool worker_cpu_available, network_wait_available;
     bool foreign, blocked, paused, explore, seeking, eof, retrying, overlap;
     bool memory_pressure, underrun, buffer_valid, cache_target_reached;
     bool reorder_growing, playable_progress, prefix_incomplete, consumer_wanted;
     bool consumer_progress, phase_short, constrained, resources_valid;
     uint64_t ordered_bytes, next_offset, phase_start, phase_bytes;
-    uint64_t range_limit, free_raw_bytes, batch_cap;
+    uint64_t range_limit, free_raw_bytes, queued_raw_bytes, batch_cap;
     int free_descriptors;
     struct mp_curl_profile profile;
 };
 struct mp_curl_startup_input {
     int max_requests;
+    int previous_requests;
+    bool independent, secondary;
     int fixed_requests;
     double demand_bps;
     double rtt_ms;
@@ -148,6 +155,7 @@ struct mp_curl_flight {
 };
 void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint64_t bytes);
 uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64_t rtt);
+int mp_curl_restart_guard_ms(int64_t rtt_us, int64_t before, int64_t after);
 uint64_t mp_curl_restart_bytes(double rate, double wait, double fps,
                                uint64_t decoder, uint64_t room);
 uint64_t mp_curl_restart_piece(uint64_t limit, uint64_t left, uint64_t flight, uint64_t sum);

@@ -2818,6 +2818,13 @@ static bool thread_work(struct demux_internal *in)
         d->opts = in->d_thread->opts = d->opts_cache->opts;
         in->promote = NULL;
         update_opts(d);
+        // Both a prepared switch and an ordinary playlist prefetch
+        // reuse the open stream. Only its demux thread may control it.
+        if (in->d_thread->stream) {
+            mp_mutex_unlock(&in->lock);
+            stream_control(in->d_thread->stream, STREAM_CTRL_PROMOTE, NULL);
+            mp_mutex_lock(&in->lock);
+        }
     }
     struct demux_opts *opts = in->d_user->opts;
     size_t old_max_bytes = opts->max_bytes;

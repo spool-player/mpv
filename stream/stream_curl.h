@@ -74,6 +74,7 @@ double mp_curl_restart_guard(struct mpv_global *global);
 struct mp_curl_ordered {
     int64_t stream_id;
     uint64_t bytes;
+    uint64_t reordered;
     double bitrate;
     bool nearby;
 };

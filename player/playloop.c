@@ -850,7 +850,7 @@ static double starfish_wait_target(struct MPContext *mpctx, double now, double r
     struct starfish_delivery *d = &mpctx->starfish_delivery;
     if (!d->count || now - d->samples[d->count - 1].time >= 0.2) {
         int64_t stream = 0;
-        uint64_t bytes = 0;
+        uint64_t bytes = 0, reordered = 0;
         double bitrate = 0;
 #if HAVE_LIBCURL
         struct mp_curl_ordered ordered = mp_curl_get_ordered(mpctx->global);
@@ -858,8 +858,9 @@ static double starfish_wait_target(struct MPContext *mpctx, double now, double r
         bytes = ordered.bytes;
         bitrate = ordered.bitrate;
         d->nearby = ordered.nearby;
+        reordered = ordered.reordered;
 #endif
-        starfish_sample(d, now, reserve, stream, bytes, bitrate);
+        starfish_sample(d, now, reserve, stream, bytes, reordered, bitrate);
     }
     return starfish_wait_seconds(d, mpctx->opts->cache_pause_wait, mpctx->opts->playback_speed,
                                  mpctx->starfish_preroll);
@@ -931,8 +932,11 @@ static void handle_update_cache(struct MPContext *mpctx)
             if (mpctx->starfish_preroll_wait || reserve < target)
                 target = starfish_wait_target(mpctx, now, reserve);
             if (reserve >= target || s.idle || s.eof || s.ts_info.end == MP_NOPTS_VALUE) {
-                MP_INFO(mpctx, "Starfish preroll release target=%.3f reserve=%.3f rate=%.2f\n",
-                        pts, reserve, mpctx->starfish_delivery.count ? mpctx->starfish_delivery.rate : -1);
+                struct starfish_delivery *d = &mpctx->starfish_delivery;
+                MP_INFO(mpctx, "Starfish preroll release target=%.3f reserve=%.3f rate=%.2f "
+                        "received=%.2f reordered=%.3f needed=%.3f\n",
+                        pts, reserve, d->count ? d->rate : -1, d->count ? d->received_rate : -1,
+                        d->count ? d->reordered : -1, target);
                 mpctx->starfish_cache_pts = pts;
                 // The AO may still be opening. Check its type at audio start.
                 mpctx->starfish_trimmed_start = true;

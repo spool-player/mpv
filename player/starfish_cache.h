@@ -34,17 +34,18 @@ static inline double starfish_audio_prime_pts(double target, double delay, doubl
 struct starfish_delivery {
     struct {
         double time, reserve;
-        uint64_t bytes;
+        uint64_t bytes, reordered;
     } samples[8];
     int count;
     int64_t stream;
-    double rate;
+    double rate, received_rate;
     bool nearby;
+    double reordered; // seconds behind a gap, never playable reserve
 };
 
 static inline void starfish_sample(struct starfish_delivery *d, double now,
                                    double reserve, int64_t stream, uint64_t bytes,
-                                   double bitrate)
+                                   uint64_t reordered, double bitrate)
 {
     if (d->stream != stream) {
         d->count = 0;
@@ -63,12 +64,19 @@ static inline void starfish_sample(struct starfish_delivery *d, double now,
     int i = d->count++;
     d->samples[i].time = now;
     d->samples[i].bytes = bytes;
+    d->samples[i].reordered = reordered;
     d->samples[i].reserve = reserve;
     double elapsed = now - d->samples[0].time;
     double gained = bitrate > 0 && bytes >= d->samples[0].bytes
         ? (bytes - d->samples[0].bytes) * 8.0 / bitrate
         : reserve - d->samples[0].reserve;
     d->rate = elapsed >= 0.5 && gained >= 0 ? gained / elapsed : -1;
+    d->reordered = bitrate > 0 ? reordered * 8.0 / bitrate : 0;
+    // A gap closing transfers bytes from reordered to ordered. Count
+    // only the net gain across both when estimating incoming traffic.
+    double change = (double)reordered - d->samples[0].reordered;
+    d->received_rate = d->rate >= 0 && bitrate > 0
+        ? (gained + change * 8 / bitrate) / elapsed : -1;
 }
 
 // Bank a slow line's shortfall over ten seconds. Once ordered delivery
@@ -91,6 +99,17 @@ static inline double starfish_wait_seconds(const struct starfish_delivery *d,
 {
     if (opening && d->nearby && d->rate < 0 && minimum > 0.5 * speed)
         return 0.5 * speed;
+    // A late piece can release a whole second in one burst. If another
+    // second is still stuck behind the front, bank two playable seconds
+    // unless the last window delivered both playback and a second spare.
+    if (opening && !d->nearby && minimum > 0 && d->reordered >= speed &&
+        (d->rate < 2 * speed || d->received_rate < 1.2 * speed)) {
+        // A growing queue also makes the ordered deficit look too large.
+        // Allow for that only while the front is still making progress.
+        double rate = d->rate > 0 && d->received_rate > d->rate ? d->received_rate : d->rate;
+        double target = starfish_refill(minimum, speed, rate);
+        return target > 2 * speed ? target : 2 * speed;
+    }
     return starfish_refill(minimum, speed, d->rate);
 }
 

@@ -2240,6 +2240,53 @@ class CurlTransport(unittest.TestCase):
             player.play(origin.url)
             self.assertEqual(origin.requests[1], (256 << 10, 512 << 10))
 
+    def test_a_subtitle_leaves_the_film_measured(self):
+        # A late piece is rescued by what the film's own lanes deliver, not by
+        # the rate of a subtitle that came beside it.
+        with Origin(size=48 << 20, latency=.02, per_lane=1 << 20, wav=HEAVY_WAV) as origin, \
+                Origin(size=1 << 20, latency=.02, per_lane=16 << 10) as subtitle, \
+                contextlib.closing(Player(LIBRARY, **{"ao-null-untimed": "no"})) as player:
+            subtitle.payload = b"".join(b"%d\n00:00:%02d,000 --> 00:00:%02d,500\n%s\n\n" % (n + 1, n, n, b"line " * 20)
+                                        for n in range(50))
+            player.configure(1, max_requests=4, fixed_requests=4, delivery_bitrate=8000000.)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 5
+            while True:
+                metrics = player.get("curl-transport-metrics")
+                before = [lane["capacity-bytes-per-second"] for lane in metrics["lane-samples"] if lane["samples"]]
+                if len(before) >= 3:
+                    break
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+            player.command_async(1, "sub-add", subtitle.url)
+            self.assertEqual(player.reply(1)[0], 0)
+            after = player.get("curl-transport-metrics")
+            self.assertTrue(subtitle.requests)
+            self.assertEqual(after["stream-id"], metrics["stream-id"])
+            rates = [lane["capacity-bytes-per-second"] for lane in after["lane-samples"] if lane["samples"]]
+            self.assertGreaterEqual(len(rates), 3, rates)
+            self.assertGreater(min(rates), 128 << 10, rates)
+            # The next film takes over.
+            player.configure(2, max_requests=4, delivery_bitrate=8000000.)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 3
+            while player.get("curl-transport-metrics")["stream-id"] <= after["stream-id"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+
+    def test_a_larger_second_stream_is_the_measured_one(self):
+        with Origin(size=4 << 20, latency=.02, per_lane=32 << 10) as sound, \
+                Origin(size=24 << 20, latency=.02, per_lane=2 << 20) as film, \
+                contextlib.closing(Player(LIBRARY, **{"ao-null-untimed": "no"})) as player:
+            player.command("loadfile", sound.url)
+            player.wait_for_connection()
+            first = player.get("curl-transport-metrics")["stream-id"]
+            player.command_async(1, "audio-add", film.url, "select")
+            deadline = time.monotonic() + 10
+            while player.get("curl-transport-metrics")["stream-id"] == first:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+
     def test_only_a_recent_winner_for_this_demand_can_seed_the_count(self):
         day = 86400000
         for age, demand, winner, use in [(6, 2000000, 1, True), (8, 2000000, 1, False),

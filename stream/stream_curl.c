@@ -1685,6 +1685,35 @@ static size_t initial_range_size(const struct priv *p, int requests)
     return MPMIN(p->opts->max_request_size, MPMAX(64 << 10, p->buffer_size / requests));
 }
 
+// Speed is measured on the stream that brings the film. A subtitle opened
+// beside it must not take its place, but the segments after a playlist and a
+// video after its audio do, as soon as they have brought far more.
+static void choose_measured_stream(struct curl_ctx *ctx)
+{
+    struct priv *current = NULL, *best = NULL;
+    for (struct priv *p = ctx->streams; p; p = p->metric_next) {
+        // The film before this one may still be closing.
+        if (ctx->epoch && p->epoch != ctx->epoch)
+            continue;
+        if (p->stream_id == ctx->stream_id)
+            current = p;
+        if (!best || p->total_ordered > best->total_ordered)
+            best = p;
+    }
+    if (!best || best == current ||
+        (current && best->total_ordered / 2 <= current->total_ordered))
+        return;
+    ctx->stream_id = best->stream_id;
+    ctx->selected_requests = best->selected_requests;
+    // Seed only the summary; learned concurrency points require real data.
+    ctx->capacity = 0;
+    ctx->capacity_samples = 0;
+    ctx->ttfb_ms = best->ttfb_ms;
+    memset(ctx->concurrency, 0, sizeof(ctx->concurrency));
+    memset(ctx->lane_capacity, 0, sizeof(ctx->lane_capacity));
+    memset(ctx->lane_samples, 0, sizeof(ctx->lane_samples));
+}
+
 static void add_stream(void *arg)
 {
     struct priv *p = arg;
@@ -1761,15 +1790,7 @@ static void add_stream(void *arg)
         pre->awaited = true;
     curl_multi_setopt(ctx->multi, CURLMOPT_MAX_HOST_CONNECTIONS,
                       pre ? 1L : MAX_HOST_CONNECTIONS);
-    ctx->stream_id = p->stream_id;
-    ctx->selected_requests = p->selected_requests;
-    // Seed only the summary; learned concurrency points require real data.
-    ctx->capacity = 0;
-    ctx->capacity_samples = 0;
-    ctx->ttfb_ms = p->ttfb_ms;
-    memset(ctx->concurrency, 0, sizeof(ctx->concurrency));
-    memset(ctx->lane_capacity, 0, sizeof(ctx->lane_capacity));
-    memset(ctx->lane_samples, 0, sizeof(ctx->lane_samples));
+    choose_measured_stream(ctx);
     MP_TRACE(p, "starting curl request at %" PRIu64 "\n", p->request_start);
     start_request(p);
 }
@@ -1809,6 +1830,7 @@ static void remove_stream(void *arg)
         *link = p->metric_next;
         atomic_fetch_sub_explicit(&ctx->active_streams, 1, memory_order_relaxed);
         p->metric_linked = false;
+        choose_measured_stream(ctx);
         mp_mutex_lock(&p->mtx);
         ctx->delivered_bytes += p->delivered_bytes;
         ctx->coalesced_wakeups += p->coalesced_wakeups;
@@ -2736,6 +2758,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
             }
         }
         retire_trial_pool(ctx);
+        choose_measured_stream(ctx);
         close_idle_connections(ctx, service_now);
         ctx->dispatch_ns += mp_time_ns() - dispatch_start;
         // Wait until libcurl's own next deadline (at most 250 ms). A wait

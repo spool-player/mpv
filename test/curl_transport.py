@@ -1686,6 +1686,64 @@ class CurlTransport(unittest.TestCase):
             self.assertLessEqual(new, 30)
             self.assertLessEqual(waste, 6 << 20)
 
+    def film_with_its_index_at_the_end(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg is required for the film")
+        with tempfile.TemporaryDirectory() as directory:
+            # Sound makes up the size. Without a picture mpv would seek, and
+            # read the index, when it selects the track.
+            film = pathlib.Path(directory) / "film.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1",
+                            "-f", "lavfi", "-i", "testsrc=size=160x90:rate=10:duration=100",
+                            "-f", "lavfi", "-i", "sine=sample_rate=192000:duration=100", "-c:v", "mpeg4",
+                            "-threads", "1", "-g", "10", "-ac", "2", "-c:a", "pcm_s16le", str(film)],
+                           check=True, timeout=60)
+            return film.read_bytes()
+
+    def jump_through(self, origin, jumps, pause):
+        # As on the television. No jump finds its place in the cache.
+        options = {"vid": "1", "vo": "null", "ao-null-untimed": "no", "curl-http-mode": "http1",
+                   "demuxer-max-bytes": "12MiB", "demuxer-max-back-bytes": "0",
+                   "curl-max-request-size": "1MiB", "curl-buffer-size": "4MiB",
+                   "curl-parallel-requests": "8"}
+        with contextlib.closing(Player(LIBRARY, **options)) as player:
+            player.configure(1, max_requests=8, delivery_bitrate=6144000)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 8
+            while (player.get("time-pos") or 0) < 1:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+            before, opened, active = len(origin.requests), origin.connections, 0
+
+            def at_the_place():
+                # The first jump read the index, and only then went there.
+                starts = [start for start, _ in origin.requests[before:]]
+                index = next((n for n, start in enumerate(starts) if start > len(origin.payload) * .98), None)
+                return index is not None and len(starts) > index + 1
+
+            for n in range(1, jumps + 1):
+                player.command("seek", 30 + 6 * n, "absolute+exact")
+                until = time.monotonic() + pause
+                while time.monotonic() < until:
+                    if at_the_place():
+                        active = max(active, player.get("curl-transport-metrics")["active-requests"])
+                    time.sleep(.005)
+            self.assertTrue(at_the_place())
+            return active, origin.connections - opened
+
+    def test_one_jump_uses_all_connections_after_reading_the_index(self):
+        # The line is slow enough that the jump comes before the reserve is full.
+        with Origin(size=4, latency=.05, per_lane=256 << 10, etag='"v1"') as origin:
+            origin.payload = self.film_with_its_index_at_the_end()
+            active, _ = self.jump_through(origin, 1, .7)
+            self.assertGreater(active, 4)
+
+    def test_ten_quick_jumps_in_such_a_film_save_connections(self):
+        with Origin(size=4, latency=.05, per_lane=1 << 20, etag='"v1"') as origin:
+            origin.payload = self.film_with_its_index_at_the_end()
+            _, opened = self.jump_through(origin, 10, .5)
+            self.assertLessEqual(opened, 24)
+
     def test_missing_seek_tail_gets_the_next_free_lane(self):
         # After the probe the first three ranges are 64 KiB each. Hold
         # the last 16 KiB of the third while the earlier lanes finish.

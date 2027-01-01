@@ -520,6 +520,9 @@ struct priv {
     bool seek_pending, restart_rescued;
     uint64_t seek_reader_start, restart_end, decoder_bytes;
     int64_t restart_generation, last_jump_ns;
+    uint64_t jump; // counted by the reader
+    uint64_t last_jump;
+    bool scrubbing;
     uint64_t scrub_end;
     bool keep_warm;
     int evidence_http;
@@ -1010,6 +1013,7 @@ static bool downgrade_http(struct priv *p, struct curl_handle_ref *ref, CURLcode
 struct seek_request {
     struct priv *p;
     int64_t pos;
+    uint64_t jump;
 };
 
 static bool init_primary(struct priv *p);
@@ -1955,10 +1959,15 @@ static void seek_stream(void *arg)
         plan_restart(p);
         // A second jump before the reserve fills is usually one of
         // several. Preserve the learned count for when the viewer stops.
-        if (p->last_jump_ns && p->startup_ns - p->last_jump_ns < MP_TIME_S_TO_NS(2) &&
-            p->building_reserve && !p->opts->fixed_requests)
+        // The first jump also reads an index at the end of the film.
+        if (seek->jump != p->last_jump) {
+            p->scrubbing = p->last_jump_ns && p->startup_ns - p->last_jump_ns < MP_TIME_S_TO_NS(2) &&
+                p->building_reserve && !p->opts->fixed_requests;
+            p->last_jump = seek->jump;
+            p->last_jump_ns = p->startup_ns;
+        }
+        if (p->scrubbing)
             p->scrub_end = p->restart_end;
-        p->last_jump_ns = p->startup_ns;
     }
     int best = mp_curl_controller_best(&p->controller, p->lane_limit);
     p->selected_requests = p->long_request ? 1
@@ -7136,7 +7145,7 @@ static int curl_seek(struct stream *s, int64_t pos)
     struct priv *p = s->priv;
     if (pos < 0)
         return 0;
-    struct seek_request seek = {p, pos};
+    struct seek_request seek = {p, pos, p->jump};
     s->read_error = 0;
     mp_dispatch_run(p->ctx->dispatch, seek_stream, &seek);
     return 1;
@@ -7174,6 +7183,9 @@ static int curl_control(struct stream *s, int cmd, void *arg)
 {
     struct priv *p = s->priv;
     switch (cmd) {
+    case STREAM_CTRL_JUMP:
+        p->jump++;
+        return STREAM_OK;
     case STREAM_CTRL_PROMOTE:
         mp_dispatch_run(p->ctx->dispatch, promote_stream, p);
         return STREAM_OK;

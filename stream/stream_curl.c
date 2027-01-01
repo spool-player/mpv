@@ -642,6 +642,7 @@ struct priv {
     double least_ttfb_ms, least_ttfb_before_ms; // on `path`, in 64 answers each
     double body_rate; // bytes/s after the first byte
     uint64_t range_grant;
+    bool heavy_path; // distant, and the film needs much at once, with a loan or without
     bool nearby;
     int64_t retry_pair_ns;
     double single_rate;
@@ -1243,7 +1244,7 @@ static void follow_path(struct priv *p, const struct curl_socket_info *socket)
         p->least_ttfb_ms = p->least_ttfb_before_ms = p->answers = 0;
         p->body_rate = 0;
         p->range_grant = 0;
-        p->nearby = false;
+        p->heavy_path = p->nearby = false;
         p->retry_pair_ns = 0;
     }
     p->path = socket->path;
@@ -2250,7 +2251,7 @@ static void seek_stream(void *arg)
     p->urgency = 1;
     p->generation++;
     int64_t now = mp_time_ns();
-    p->hold_front = ahead && p->range_grant && warm_requests(p);
+    p->hold_front = ahead && p->heavy_path && warm_requests(p);
     if (p->hold_front && p->content_size - p->request_start > 1 << 20 && !connection_idle(p, now)) {
         // Every open connection still has an old reply to finish.
         p->primary_end = p->request_start + (256 << 10);
@@ -5496,9 +5497,10 @@ static void size_ranges(struct priv *p)
     double demand = MPMAX(ctx->media_bitrate, ctx->declared_bitrate) / 8.0;
     // A seek briefly has neither a socket nor a new reply. Keep the
     // previous loan until we know the path of the new connection.
-    if (p->range_grant && (p->seek_pending || ctx->playback_state.seeking) && path_rtt_ms <= 0)
+    if (p->heavy_path && (p->seek_pending || ctx->playback_state.seeking) && path_rtt_ms <= 0)
         return;
     p->range_grant = 0;
+    p->heavy_path = false;
     if (p->nearby) {
         p->segment_size = mp_curl_range_for_count(1 << 20, 0, lanes, budget, p->opts->max_request_size);
         p->segment_lanes = lanes;
@@ -5511,6 +5513,7 @@ static void size_ranges(struct priv *p)
         uint64_t extra = b->desired_extra > b->sockets ? b->desired_extra - b->sockets : 0;
         struct mp_curl_range_plan plan = mp_curl_playback_range(
             demand, path_rtt_ms / 1000, lanes, p->opts->max_request_size, b->baseline / 2 + extra);
+        p->heavy_path = plan.batch;
         if (plan.batch && (!p->cache_full || state->seeking || p->seek_pending) &&
             (!state->eof || state->seeking || p->seek_pending) &&
             !ctx->background_network && !ctx->configured.app_hidden &&
@@ -6105,7 +6108,7 @@ static void resume_network(struct curl_ctx *ctx, int64_t now)
         p->least_ttfb_ms = p->least_ttfb_before_ms = p->ttfb_ms = 0;
         p->connect_rtt_ms = p->body_rate = 0;
         p->range_grant = 0;
-        p->nearby = false;
+        p->heavy_path = p->nearby = false;
         p->retry_pair_ns = 0;
         p->primary_response_ns = 0;
         p->startup_ns = now;
@@ -6822,13 +6825,16 @@ static void split_range(struct priv *p, struct range_desc *range, uint64_t bytes
 {
     uint64_t size = range->end - range->start;
     struct mp_curl_range piece = {0}, rest = {0};
-    if (bytes >= size || p->range_count == p->num_ranges || !mp_curl_range_init(&piece, bytes))
+    if (bytes >= size || !mp_curl_range_init(&piece, bytes))
         return;
-    if (!mp_curl_range_init(&rest, size - bytes)) {
-        mp_curl_range_release(&piece, bytes);
+    bool split = mp_curl_range_init(&rest, size - bytes);
+    mp_mutex_lock(&p->mtx);
+    if (!split || p->range_count == p->num_ranges) {
+        mp_mutex_unlock(&p->mtx);
+        mp_curl_range_release(&piece, piece.size);
+        mp_curl_range_release(&rest, rest.size);
         return;
     }
-    mp_mutex_lock(&p->mtx);
     release_range(p, &p->ranges[(p->range_head + p->range_count) % p->num_ranges]);
     int at = (range - p->ranges + p->num_ranges - p->range_head) % p->num_ranges;
     for (int n = p->range_count++; n > at; n--) {
@@ -6852,11 +6858,13 @@ static void split_range(struct priv *p, struct range_desc *range, uint64_t bytes
 static struct range_desc *held_range(struct priv *p, int64_t now, bool *holding)
 {
     struct range_desc *range = NULL;
+    mp_mutex_lock(&p->mtx);
     for (int n = 0; n < p->range_count && !range; n++) {
         struct range_desc *next = &p->ranges[(p->range_head + n) % p->num_ranges];
         if (next->held_ns && !next->request)
             range = next;
     }
+    mp_mutex_unlock(&p->mtx);
     *holding = range;
     if (!range || !hold_ends(p, range->held_ns, now))
         return NULL;
@@ -6900,7 +6908,7 @@ static void fill_dynamic(struct priv *p)
     for (int n = 0; n < p->num_requests; n++) {
         struct dynamic_request *request = &p->requests[n];
         if (request->ref.pool && !request->range &&
-            !(p->range_grant && retain_warm_request(request)))
+            !(p->heavy_path && retain_warm_request(request)))
             cut_transfer(&request->ref);
     }
     mp_mutex_lock(&p->mtx);
@@ -7399,6 +7407,7 @@ static void warm_opening(struct priv *p)
     struct mp_curl_range_plan plan = mp_curl_playback_range(demand / 8, rtt / 1000, count,
                                                             p->opts->max_request_size, 0);
     p->range_grant = 8 * plan.batch;
+    p->heavy_path = plan.batch;
     // So far away and at this rate automatic would leave HTTP/2 with the first
     // answer. Open these connections where the film will look for them.
     if (count > 1 && !p->http_mode && !p->auto_h3_active && !strncmp(p->url, "https://", 8)) {
@@ -7463,7 +7472,7 @@ static bool retain_warm_request(struct dynamic_request *request)
     struct priv *p = request->ref.p;
     // Skips can follow each other before the first replies are there. What is
     // on its way then has used a distant connection, and can do so again.
-    bool asked = p->range_grant && request->range && !request->ref.first_byte_ns;
+    bool asked = p->heavy_path && request->range && !request->ref.first_byte_ns;
     if (!request->ref.pool || !(request->response_ok || asked) || request->ref.blocked || p->ctx->playback_paused ||
         !spare_connections(p) || warm_requests(p) >= p->selected_requests - 1)
         return false;

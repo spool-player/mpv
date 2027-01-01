@@ -4377,6 +4377,28 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(result["metrics"]["selected-requests"], 2)
             self.assertEqual(len(entry.tokens), 1)
 
+    def test_connect_failure_does_not_spend_a_redirect(self):
+        with Origin(size=4096) as entry, \
+                Origin(size=2 << 20, etag='"film"', pause=(128 << 10, 5)) as media, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                    "curl-fixed-requests": 1, "curl-http-mode": "http1"})) as player:
+            entry.redirects["/fixture.wav"] = media.url + "?token"
+
+            def outage(current):
+                # Lose the opening GET and refuse the next connection before
+                # the server has seen a second request for the link.
+                self.assertTrue(media.pause_started.wait(3))
+                with media.offline():
+                    media.pause = None
+                    deadline = time.monotonic() + 4
+                    while current.get("curl-transport-metrics")["retry-attempts"] < 2:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+
+            player.play(entry.url, loaded=outage, timeout=10)
+            self.assertGreater(len(media.requests), 3)
+            self.assertEqual(len(entry.tokens), 1)
+
     def test_single_use_redirect_goes_back_for_each_range(self):
         for count in (1, 4):
             with self.subTest(count=count), Origin(size=4096) as entry, \

@@ -6878,9 +6878,12 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
         p->cancelled_peer = false;
     // A busy peer can refuse just the extra connection. Only a request
     // alone can show that the redirect was spent on the opening GET.
+    // A lookup or connection can time out before we send any request.
+    long sent = 0;
+    if (!status && *attempts && is_recoverable_error(code))
+        curl_easy_getinfo(curl, CURLINFO_REQUEST_SIZE, &sent);
     if (p->plain_target && p->probed && !p->refreshing && !p->target_reused &&
-        !overlap && !extra && !p->learning_active &&
-        (expired_link(status) || (!status && is_recoverable_error(code) && *attempts)))
+        !overlap && !extra && !p->learning_active && (expired_link(status) || sent > 0))
     {
         p->single_use = true;
         if (range)

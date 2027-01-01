@@ -2220,6 +2220,7 @@ class CurlTransport(unittest.TestCase):
             self.assertGreaterEqual(len(gaps), 2)
             self.assertGreater(gaps[-1]["oldest-gap-seconds"], gaps[0]["oldest-gap-seconds"])
             self.assertGreater(gaps[-1]["reorder-wait-seconds"], gaps[0]["reorder-wait-seconds"])
+            known = set()
             for sample in gaps:
                 self.assertGreaterEqual(
                     sample["retained-bytes"], sample["readable-bytes"] + sample["reorder-bytes"],
@@ -2230,7 +2231,13 @@ class CurlTransport(unittest.TestCase):
                                      sample["active-requests"])
                 for row in sample["connections"]:
                     self.assertGreater(row["connection-id"], 0)
-                    self.assertEqual(row["http-version"], 11)
+                    # A new socket can be sampled before its first reply.
+                    if row["http-version-available"]:
+                        self.assertEqual(row["http-version"], 11)
+                        known.add(row["connection-id"])
+                    else:
+                        self.assertNotIn(row["connection-id"], known)
+                        self.assertEqual(row["idle-reason"], 1)  # MP_CURL_AWAITING_HEADERS
                     if SOCKET_PROBES:
                         self.assertGreater(row["socket-generation"], 0)
                         self.assertEqual(row["transport"], 1)

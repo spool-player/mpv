@@ -248,9 +248,18 @@ if get_option('libmpv')
                 endif
                 transport_env.prepend('LD_PRELOAD', asan, separator: ':')
             endif
-            test('curl-transport', python,
-                 args: [files('curl_transport.py'), '--libmpv', mpvlib.full_path()],
-                 depends: mpvlib, env: transport_env, suite: 'libmpv', timeout: 1200)
+            # Twenty minutes of playback, mostly waiting. Each part has its
+            # own servers and takes up to 90 s on a desktop.
+            transport_parts = ['alone']
+            foreach n : range(1, 17)
+                transport_parts += '@0@/16'.format(n)
+            endforeach
+            foreach part : transport_parts
+                test('curl-transport-' + part.replace('/', '-of-'), python,
+                     args: [files('curl_transport.py'), '--libmpv', mpvlib.full_path(), '--part', part],
+                     depends: mpvlib, env: transport_env, suite: 'libmpv', timeout: 400,
+                     is_parallel: part != 'alone')
+            endforeach
             test('byte-profile', python,
                  args: [files('byte_profile.py'), '--libmpv', mpvlib.full_path()],
                  depends: mpvlib, env: transport_env, suite: 'libmpv', timeout: 120)

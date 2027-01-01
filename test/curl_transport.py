@@ -265,7 +265,7 @@ class Player:
             "configure",
         )
 
-    def play(self, url, loaded=None, timeout=90, file_options="", progress=None):
+    def play(self, url, loaded=None, timeout=90, file_options="", progress=None, until=None):
         if self.initial_requests or self.delivery_bitrate:
             current = self.get("curl-transport-metrics") or {}
             epoch = current.get("playback-epoch", 0) + 1
@@ -298,6 +298,8 @@ class Player:
                 was_loaded = True
                 if loaded:
                     loaded(self)
+            if until and metrics and until(metrics):
+                return {"metrics": metrics}
             position = self.get("time-pos")
             if position is not None:
                 positions.append((time.monotonic(), position))
@@ -3858,7 +3860,7 @@ class CurlTransport(unittest.TestCase):
         # Configure installs one playback's facts under a newer epoch; stale
         # or malformed controls change nothing. Background host traffic makes
         # capacity evidence invalid while it lasts.
-        with Origin(size=8 << 20, latency=0.02, per_lane=256 << 10) as origin:
+        with Origin(size=3 << 20, latency=0.02, per_lane=256 << 10) as origin:
             player = Player(LIBRARY, **{"ao-null-untimed": "no", "initial_requests": "4"})
             checks = {}
 
@@ -5135,8 +5137,12 @@ class CurlTransport(unittest.TestCase):
                 player = Player(LIBRARY, **{"ao-null-untimed": "no",
                                            "initial_requests": "4",
                                            "delivery_bitrate": "1536000"})
+                def decided(metrics, player=player):
+                    return metrics["selected-requests"] < 4 and \
+                        "trial" in (player.get("curl-link-readings") or {})
+
                 try:
-                    result = player.play(origin.url,
+                    result = player.play(origin.url, until=decided,
                         loaded=lambda current: current.configure(2, delivery_bitrate=1536000.0))
                     trial = player.get("curl-link-readings")["trial"]
                 finally:
@@ -5153,6 +5159,68 @@ class CurlTransport(unittest.TestCase):
         self.assertNotEqual(trial["connections"], trial["trial-connections"])
         for when in ("before", "during", "after"):
             self.assertGreater(trial[f"bytes-per-second-{when}"], 128 << 10)
+
+
+# Seconds of the longer tests, measured on a desktop with eight parts side by
+# side. They only balance the parts of --part.
+SECONDS = {
+    "negative_scaling_downshifts_even_below_demand": 48,
+    "cached_bursts_still_learn_and_downshift": 45,
+    "a_long_outage_does_not_end_a_single_request": 41,
+    "an_episode_prepared_long_before_takes_its_settings": 39,
+    "adapts_per_lane_limit_and_reverts_serialization": 37,
+    "cache_pause_bounds_busy_server_with_media_in_hand": 37,
+    "rejected_downshift_does_not_repeat_below_demand": 32,
+    "sound_alone_still_needs_the_whole_film_file": 31,
+    "used_up_traffic_ends_the_film": 30,
+    "refusal_keeps_serving_connections_and_remembers_the_origin": 27,
+    "player_reports_playback_state_to_transport": 25,
+    "a_film_that_left_http2_learns_the_connection_limit": 22,
+    "an_old_outage_does_not_end_the_film_later": 22,
+    "an_outage_is_no_connection_limit": 22,
+    "the_first_http1_requests_keep_the_learned_limit": 18,
+    "full_main_cache_does_not_hide_busy_external_audio": 17,
+    "pause_does_not_consume_the_outage_limit": 17,
+    "pause_seek_reopen_lifetime": 17,
+    "transport_control_epochs_facts_and_background_traffic": 17,
+    "corrective_seeks_do_not_restart_an_outage": 16,
+    "exhausted_server_errors_are_not_eof": 16,
+    "link_probe_keeps_to_its_budget": 16,
+    "a_long_outage_does_not_end_parallel_requests": 15,
+    "fallback_restarts_at_the_first_unread_byte": 15,
+    "a_full_link_is_not_a_long_path": 14,
+    "a_long_outage_does_not_end_a_jump": 14,
+    "a_subtitle_does_not_outrun_a_film_that_has_just_begun": 13,
+    "an_outage_during_the_opening_does_not_end_the_film": 13,
+    "link_trace_and_probe_do_not_outlive_the_stream": 13,
+    "a_trickling_head_resumes_only_its_validated_suffix": 12,
+    "a_load_waits_for_a_preconnect_no_longer_than_its_setup_took": 11,
+    "an_early_quick_answer_does_not_count_forever": 11,
+    "silent_reuse_while_another_range_waits_to_retry": 11,
+    "sustained_per_connection_limit_refills_in_one_step": 11,
+    "old_path_closes_while_the_new_one_serves": 10,
+}
+# On a busy machine a fast server looks slow, and the player is right to open
+# more connections.
+ALONE = {"slow_lan_origin_keeps_one_streaming_request"}
+
+
+def part_names(part):
+    """The tests of part "3/16", or of the part "alone" for a quiet machine."""
+    names = [name.removeprefix("test_") for name in unittest.defaultTestLoader.getTestCaseNames(CurlTransport)]
+    if missing := (ALONE | SECONDS.keys()).difference(names):
+        raise SystemExit(f"no such test: {', '.join(sorted(missing))}")
+    if part == "alone":
+        return sorted(ALONE)
+    index, count = map(int, part.split("/"))
+    if not 1 <= index <= count <= len(names):
+        raise SystemExit(f"no part {part}")
+    # The longest first, each to the part with the least so far.
+    parts = [(0, n, []) for n in range(count)]
+    for name in sorted(set(names) - ALONE, key=lambda name: (-SECONDS.get(name, 4), name)):
+        load, n, chosen = min(parts, key=lambda entry: entry[:2])
+        parts[n] = (load + SECONDS.get(name, 4), n, [*chosen, name])
+    return parts[index - 1][2]
 
 
 def benchmark(library):
@@ -5198,10 +5266,13 @@ if __name__ == "__main__":
     parser.add_argument("--libmpv", required=True)
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--lan-report", type=pathlib.Path)
+    parser.add_argument("--part", help='INDEX/COUNT of the tests, or "alone"')
     args, remaining = parser.parse_known_args()
     LIBRARY = str(pathlib.Path(args.libmpv).resolve())
     LAN_REPORT = args.lan_report
     if args.benchmark:
         benchmark(LIBRARY)
     else:
+        if args.part:
+            remaining += [f"CurlTransport.test_{name}" for name in part_names(args.part)]
         unittest.main(argv=[__file__, *remaining])

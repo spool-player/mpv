@@ -27,6 +27,9 @@ int64_t mp_curl_linux_window(int64_t advertised, int64_t buffer, int64_t scale,
 // Whether a connection that has carried this much would have outgrown a window
 // of this size if nothing limited it.
 bool mp_curl_window_exercised(int64_t window, int64_t carried);
+// Add one connection to the largest window seen on a path. One that has not
+// used its window says nothing, however large it is.
+int64_t mp_curl_path_window(int64_t largest, int64_t window, bool exercised);
 enum mp_curl_linux_platform { MP_CURL_LINUX, MP_CURL_ANDROID, MP_CURL_WEBOS };
 uint64_t mp_curl_linux_initial_window(int64_t autotune, uint64_t observed,
                                       enum mp_curl_linux_platform platform);

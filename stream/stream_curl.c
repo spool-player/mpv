@@ -5018,26 +5018,31 @@ static void size_ranges(struct priv *p)
 
 // Wire curl_policy decisions for auto HTTP version selection (escaping the
 // HTTP/2 single-socket multiplexing trap or promoting eligible HTTP/3).
+// What was learned over HTTP/1.1 applies from the first batch on, both the
+// count and what the origin taught about its connections.
+static void begin_http1(struct priv *p, int64_t now)
+{
+    if (p->checked_history[0])
+        return;
+    restore_samples(p, 11);
+    p->checked_history[0] = true;
+    int connections = origin_connections(p, 0, now);
+    if (connections && connections < p->lane_limit)
+        limit_lanes(p, connections, now);
+    // Startup asks for the count itself.
+    int count = MPMIN(p->controller.preferred, p->lane_limit);
+    if (!p->startup && count > p->selected_requests) {
+        p->selected_requests = count;
+        p->phase_invalid = true;
+    }
+}
+
 static void evaluate_auto_transport(struct priv *p, int64_t now,
                                     bool h2_prefix_shortfall)
 {
     struct curl_ctx *ctx = p->ctx;
-    if (p->http_mode == 0 && p->auto_prefer_h1 && !p->pool_transition &&
-        !p->transitioning && !p->checked_history[0])
-    {
-        restore_samples(p, 11);
-        p->checked_history[0] = true;
-        // So does what the origin taught about its connections.
-        int connections = origin_connections(p, 0, now);
-        if (connections && connections < p->lane_limit)
-            limit_lanes(p, connections, now);
-        // Startup asks for the count itself.
-        int count = MPMIN(p->controller.preferred, p->lane_limit);
-        if (!p->startup && count > p->selected_requests) {
-            p->selected_requests = count;
-            p->phase_invalid = true;
-        }
-    }
+    if (p->http_mode == 0 && p->auto_prefer_h1 && !p->pool_transition && !p->transitioning)
+        begin_http1(p, now);
     double tcp_rtt_ms = -1;
     int tcp_conns = 0;
     inspect_tcp_sockets(p, &tcp_rtt_ms, NULL, &tcp_conns);
@@ -5159,6 +5164,7 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
                 // now so every dynamic handle (and future seek) opens clean
                 // HTTP/1.1 sockets isolated from primary_ref's HTTP/2 pool.
                 select_stream_pool(p);
+                begin_http1(p, now);
             }
         }
     }

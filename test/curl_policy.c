@@ -178,6 +178,11 @@ int main(void)
     assert(mp_curl_seek_deadline(SECOND, 2 * SECOND, false) == 0);
     assert(mp_curl_seek_deadline(SECOND, SECOND, true) == 0);
     assert(mp_curl_seek_deadline(SECOND, SECOND - 1, true) == 0);
+    // An idle connection with a large window does not lift a tested small one.
+    assert(mp_curl_path_window(0, 2 << 20, false) == 0);
+    assert(mp_curl_path_window(mp_curl_path_window(0, 256 << 10, true), 2 << 20, false) == 256 << 10);
+    assert(mp_curl_path_window(mp_curl_path_window(0, 2 << 20, false), 256 << 10, true) == 256 << 10);
+    assert(mp_curl_path_window(256 << 10, 2 << 20, true) == 2 << 20);
     // A refusing server hears from us less and less often.
     int64_t wait = 0;
     const int waits[] = {60, 120, 240, 480, 600, 600};

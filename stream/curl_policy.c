@@ -29,6 +29,11 @@ bool mp_curl_window_exercised(int64_t window, int64_t carried)
     return window > 0 && carried >= 256 << 10 && carried / 4 >= window;
 }
 
+int64_t mp_curl_path_window(int64_t largest, int64_t window, bool exercised)
+{
+    return exercised && window > largest ? window : largest;
+}
+
 uint64_t mp_curl_linux_initial_window(int64_t autotune, uint64_t observed,
                                       enum mp_curl_linux_platform platform)
 {

@@ -685,8 +685,8 @@ Playlist Manipulation
 
     The result is a map: ``path`` (see ``curl-link-readings``), ``t-us`` (the
     start, on the same clock), ``duration-us``, ``looks`` (how often the count was
-    read in that time), ``mss``, ``out-of-order`` (how many more segments
-    arrived past a hole by the end), and ``arrivals``, a
+    read in that time), ``mss``, ``out-of-order`` (how many more segments, on
+    macOS bytes, arrived past a hole by the end), and ``arrivals``, a
     flat array of pairs: microseconds since the start and data segments since
     the start, one pair each time the count was seen to have grown, beginning
     with 0, 0. Needs a kernel that counts segments (Linux 4.2, macOS).

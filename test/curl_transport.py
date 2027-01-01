@@ -2914,19 +2914,63 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(set(sizes[:48]), {64 << 10})
             self.assertGreaterEqual(max(sizes[-16:]), 256 << 10)
 
+    def repeated_far_away(self, milliseconds):
+        # Run this test again in a network where the server is that far away.
+        if "CURL_TRANSPORT_FAR" in os.environ:
+            return False
+        shell = f'ip link set lo up && tc qdisc add dev lo root netem delay {milliseconds / 2}ms || exit 77; exec "$@"'
+        inside = subprocess.run(
+            ["unshare", "--user", "--map-root-user", "--net", "sh", "-c", shell, "sh", sys.executable,
+             __file__, "--libmpv", LIBRARY, self.id().split(".", 1)[1]],
+            env=os.environ | {"CURL_TRANSPORT_FAR": "1"}, capture_output=True, text=True, timeout=120)
+        if inside.returncode == 77 or "unshare" in inside.stderr:
+            self.skipTest("no private network here")
+        self.assertEqual(inside.returncode, 0, inside.stderr)
+        return True
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_the_first_http1_requests_keep_the_learned_limit(self):
+        # Automatic leaves HTTP/2 here before its first parallel request. The
+        # first film is refused all but two connections, the second knows it.
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        if self.repeated_far_away(120):
+            return
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=8 << 20, latency=.02, per_lane=4 << 20, etag='"file"') as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url:
+            via = threading.local()
+            refused = []
+
+            def remember(path, headers):
+                via.version = headers.get("Via", "")
+                return True
+
+            def reject(path, start):
+                if via.version.startswith("1.1") and origin.active >= 2:
+                    refused.append(start)
+                    return 429, None
+
+            origin.payload = origin.pcm
+            origin.allow_headers = remember
+            origin.reject = reject
+            counts = []
+            for _ in range(2):
+                counts.append(len(refused))
+                # A WAV file would seek back to its start, over HTTP/1.1.
+                with contextlib.closing(Player(LIBRARY, **{
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                        "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes"})) as player:
+                    player.configure(1, max_requests=8, delivery_bitrate=20000000.)
+                    player.play(url, timeout=40)
+            self.assertGreater(counts[1], 0)
+            self.assertEqual(len(refused), counts[1])
+
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_slow_server_counts_behind_a_long_way(self):
         # A proxy 90 ms away takes 95 ms more for what it has to fetch. None of
         # that is our own queue, and four ranges of 64 KiB carry 11 Mbit/s at most.
-        if "CURL_TRANSPORT_FAR" not in os.environ:
-            shell = 'ip link set lo up && tc qdisc add dev lo root netem delay 45ms || exit 77; exec "$@"'
-            inside = subprocess.run(
-                ["unshare", "--user", "--map-root-user", "--net", "sh", "-c", shell, "sh", sys.executable,
-                 __file__, "--libmpv", LIBRARY, self.id().split(".", 1)[1]],
-                env=os.environ | {"CURL_TRANSPORT_FAR": "1"}, capture_output=True, text=True, timeout=120)
-            if inside.returncode == 77 or "unshare" in inside.stderr:
-                self.skipTest("no private network here")
-            self.assertEqual(inside.returncode, 0, inside.stderr)
+        if self.repeated_far_away(90):
             return
         with Origin(size=16 << 20, latency=.095, per_lane=8 << 20) as origin, \
                 contextlib.closing(Player(LIBRARY)) as player:

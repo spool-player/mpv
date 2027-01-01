@@ -6073,7 +6073,8 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     re-attempted after a recoverable error (timeout, connection drop,
     HTTP/2 stream reset, ...) before the stream gives up (default: 5).
     Non-seekable transfers cannot be retried and ignore this option.
-    While every parallel request fails, only the time limit below applies.
+    While no connection of an established stream gets an answer, only the
+    time limit below applies.
     Dropped connections back off from 250 ms to 4 seconds. HTTP 429 and 5xx
     responses also retry the initial request and ignore the attempt count.
     They honor Retry-After, limiting a wait to 4 seconds if it would exceed
@@ -6082,7 +6083,7 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     buffered and excludes user pauses. A parallel range refused with 429, or with 503
     while other lanes receive data, lowers the concurrency limit. It rises
     one lane at a time, with longer waits on repeated refusals (up to
-    30 seconds). For HLS, a missing file or one failed segment is skipped.
+    ten minutes). For HLS, a missing file or one failed segment is skipped.
     If a different segment also fails, playback reports a network error.
 
 ``--curl-connect-timeout=<seconds>``

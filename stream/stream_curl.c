@@ -2729,7 +2729,9 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 ref->p->seekable && ref->p->reply_ranged && ref->p->response_ok) {
                 curl_off_t expected = -1;
                 curl_easy_getinfo(ref->handle, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &expected);
-                if (expected >= 0 && ref->p->request_received < expected)
+                // A range is never empty.
+                if (!ref->p->request_received ||
+                    (expected >= 0 && ref->p->request_received < expected))
                     result = CURLE_PARTIAL_FILE;
             }
             if (result == CURLE_OK && ref->kind == CURL_HANDLE_DYNAMIC) {
@@ -6798,22 +6800,18 @@ static void on_done(struct priv *p, CURLcode code)
         p->retry_count = 0;
         p->refreshing = false;
         if (p->dynamic_supported) {
-            p->primary_done = true;
+            p->primary_done = p->request_start == p->primary_end;
             // It is the first range of the opening batch. Others that are
             // still without an answer now may be waiting for its connection.
-            if (p->dynamic_started && p->request_start == p->primary_end)
+            if (p->dynamic_started && p->primary_done)
                 p->served_ranges++;
             if (!p->dynamic_started)
                 start_dynamic(p);
             if (p->dynamic_started) {
-                if (p->request_start != p->primary_end) {
+                if (!p->primary_done) {
                     // A valid capped suffix may need several primary replies
                     // before reaching the already scheduled queue boundary.
-                    if (received && p->request_start < p->primary_end) {
-                        start_request(p);
-                    } else {
-                        defer_fallback(p);
-                    }
+                    start_request(p);
                     return;
                 }
                 fill_dynamic(p);

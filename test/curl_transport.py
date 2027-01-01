@@ -2421,6 +2421,23 @@ class CurlTransport(unittest.TestCase):
             origin.range_response = twice
             self.assert_stream_bytes(origin.url, origin.payload, **{"curl-fixed-requests": "2"})
 
+    def test_an_empty_range_is_asked_for_again(self):
+        for name, empty in (("opening", 0), ("rest of the opening", 100000)):
+            with self.subTest(request=name), Origin(size=1 << 20, per_lane=0) as origin:
+                replies = []
+
+                def part(handler, start, end):
+                    if start == empty and start not in replies:
+                        replies.append(start)
+                        return self.send_part(handler, origin.payload, start, end, 0)
+                    if not start and empty:
+                        return self.send_part(handler, origin.payload, start, end, empty)
+                    return False
+
+                origin.range_response = part
+                self.assert_stream_bytes(origin.url, origin.payload, **{"curl-fixed-requests": "2"})
+                self.assertEqual(replies, [empty])
+
     def test_range_reply_longer_than_its_range_is_rejected(self):
         # A chunked 206 has no Content-Length to stop it. Bytes past the end
         # of the range belong to later offsets and must never be played here.

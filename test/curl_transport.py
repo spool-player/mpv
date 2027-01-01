@@ -2596,6 +2596,24 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(len(set(origin.peers)), 2)
             self.assertFalse(origin.heads)
 
+    def test_a_long_pause_closes_the_idle_connections(self):
+        options = {"curl-spare-seconds": "1", "curl-fixed-requests": "4",
+                   "curl-http-mode": "http1", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=8 << 20, latency=.01, per_lane=4 << 20, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+
+            def pause(current):
+                current.set("pause", "yes")
+                deadline = time.monotonic() + 8
+                while origin.sockets or origin.connections < 2:
+                    self.assertLess(time.monotonic(), deadline, "still open")
+                    time.sleep(.05)
+                current.set("pause", "no")
+
+            player.play(origin.url, loaded=pause, timeout=20)
+
     def test_a_preconnect_carries_the_first_request(self):
         # The app knows the server before it knows the file. The connection it
         # asks for then must be the one the load's first request goes out on,

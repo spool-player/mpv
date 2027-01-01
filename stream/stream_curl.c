@@ -372,6 +372,7 @@ struct curl_ctx {
     bool playback_seeking;
     int64_t paused_ns;
     int64_t pause_started_ns;
+    int64_t idle_since_ns; // no request active; INT64_MAX: connections closed
 };
 
 struct priv;
@@ -2485,6 +2486,25 @@ static int64_t preconnect_wait_end(const struct preconnect *pre)
     return pre->ready_ns + MPMAX(pre->ready_ns - pre->started_ns, MP_TIME_MS_TO_NS(100));
 }
 
+// curl checks the age of a connection only when it looks for one to reuse.
+// In a long pause close what by then it would not reuse any more.
+static void close_idle_connections(struct curl_ctx *ctx, int64_t now)
+{
+    if (ctx->active_requests || ctx->preconnects) {
+        ctx->idle_since_ns = 0;
+        return;
+    }
+    if (!ctx->idle_since_ns)
+        ctx->idle_since_ns = now;
+    int age = ctx->streams ? ctx->streams->opts->spare_seconds : 0;
+    if (now - ctx->idle_since_ns < MP_TIME_S_TO_NS(age > 0 ? age : 120))
+        return;
+    ctx->idle_since_ns = INT64_MAX;
+    curl_multi_setopt(ctx->multi, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
+    if (ctx->trial)
+        curl_multi_setopt(ctx->trial, CURLMOPT_NETWORK_CHANGED, (long)CURLMNWC_CLEAR_CONNS);
+}
+
 static void release_overdue_preconnects(struct curl_ctx *ctx, int64_t now)
 {
     struct preconnect *pre = ctx->preconnects;
@@ -2688,6 +2708,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
             }
         }
         retire_trial_pool(ctx);
+        close_idle_connections(ctx, service_now);
         ctx->dispatch_ns += mp_time_ns() - dispatch_start;
         // Wait until libcurl's own next deadline (at most 250 ms). A wait
         // that runs to its deadline and returns late measures how long this

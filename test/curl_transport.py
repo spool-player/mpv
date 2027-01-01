@@ -3111,6 +3111,12 @@ class CurlTransport(unittest.TestCase):
             result = player.play(origin.url, timeout=30)
             counts = [s["selected-requests"] for t, s in result["samples"] if t < 6]
             self.assertGreaterEqual(max(counts), 12, sorted(set(counts)))
+            # The last complete interval belongs to the previous count.
+            # It remains observable while the larger set starts serving.
+            widened = next(s for _, s in result["samples"] if s["selected-requests"] >= 12)
+            self.assertGreater(widened["capacity-bytes-per-second"], 0)
+            self.assertTrue(any(point["requests"] < widened["selected-requests"]
+                                for point in widened["concurrency-samples"]))
 
     def test_adapts_per_lane_limit_and_reverts_serialization(self):
         for serialized in (False, True):

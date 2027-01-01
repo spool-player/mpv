@@ -876,6 +876,44 @@ static int play_on_line(struct mp_curl_controller *c, struct mp_curl_observation
     return o->requests;
 }
 
+static void a_shared_http2_refill_needs_another_connection(void)
+{
+    // A whole second of network wait. Adding more requests to the
+    // same socket used to restart the measurement at every step.
+    for (int slow = 0; slow < 2; slow++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(4);
+        o.max_requests = 16;
+        o.profile.http_version = 20;
+        o.profile.connections = 1;
+        o.capacity = slow ? 2000000 : 24000000;
+        o.demand_bps = 96000000;
+        o.buffer_seconds = 1;
+        o.prefix_incomplete = true;
+        for (int n = 0; n < 6; n++) {
+            o.now_ns += SECOND / 4;
+            o.ordered_bytes += o.capacity / 4;
+            mp_curl_controller_tick(&c, &o);
+            if (c.refill_ns)
+                break;
+        }
+        assert(c.target_requests <= 4);
+        assert((c.reason == MP_CURL_REASON_PROTOCOL) == slow);
+        assert(!!c.refill_ns == slow);
+        assert(!c.preferred && !c.counts[3].playback_samples);
+        if (slow) {
+            // The same 16 Mbit/s bottleneck after switching pools.
+            // The extra sockets cannot help, so return them.
+            c = (struct mp_curl_controller){0};
+            o.profile.http_version = 11;
+            o.profile.connections = 4;
+            int steps = 0;
+            assert(play_on_line(&c, &o, 2000000, 2000000, 30, &steps) == 4);
+            assert(steps == 2);
+        }
+    }
+}
+
 static void a_full_line_gets_its_connections_back(void)
 {
     for (int from = 2; from <= 4; from += 2) {
@@ -1187,6 +1225,7 @@ int main(void)
 {
     refill_does_not_wait_for_another_batch();
     widen_when_even_all_arrivals_cannot_feed_playback();
+    a_shared_http2_refill_needs_another_connection();
     refill_uses_the_sustained_lane_rate();
     early_burst_cannot_undo_a_measured_refill();
     independent_lanes_need_a_reserve_before_a_trial();

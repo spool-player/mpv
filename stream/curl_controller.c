@@ -494,6 +494,18 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
         return;
     if (o->reorder_growing && !measured)
         return;
+    // More streams on this same TCP connection would restart the
+    // measurement without adding another way to serve the reader.
+    if (o->requests > 1 && !o->profile.http_mode && o->profile.http_version == 20 &&
+        o->profile.connections == 1)
+    {
+        c->refill_since_ns = 0;
+        c->refill_ns = o->now_ns;
+        c->action = MP_CURL_HOLD;
+        c->reason = MP_CURL_REASON_PROTOCOL;
+        c->target_requests = o->requests;
+        return;
+    }
     int maximum = bounded_count(o->max_requests, 16);
     int connections = bounded_count(o->profile.connections, o->requests);
     int target;

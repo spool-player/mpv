@@ -4907,7 +4907,10 @@ static void update_adaptation(struct priv *p)
     bool ordinary = !p->control_phase && !p->startup && !p->transitioning &&
         p->phase_active_ns >= MP_TIME_S_TO_NS(1.5) && p->phase_completed >= p->selected_requests * 2;
     int selected = p->selected_requests;
-    if (!refill && (complete || ordinary)) {
+    // A refill ends an interval too. Publish its ordered rate before
+    // resetting the clock, without recording a trial or a winner.
+    bool measured = refill && p->phase_active_ns >= MP_TIME_S_TO_NS(1) && o.capacity > 0;
+    if (complete || ordinary || measured) {
         if (ctx->stream_id == p->stream_id && !o.blocked && !o.foreign) {
             // QUIC can keep making progress yet miss the playback deadline
             // by a wide margin. Drain once, then try TCP for this stream.
@@ -4930,6 +4933,10 @@ static void update_adaptation(struct priv *p)
             ctx->capacity = o.capacity;
             ctx->capacity_samples = ++p->capacity_samples;
         }
+    }
+    if (refill && p->controller.reason == MP_CURL_REASON_PROTOCOL)
+        evaluate_auto_transport(p, now, true);
+    if (!refill && (complete || ordinary)) {
         selected = mp_curl_controller_decide(&p->controller, &o);
         if (p->controller.last_trial.ended_ns > ctx->last_trial.ended_ns)
             ctx->last_trial = p->controller.last_trial;

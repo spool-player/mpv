@@ -28,10 +28,15 @@ bool mp_curl_budget_reserve_raw(struct mp_curl_budget *b, uint64_t bytes)
     return true;
 }
 
-bool mp_curl_budget_reserve_socket(struct mp_curl_budget *b, uint64_t bytes)
+uint64_t mp_curl_budget_socket_available(const struct mp_curl_budget *b)
 {
     uint64_t used = extra_raw(b) + b->sockets;
-    if (used > b->desired_extra || bytes > b->desired_extra - used)
+    return b->desired_extra > used ? b->desired_extra - used : 0;
+}
+
+bool mp_curl_budget_reserve_socket(struct mp_curl_budget *b, uint64_t bytes)
+{
+    if (bytes > mp_curl_budget_socket_available(b))
         return false;
     b->sockets += bytes;
     return true;

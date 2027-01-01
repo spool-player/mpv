@@ -637,6 +637,8 @@ struct priv {
     bool main_playback, startup, building_reserve;
     uint64_t startup_ordered;
     int64_t startup_progress_ns;
+    uint64_t held_offset; // the piece that waits for a busy connection
+    int64_t held_ns;      // since then
 
     // Probe state. Set on the curl thread read by curl_open after.
     bool probed;
@@ -2469,15 +2471,15 @@ static curl_socket_t open_socket(struct curl_ctx *ctx, struct priv *p,
         p->udp_requested = requested;
     }
 
-    int status = 0;
+    int status = 0, accepted = 0;
     uint64_t charge = 0;
     double least = ctx->media_bitrate / 8 * 1.75 * .025;
     if (requested) {
         status = 3;
         if (info && mp_curl_budget_reserve_socket(&ctx->budget, MP_CURL_RMEM_FACTOR * requested)) {
             charge = MP_CURL_RMEM_FACTOR * requested;
-            int accepted = mp_curl_accepted_buffer(requested, MPMAX(64 << 10, ceil(least)),
-                                                   ask_receive_buffer, &fd);
+            accepted = mp_curl_accepted_buffer(requested, MPMAX(64 << 10, ceil(least)),
+                                               ask_receive_buffer, &fd);
             if (accepted) {
                 status = 1;
                 mp_curl_budget_release_socket(&ctx->budget, charge - MP_CURL_RMEM_FACTOR * accepted);
@@ -2494,8 +2496,9 @@ static curl_socket_t open_socket(struct curl_ctx *ctx, struct priv *p,
 #endif
     if (status == 1 && usable < requested)
         status = 2;
-    // Android hides the limit. It shows in what was granted.
-    if (status == 2 && ctx->host_rmem_max < 0)
+    // Android hides the limit. It shows where the system granted less than
+    // it accepted. A refusal can have passed by the next film.
+    if (status == 2 && usable < accepted && ctx->host_rmem_max < 0)
         ctx->host_rmem_max = usable;
     if (p && udp) {
         p->udp_effective = effective;
@@ -5424,9 +5427,11 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
             mp_curl_get_capabilities(&cap);
             int64_t cooldown_until = 0;
             origin_h3_state(p->origin, &cooldown_until);
-            uint64_t udp_avail = ctx->budget.desired_extra > ctx->budget.sockets
-                ? (ctx->budget.desired_extra - ctx->budget.sockets) / MP_CURL_RMEM_FACTOR
-                : 0;
+            // The whole buffer must be free now. Otherwise ask again later
+            // instead of being refused for the rest of the film.
+            uint64_t udp_avail = mp_curl_budget_socket_available(&ctx->budget) / MP_CURL_RMEM_FACTOR;
+            if (udp_avail < mp_curl_udp_receive_bytes(ctx->media_bitrate, ctx->lateness_p99_ms))
+                udp_avail = 0;
             if (ctx->host_rmem_max > 0)
                 udp_avail = MPMIN(udp_avail, (uint64_t)ctx->host_rmem_max);
             struct mp_curl_h3_input h3_in = {
@@ -6638,8 +6643,16 @@ static void fill_dynamic(struct priv *p)
         if (full && scheduled && opening && p->main_playback && !p->retry.pending &&
             !p->control_phase && film_version(p) == 11)
         {
-            if (connection_due(p, now))
-                break;
+            if (connection_due(p, now)) {
+                // A trickle stays due for ever. Hold no piece for longer
+                // than one and a half round trips.
+                if (p->held_offset != p->next_schedule) {
+                    p->held_offset = p->next_schedule;
+                    p->held_ns = now;
+                }
+                if (now - p->held_ns < MP_TIME_MS_TO_NS(1.5 * shortest_rtt_ms(p)))
+                    break;
+            }
             // Left from the change to separate connections, when none was free.
             request->ref.fresh_connection = false;
         }
@@ -6926,6 +6939,7 @@ static void start_dynamic(struct priv *p)
     uint64_t limit = dynamic_limit(p);
     p->primary_end = MPMIN(p->primary_end, limit);
     p->next_schedule = p->primary_end;
+    p->held_offset = 0;
     p->num_requests = count;
     p->num_ranges = ranges;
     // Descriptor slots and active request slots are independent. Storage is

@@ -4686,7 +4686,9 @@ static void size_ranges(struct priv *p)
     int lanes = MPCLAMP(p->selected_requests, 1, 16);
     // The previous batch covered the path, not each individual lane.
     // Rebalance future ranges only. In-flight ranges keep their offsets.
-    if (p->segment_lanes && p->segment_lanes != lanes) {
+    // While the first count is still being found no batch has covered
+    // anything, and a near path would keep the small ranges for good.
+    if (!p->startup && p->segment_lanes && p->segment_lanes != lanes) {
         uint64_t share = mp_curl_range_share(p->segment_size, p->segment_lanes, lanes);
         uint64_t room = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
         uint64_t limit = MPMIN(p->opts->max_request_size, MPMAX(64 << 10, room / (2 * lanes)));
@@ -4905,8 +4907,11 @@ static void evaluate_auto_transport(struct priv *p, int64_t now,
 
 static void end_control_phase(struct priv *p)
 {
-    if (p->control_phase && p->controller.active_profile.range_bytes)
+    if (p->control_phase && p->controller.active_profile.range_bytes) {
         p->segment_size = p->controller.active_profile.range_bytes;
+        // An accepted trial measured this size at its own count already.
+        p->segment_lanes = p->controller.active_profile.requests;
+    }
     p->control_phase = false;
     if (p->phase_reservation) {
         mp_curl_budget_release_raw(&p->ctx->budget, p->phase_reservation);

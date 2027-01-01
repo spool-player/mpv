@@ -5116,8 +5116,16 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     // unanswered requests to release_queued_connections and curl's
     // transfer timeout. Reissuing on another new socket loses the
     // evidence that other ranges finished while this one was waiting.
-    if (p->primary_ref.http_version == 11 && !request->ref.first_byte_ns)
-        return;
+    // One that has served before is admitted. A router may have dropped
+    // it while it was idle, so replace it well before that timeout.
+    if (p->primary_ref.http_version == 11 && !request->ref.first_byte_ns) {
+        long opened = 0;
+        if (curl_easy_getinfo(request->ref.handle, CURLINFO_NUM_CONNECTS, &opened) || opened)
+            return;
+        double usual = MPMAX(p->ttfb_ms, p->connect_rtt_ms);
+        if (now - request->ref.started_ns < MP_TIME_MS_TO_NS(MPMAX(3000, 6 * usual)))
+            return;
+    }
     double rates[MP_CURL_MAX_LANES];
     int count = 0;
     for (int n = 0; n < p->opts->parallel_requests; n++) {

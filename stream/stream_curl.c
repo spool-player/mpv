@@ -4930,14 +4930,7 @@ static void update_adaptation(struct priv *p)
     int selected = p->selected_requests;
     // A refill ends an interval too. Publish its ordered rate before
     // resetting the clock, without recording a trial or a winner.
-    // One full, busy second on a shared HTTP/2 connection is also
-    // useful before two batches finish. A fixed count never refills.
-    bool shared = !p->capacity_samples && !p->control_phase && !p->auto_prefer_h1 &&
-        !p->http_mode && o.profile.http_version == 20 && o.profile.connections == 1 &&
-        o.requests > 1 && !o.paused && !o.seeking && !o.retrying && !o.overlap &&
-        o.resources_valid && o.network_wait_ratio >= .5 && o.storage_ratio < .05 &&
-        p->phase_completed >= o.requests;
-    bool measured = (refill || shared) && p->phase_active_ns >= MP_TIME_S_TO_NS(1) && o.capacity > 0;
+    bool measured = refill && p->phase_active_ns >= MP_TIME_S_TO_NS(1) && o.capacity > 0;
     if (complete || ordinary || measured) {
         if (ctx->stream_id == p->stream_id && !o.blocked && !o.foreign) {
             // QUIC can keep making progress yet miss the playback deadline
@@ -5636,6 +5629,24 @@ static void fill_dynamic(struct priv *p)
         int64_t max_startup_ns = MPCLAMP(MP_TIME_MS_TO_NS(6 * MPMAX(50.0, eff_rtt_ms)),
                                          MP_TIME_S_TO_NS(1), MP_TIME_S_TO_NS(2));
         if (p->ctx->buffer_seconds >= .5 || now - p->startup_ns >= max_startup_ns) {
+            // A fixed request count never refills. Use the ordered
+            // opening second before the first ordinary phase replaces
+            // the demand and rate that applied while the reader waited.
+            struct curl_ctx *ctx = p->ctx;
+            if (!p->http_mode && !p->auto_prefer_h1 && !p->split_h2 &&
+                probe->http_version == 20 && p->selected_requests > 1 &&
+                ctx->stream_id == p->stream_id && !ctx->capacity_samples &&
+                now - p->startup_ns >= MP_TIME_S_TO_NS(1) &&
+                ctx->buffer_seconds < .5 && ctx->media_bitrate > 0 &&
+                !ctx->background_network && !ctx->playback_paused && !ctx->playback_seeking &&
+                !p->phase_blocked && !p->phase_invalid && !probe->blocked && p->learning_active)
+            {
+                uint64_t ordered = probe->received + (p->ordered_pos - p->primary_end);
+                if (ordered) {
+                    ctx->capacity = ordered / MP_TIME_NS_TO_S(now - p->startup_ns);
+                    ctx->capacity_samples = ++p->capacity_samples;
+                }
+            }
             p->startup = false;
             reset_phase(p, now);
         }

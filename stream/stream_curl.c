@@ -424,6 +424,7 @@ struct curl_handle_ref {
 
 struct warm_request {
     struct curl_slist *headers;
+    bool opening;
     struct curl_handle_ref ref;
     struct warm_request *next;
 };
@@ -628,6 +629,7 @@ struct priv {
     char serving_local[64];
     double connect_rtt_ms;
     bool preconnect_inherited;
+    bool opening_planned;
     int64_t primary_response_ns;
     int phase_completed;
     uint64_t served_ranges;
@@ -686,6 +688,7 @@ struct origin_state {
     int connections;
     int64_t probe_ns;
     bool h2_seen, h3_seen, h3_advertised;
+    bool refused_opening;
 };
 static int detect_hw_aes(void);
 static mp_static_mutex origin_lock = MP_STATIC_MUTEX_INITIALIZER;
@@ -1103,7 +1106,10 @@ static void refresh_link(struct priv *p);
 static void request_failed(struct priv *p, int error);
 static void update_adaptation(struct priv *p);
 static void clear_warm_requests(struct priv *p);
+static void warm_opening(struct priv *p);
+static bool opening_refused(struct priv *p, bool remember);
 static void rescue_primary(struct priv *p, int64_t now);
+static double shortest_rtt_ms(const struct priv *p);
 static void rescue_stalled_range(struct priv *p, int64_t now);
 static void release_queued_connections(struct priv *p, int64_t now);
 static void inspect_tcp_sockets(const struct priv *p, double *out_rtt_ms,
@@ -1662,7 +1668,8 @@ static CURLMcode start_transfer(struct curl_handle_ref *ref)
     ref->next = ctx->handles;
     ctx->handles = ref;
 
-    begin_measurement(ref);
+    if (ref->kind != CURL_HANDLE_WARM)
+        begin_measurement(ref);
     ctx->started_requests++;
     ctx->idle_since_ns = 0;
     ctx->active_requests++;
@@ -1973,6 +1980,7 @@ static void add_stream(void *arg)
     choose_measured_stream(ctx);
     MP_TRACE(p, "starting curl request at %" PRIu64 "\n", p->request_start);
     start_request(p);
+    warm_opening(p);
 }
 
 static void stop_stream(struct priv *p, bool keep_warm)
@@ -3003,7 +3011,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
                     && !atomic_load_explicit(&request->ref.p->aborted, memory_order_relaxed);
             }
             detach_transfer(ref, succeeded);
-            finish_curl_request(ctx, succeeded);
+            finish_curl_request(ctx, succeeded || (ref->kind == CURL_HANDLE_WARM && result == CURLE_OK));
             if (ref->kind == CURL_HANDLE_WARM) {
                 struct warm_request **link = &ctx->warm;
                 while (*link && &(*link)->ref != ref)
@@ -3011,6 +3019,14 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 if (*link) {
                     struct warm_request *warm = *link;
                     *link = warm->next;
+                    if (warm->opening) {
+                        long status = 0;
+                        curl_easy_getinfo(ref->handle, CURLINFO_RESPONSE_CODE, &status);
+                        if (result != CURLE_OK || status == 403 || status == 429 || status == 503 || status == 509) {
+                            opening_refused(ref->p, true);
+                            clear_warm_requests(ref->p);
+                        }
+                    }
                     curl_easy_cleanup(ref->handle);
                     curl_slist_free_all(warm->headers);
                     talloc_free(warm);
@@ -3077,6 +3093,8 @@ static MP_THREAD_VOID curl_thread(void *arg)
             }
             if (service_now >= p->next_service_ns) {
                 p->next_service_ns = service_now + RATE_BUCKET_NS;
+                if (!p->opening_planned && !p->probed)
+                    warm_opening(p);
                 bool doubt = ask_silent_anew(p, service_now);
                 if (!doubt)
                     rescue_primary(p, service_now);
@@ -3483,6 +3501,7 @@ static void read_metrics(void *arg)
                           e->capacity >= e->demand_bps / 8 && !p->opts->fixed_requests &&
                           (e->profile.http_version == 11 || e->profile.connections == 1),
                 .ttfb_ms = p->ttfb_ms, .updated_ms = e->updated_ms,
+                .path_rtt_ms = shortest_rtt_ms(p),
                 .source = 2, .samples = e->playback_samples,
             };
         }
@@ -6879,6 +6898,133 @@ static void clear_warm_requests(struct priv *p)
         curl_easy_cleanup(warm->ref.handle);
         curl_slist_free_all(warm->headers);
         talloc_free(warm);
+    }
+}
+
+// A speculative HEAD is not evidence of how many film requests will
+// succeed. A refusal does rule out warming that origin again.
+static bool opening_refused(struct priv *p, bool remember)
+{
+    bool refused = false;
+    mp_mutex_lock(&origin_lock);
+    for (int i = 0; i < MP_ARRAY_SIZE(origins); i++) {
+        struct origin_state *origin = &origins[i];
+        if (!strcmp(origin->key, p->origin)) {
+            origin->refused_opening |= remember;
+            refused = origin->refused_opening || origin->connections;
+            break;
+        }
+    }
+    mp_mutex_unlock(&origin_lock);
+    return refused;
+}
+
+// The primary GET is already in the multi. CONNECT_ONLY sockets cannot
+// serve another transfer, so use the same unauthenticated root HEAD as
+// the details page, in the film's pool. Never send media headers here.
+static void warm_opening(struct priv *p)
+{
+    struct curl_ctx *ctx = p->ctx;
+    const struct mp_curl_control *control = &ctx->configured;
+    if (p->opening_planned || !p->primary_ref.pool || p->primary_response_ns ||
+        p->probed || p->request_start || p->nested || !p->main_playback ||
+        !p->startup || !p->origin[0] || !spare_connections(p) || p->seek_pending ||
+        p->retry.pending || p->retry.resume_ns || p->http_mode == 1 || p->http_mode == 3 ||
+        ctx->background_network || control->app_hidden || control->suspend_retries ||
+        atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) != 1 ||
+        find_preconnect(ctx, p->origin) || opening_refused(p, false))
+        return;
+    double rtt = 0;
+    int prior = 0;
+    int64_t newest = 0;
+    int64_t wall = (int64_t)time(NULL) * 1000;
+    double demand = ctx->media_bitrate;
+    if (matches_primary_origin(p)) {
+        for (int n = 0; n < control->num_samples; n++) {
+            const struct mp_curl_sample *sample = &control->samples[n];
+            if (sample->source == 2 && sample->winner && sample->http_version == 11 &&
+                sample->updated_ms > newest && sample->updated_ms <= wall + 5000 &&
+                wall - sample->updated_ms <= INT64_C(604800000) &&
+                demand >= sample->demand_bps * .67 && demand <= sample->demand_bps * 1.5 &&
+                sample->ordered_bps >= demand / 8)
+            {
+                newest = sample->updated_ms;
+                prior = sample->requests;
+                rtt = sample->path_rtt_ms;
+            }
+        }
+    }
+    if (!strcmp(p->origin, ctx->preconnect_origin) && ctx->preconnect_rtt_ms > 0)
+        rtt = ctx->preconnect_rtt_ms;
+    curl_off_t connected = 0, resolved = 0;
+    long redirects = 0;
+    curl_easy_getinfo(p->curl, CURLINFO_REDIRECT_COUNT, &redirects);
+    if (redirects)
+        return;
+    if (curl_easy_getinfo(p->curl, CURLINFO_CONNECT_TIME_T, &connected) == CURLE_OK &&
+        curl_easy_getinfo(p->curl, CURLINFO_NAMELOOKUP_TIME_T, &resolved) == CURLE_OK &&
+        connected > resolved)
+        rtt = (connected - resolved) / 1000.;
+    if (rtt <= 0)
+        return;
+    p->opening_planned = true;
+    if (rtt < 100 || demand / 8 * rtt / 1000 < (1 << 20))
+        return;
+    // A count of streams on a multiplexed socket is not a socket count.
+    if (!prior && p->http_mode != 2 && base_http_version(p->url, p->http_limit) != CURL_HTTP_VERSION_1_1)
+        return;
+    struct mp_curl_startup_input input = {
+        .max_requests = MPMIN(p->lane_limit, 16),
+        .fixed_requests = p->opts->fixed_requests ? p->opts->fixed_requests : prior,
+        .independent = true, .demand_bps = demand, .rtt_ms = rtt,
+    };
+    int count = mp_curl_controller_startup_requests(NULL, &input);
+    count = MPMIN(count, 1 + spare_connections(p));
+    for (int n = 1; n < count; n++) {
+        struct warm_request *warm = ta_znew(NULL, struct warm_request);
+        if (!warm)
+            break;
+        CURL *c = curl_easy_init();
+        if (!c) {
+            talloc_free(warm);
+            break;
+        }
+        warm->opening = true;
+        warm->ref = (struct curl_handle_ref){
+            .kind = CURL_HANDLE_WARM, .p = p, .handle = c, .blocked = true,
+            .started_ns = mp_time_ns(), .fresh_connection = true,
+        };
+        curl_easy_setopt(c, CURLOPT_PRIVATE, &warm->ref);
+        curl_easy_setopt(c, CURLOPT_URL, p->origin);
+        curl_easy_setopt(c, CURLOPT_NOBODY, 1L);
+        curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
+        curl_easy_setopt(c, CURLOPT_ALTSVC_CTRL, 0L);
+        curl_easy_setopt(c, CURLOPT_HSTS_CTRL, (long)CURLHSTS_ENABLE);
+        curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, (long)MPCLAMP(4 * rtt, 500, 5000));
+        apply_connection_identity(c, p->global, p->net_opts, ctx->hw_aes);
+        curl_easy_setopt(c, CURLOPT_OPENSOCKETFUNCTION, open_socket_cb);
+        curl_easy_setopt(c, CURLOPT_OPENSOCKETDATA, c);
+        if (!p->opts->allow_home) {
+            curl_easy_setopt(c, CURLOPT_PREREQFUNCTION, check_peer);
+            curl_easy_setopt(c, CURLOPT_PREREQDATA, c);
+        }
+#if HAVE_SOCKET_PROBES
+        curl_easy_setopt(c, CURLOPT_CLOSESOCKETFUNCTION, close_socket_cb);
+        curl_easy_setopt(c, CURLOPT_CLOSESOCKETDATA, ctx);
+#endif
+        if (ctx->share)
+            curl_easy_setopt(c, CURLOPT_SHARE, ctx->share);
+        if (start_transfer(&warm->ref) != CURLM_OK) {
+            curl_easy_cleanup(c);
+            talloc_free(warm);
+            break;
+        }
+        // A prior HTTP/1.1 win may have preceded the first automatic
+        // ALPN negotiation here. Only warm independent connections.
+        curl_easy_setopt(c, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+        warm->next = ctx->warm;
+        ctx->warm = warm;
     }
 }
 

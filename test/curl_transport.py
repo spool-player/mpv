@@ -4763,6 +4763,36 @@ class CurlTransport(unittest.TestCase):
 
             player.play(origin.url, loaded=pause, timeout=20)
 
+    def test_a_known_distant_origin_connects_before_the_first_answer(self):
+        for rtt, parallel in ((300., True), (27., False), (0., False)):
+            with self.subTest(rtt=rtt), Origin(size=6 << 20, latency=.025, per_lane=4 << 20,
+                    wav=HEAVY_WAV) as origin, contextlib.closing(Player(LIBRARY, **{
+                        "http-header-fields": "Authorization: Bearer fixture"})) as player:
+                seen = []
+                sample = {"requests": 4, "http-version": 11, "range-bytes": 64 << 10,
+                          "ordered-bytes-per-second": 10000000, "ttfb-ms": 330., "path-rtt-ms": rtt,
+                          "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3,
+                          "demand-bps": 60000000, "winner": 1}
+
+                def first_reply(handler, start, end):
+                    if seen:
+                        return
+                    if parallel:
+                        deadline = time.monotonic() + 3
+                        while len(origin.heads) < 3 and time.monotonic() < deadline:
+                            time.sleep(.01)
+                    seen.append(len(origin.heads))
+
+                origin.range_response = first_reply
+                player.configure(1, max_requests=4, http_mode=2, delivery_bitrate=60000000.,
+                                 primary_origin=origin.url.rsplit("/", 1)[0], transport_samples=[sample])
+                result = player.play(origin.url, timeout=15)
+                self.assertEqual(seen, [3 if parallel else 0])
+                self.assertLessEqual(result["metrics"]["peak-active-requests"], 4)
+                self.assertFalse(any(auth for method, auth in origin.authorizations if method == "HEAD"))
+                if parallel:
+                    self.assertTrue(set(origin.heads) & set(origin.peers[1:]))
+
     def test_a_preconnect_carries_the_first_request(self):
         # The app knows the server before it knows the file. The connection it
         # asks for then must be the one the load's first request goes out on,

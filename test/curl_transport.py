@@ -1190,6 +1190,21 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(metrics["selected-requests"], 2)
             self.assertGreaterEqual(metrics["consumer-delivered-bytes"], len(origin.payload))
 
+    def test_a_long_outage_does_not_end_parallel_requests(self):
+        # Longer than the five retries of a single transfer.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=8 << 20, latency=.02, per_lane=1 << 20, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+
+            def lose_network(player):
+                with origin.offline():
+                    time.sleep(9)
+
+            result = player.play(origin.url, loaded=lose_network, timeout=25)
+            self.assertEqual(result["metrics"]["selected-requests"], 4)
+
     def test_two_outages_in_a_row_are_no_connection_limit(self):
         options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}

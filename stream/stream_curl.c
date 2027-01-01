@@ -6198,9 +6198,13 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
     bool closed = !status && (code == CURLE_GOT_NOTHING || code == CURLE_RECV_ERROR ||
                               code == CURLE_SEND_ERROR || code == CURLE_COULDNT_CONNECT);
     bool served = p->last_body_ns >= ref->started_ns;
-    bool extra = range && p->selected_requests > 1 && (served || p->learning_active) &&
-                 (status == 403 || status == 429 || status == 503 || closed);
     int *attempts = range ? &range->retry_count : &p->retry_count;
+    // The refusals of one batch arrive one by one. Meanwhile an admitted
+    // request can finish, and the last refusal finds nobody else at work.
+    bool burst = p->retry.peer_served && !*attempts && ref->started_ns <= p->retry.refusal_ns &&
+                 (status == 429 || status == 503);
+    bool extra = range && ((p->selected_requests > 1 && (served || p->learning_active)) || burst) &&
+                 (status == 403 || status == 429 || status == 503 || closed);
     if (p->retry.refusal_ns && *attempts && !served && (!status || status >= 500)) {
         p->retry.outage = true;
         p->retry.peer_served = false;

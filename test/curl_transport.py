@@ -1210,6 +1210,38 @@ class CurlTransport(unittest.TestCase):
             self.assertLess(result["seconds"], 9)
             self.assertEqual(result["metrics"]["selected-requests"], 2)
 
+    def test_a_late_refusal_belongs_to_the_same_batch(self):
+        # One connection is admitted. It has finished its range when the
+        # last of the three others, slow to connect, is refused.
+        with Origin(size=4 << 20, latency=.02, per_lane=16 << 20, etag='"file"') as origin:
+            refused = []
+            connections = []
+            late = threading.local()
+
+            def delay(path, headers):
+                # A thread serves one connection. The first one is admitted.
+                if not hasattr(late, "turn"):
+                    late.turn = len(connections)
+                    connections.append(path)
+                    if 1 <= late.turn <= 3:
+                        time.sleep(.06 * late.turn)
+                return True
+
+            def reject(path, start):
+                if 1 <= late.turn <= 3:
+                    refused.append(start)
+                    return 429, 10
+
+            origin.allow_headers = delay
+            origin.reject = reject
+            origin.payload = origin.pcm
+            options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                       "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                result = player.play(origin.url, timeout=20)
+            self.assertEqual(len(refused), 3)
+            self.assertLess(result["seconds"], 9)
+
     def test_refused_parallel_range_falls_back_before_refresh(self):
         # WAV probing also seeks while a request is active. A strict server
         # can still count the cancelled request when that seek reaches it.

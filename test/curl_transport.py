@@ -2052,7 +2052,7 @@ class CurlTransport(unittest.TestCase):
                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
                    "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "5"}
         with Origin(size=12 << 20, latency=.01, per_lane=4 << 20,
-                    etag='"v1"') as origin, \
+                    etag='"v1"', nagle=False) as origin, \
                 contextlib.closing(Player(LIBRARY, **options)) as player:
             origin.payload = origin.pcm
             attempts = []

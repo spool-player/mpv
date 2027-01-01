@@ -1070,6 +1070,18 @@ class CurlTransport(unittest.TestCase):
                     self.assertEqual(result["metrics"]["selected-requests"], limit)
                     self.assertEqual(origin.excess_connections, refused)
 
+    def test_a_queueing_server_does_not_hold_up_the_first_picture(self):
+        # One connection is served. Playback needs more than the first
+        # request brings, and that arrives after the batch has been opened.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1", "ao-null-untimed": "no",
+                   "cache-pause-initial": "yes", "cache-pause-wait": ".2"}
+        with Origin(size=12 << 20, latency=.02, per_lane=8 << 20, etag='"file"', wav=HEAVY_WAV,
+                    connection_limit=1, excess=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            result = player.play(origin.url, timeout=14)
+            self.assertTrue(origin.limited.is_set())
+            self.assertLess(result["first-progress-seconds"], 5)
+
     def test_one_lost_handshake_is_no_lesson_for_the_next_film(self):
         options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
                    "curl-max-request-size": "256KiB", "demuxer": "rawaudio",

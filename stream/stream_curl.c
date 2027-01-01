@@ -6471,6 +6471,10 @@ static void on_done(struct priv *p, CURLcode code)
         p->refreshing = false;
         if (p->dynamic_supported) {
             p->primary_done = true;
+            // It is the first range of the opening batch. Others that are
+            // still without an answer now may be waiting for its connection.
+            if (p->dynamic_started && p->request_start == p->primary_end)
+                p->served_ranges++;
             if (!p->dynamic_started)
                 start_dynamic(p);
             if (p->dynamic_started) {

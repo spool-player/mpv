@@ -578,6 +578,7 @@ struct priv {
     int recover_requests;
     bool response_ok;          // current response matches the requested bytes
     bool reply_ranged;         // current response is a 206 byte range
+    bool whole_file;           // ask for the file without a range
     bool reply_eof;            // current response marks the end of the file
 
     // Parallel ranged prefetch. Transfers write straight into an ordered
@@ -1064,6 +1065,7 @@ static void apply_playback_state(struct curl_ctx *ctx);
 static void stop_dynamic(struct priv *p);
 static void on_dynamic_done(struct dynamic_request *request, CURLcode code);
 static void fallback_dynamic(struct priv *p);
+static void refresh_link(struct priv *p);
 static void request_failed(struct priv *p, int error);
 static void update_adaptation(struct priv *p);
 static void clear_warm_requests(struct priv *p);
@@ -1872,7 +1874,7 @@ static void add_stream(void *arg)
         return;
     }
     p->ring_allocation = p->buffer_size;
-    p->buffer = talloc_size(NULL, p->buffer_size);
+    p->buffer = ta_alloc_size(NULL, p->buffer_size);
     if (!p->buffer) {
         mp_curl_budget_release_raw(&ctx->budget, p->ring_allocation);
         p->ring_allocation = 0;
@@ -2862,7 +2864,9 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 ref->p->seekable && ref->p->reply_ranged && ref->p->response_ok) {
                 curl_off_t expected = -1;
                 curl_easy_getinfo(ref->handle, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &expected);
-                if (expected >= 0 && ref->p->request_received < expected)
+                // A range is never empty.
+                if (!ref->p->request_received ||
+                    (expected >= 0 && ref->p->request_received < expected))
                     result = CURLE_PARTIAL_FILE;
             }
             if (result == CURLE_OK && ref->kind == CURL_HANDLE_DYNAMIC) {
@@ -4491,10 +4495,10 @@ static void probe_http(struct priv *p, struct bstr line)
     // A request with an explicit start offset must be honored by the server,
     // and any partial reply must start where it was asked to: its bytes go to
     // the reader at the requested offset.
-    uint64_t response_start = 0;
+    uint64_t response_start = 0, response_end = 0;
     bool range_ok = resp == 206 &&
         parse_content_range(header_value(p->curl, "Content-Range"),
-                            &response_start, &(uint64_t){0}, &(int64_t){0}) &&
+                            &response_start, &response_end, &(int64_t){0}) &&
         response_start == (uint64_t)p->start_offset;
     if ((resp == 206 || p->start_offset > 0) && !range_ok) {
         MP_ERR(p, "Server ignored range request at offset %" PRId64 "\n",
@@ -4513,6 +4517,17 @@ static void probe_http(struct priv *p, struct bstr line)
     // so byte ranges from the server don't line up with consumer offsets.
     p->seekable = !compressed && !mp_icy_active(p->icy) &&
                   (resp == 206 || accept_ranges);
+
+    // Nothing can be requested after such a range. Unless it is all the
+    // caller wants, drop it and ask for the file in one piece.
+    if (resp == 206 && !p->seekable && response_end != p->request_end) {
+        if (p->whole_file || p->start_offset || p->request_end) {
+            MP_ERR(p, "Server sent only a part of an encoded stream\n");
+            goto done;
+        }
+        p->whole_file = true;
+        return;
+    }
 
     uint64_t range_start = 0;
     uint64_t range_end = 0;
@@ -4670,6 +4685,8 @@ static size_t header_callback(char *buffer, size_t size, size_t nitems, void *us
         validate_http_response(p, line);
     else
         probe_http(p, line);
+    if (!p->probed && p->whole_file && p->reply_ranged)
+        return 0; // on_done() starts again
     return bytes;
 }
 
@@ -4801,7 +4818,7 @@ static void start_request(struct priv *p)
 
     uint64_t start = p->request_start;
 
-    bool ranged = !p->probed || p->seekable;
+    bool ranged = p->probed ? p->seekable : !p->whole_file;
     bool chunked = ranged && p->opts->max_request_size > 0 && !p->long_request;
     bool capped = ranged && p->request_end > 0;
 
@@ -4831,8 +4848,9 @@ static void start_request(struct priv *p)
             end = MPMIN(end, p->content_size - 1);
         if (capped)
             end = MPMIN(end, p->request_end - 1);
+        // The queue begins there, however long this request becomes.
         if (p->dynamic_started && p->primary_end > start)
-            end = MPMIN(end, p->primary_end - 1);
+            end = p->primary_end - 1;
         snprintf(range, sizeof(range), "%" PRIu64 "-%" PRIu64, start, end);
         curl_easy_setopt(p->curl, CURLOPT_RANGE, range);
         p->primary_end = end == UINT64_MAX ? 0 : end + 1;
@@ -4842,6 +4860,7 @@ static void start_request(struct priv *p)
         p->primary_end = 0;
     } else {
         curl_easy_setopt(p->curl, CURLOPT_RANGE, NULL);
+        p->primary_end = 0;
     }
     if (p->deferred == start_dynamic)
         p->deferred = NULL;
@@ -5473,6 +5492,14 @@ static void update_adaptation(struct priv *p)
         ctx->selected_requests = p->selected_requests;
 }
 
+// A refused primary waits for its new link. Only refresh_link() starts it
+// again, and it drops the queue as well.
+static void defer_fallback(struct priv *p)
+{
+    if (p->deferred != refresh_link)
+        p->deferred = fallback_dynamic;
+}
+
 // Start (or retry) the transfer of a range on an idle slot. With a strong
 // validator a retry resumes after the bytes already stored; without one it
 // re-reads the whole range and verifies the stored prefix.
@@ -5485,7 +5512,7 @@ static bool start_range_transfer(struct dynamic_request *request,
     if (!request->curl) {
         request->curl = setup_curl(&request->ref);
         if (!request->curl) {
-            p->deferred = fallback_dynamic;
+            defer_fallback(p);
             return false;
         }
     }
@@ -5519,7 +5546,7 @@ static bool start_range_transfer(struct dynamic_request *request,
         range->request = NULL;
         MP_WARN(p, "could not schedule parallel range: %s\n",
                 curl_multi_strerror(result));
-        p->deferred = fallback_dynamic;
+        defer_fallback(p);
         return false;
     }
     MP_TRACE(p, "prefetching range %" PRIu64 "-%" PRIu64 "\n",
@@ -5811,7 +5838,7 @@ static void grow_ranges(struct priv *p)
     if (p->copying || count >= 4096 || p->ordered_pos != p->queue_pos ||
         mp_curl_budget_raw_available(&p->ctx->budget) <= MPMIN(1 << 20, p->ctx->budget.baseline / 4))
         return;
-    struct range_desc *ranges = talloc_zero_array(NULL, struct range_desc, 2 * count);
+    struct range_desc *ranges = ta_znew_array(NULL, struct range_desc, 2 * count);
     if (!ranges)
         return;
     for (int n = 0; n < count; n++)
@@ -5889,7 +5916,7 @@ static struct range_desc *queue_next_range(struct priv *p, uint64_t bytes)
                 mp_mutex_unlock(&p->mtx);
                 return NULL;
             }
-            range->data = talloc_size(NULL, needed);
+            range->data = ta_alloc_size(NULL, needed);
             if (!range->data) {
                 mp_curl_budget_release_raw(&p->ctx->budget, needed - reserved);
                 p->last_reason = 9;
@@ -6477,7 +6504,7 @@ static bool retain_warm_request(struct dynamic_request *request)
     // recent flight beyond the handshake.
     if (rtt <= 0 || capacity <= 0 || remaining > capacity * (3 * rtt))
         return false;
-    struct warm_request *warm = talloc_zero(NULL, struct warm_request);
+    struct warm_request *warm = ta_znew(NULL, struct warm_request);
     if (!warm)
         return false;
     for (struct curl_slist *header = p->range_headers; header; header = header->next) {
@@ -6574,7 +6601,7 @@ static bool prepare_range_headers(struct priv *p)
             goto fail;
         headers = next;
     }
-    char *condition = talloc_asprintf(NULL, "If-Range: %s", p->validator);
+    char *condition = ta_asprintf(NULL, "If-Range: %s", p->validator);
     if (!condition)
         goto fail;
     struct curl_slist *next = curl_slist_append(headers, condition);
@@ -6660,8 +6687,8 @@ static void start_dynamic(struct priv *p)
     p->num_ranges = ranges;
     // Descriptor slots and active request slots are independent. Storage is
     // admitted per range, so the configured maximum never multiplies memory.
-    p->requests = talloc_zero_array(NULL, struct dynamic_request, count);
-    p->ranges = talloc_zero_array(NULL, struct range_desc, ranges);
+    p->requests = ta_znew_array(NULL, struct dynamic_request, count);
+    p->ranges = ta_znew_array(NULL, struct range_desc, ranges);
     if (!p->requests || !p->ranges) {
         talloc_free(p->ranges);
         talloc_free(p->requests);
@@ -6850,7 +6877,7 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
         // Only the subsequent single request can establish expiry.
         if (range) {
             p->requests_before_refusal = MPMAX(p->recover_requests, p->selected_requests);
-            p->deferred = fallback_dynamic;
+            defer_fallback(p);
             return true;
         }
         long followed = 0;
@@ -6871,7 +6898,7 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
     // the traffic of an account is used up. Then a single one gets it too.
     if (status == 509 && !extra && *attempts >= p->opts->max_retries) {
         if (range && p->selected_requests > 1) {
-            p->deferred = fallback_dynamic;
+            defer_fallback(p);
         } else {
             MP_ERR(p, "HTTP 509, bandwidth limit exceeded\n");
             request_failed(p, MPV_ERROR_LOADING_FAILED);
@@ -7035,7 +7062,7 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
 
     if (!aborted) {
         MP_WARN(p, "parallel range failed; continuing with one request\n");
-        p->deferred = fallback_dynamic;
+        defer_fallback(p);
     }
 }
 
@@ -7073,6 +7100,11 @@ static void on_done(struct priv *p, CURLcode code)
     if (p->primary_ref.home_denied && code != CURLE_OK) {
         MP_ERR(p, "Home network connection denied.\n");
         request_failed(p, MPV_ERROR_LOADING_FAILED);
+        return;
+    }
+
+    if (!p->probed && !aborted && p->whole_file && p->reply_ranged) {
+        start_request(p);
         return;
     }
 
@@ -7118,22 +7150,18 @@ static void on_done(struct priv *p, CURLcode code)
         p->retry_count = 0;
         p->refreshing = false;
         if (p->dynamic_supported) {
-            p->primary_done = true;
+            p->primary_done = p->request_start == p->primary_end;
             // It is the first range of the opening batch. Others that are
             // still without an answer now may be waiting for its connection.
-            if (p->dynamic_started && p->request_start == p->primary_end)
+            if (p->dynamic_started && p->primary_done)
                 p->served_ranges++;
             if (!p->dynamic_started)
                 start_dynamic(p);
             if (p->dynamic_started) {
-                if (p->request_start != p->primary_end) {
+                if (!p->primary_done) {
                     // A valid capped suffix may need several primary replies
                     // before reaching the already scheduled queue boundary.
-                    if (received && p->request_start < p->primary_end) {
-                        start_request(p);
-                    } else {
-                        p->deferred = fallback_dynamic;
-                    }
+                    start_request(p);
                     return;
                 }
                 fill_dynamic(p);
@@ -7501,7 +7529,10 @@ static int curl_seek(struct stream *s, int64_t pos)
 static int64_t curl_get_size(struct stream *s)
 {
     struct priv *p = s->priv;
-    return p->content_size;
+    mp_mutex_lock(&p->mtx);
+    int64_t size = p->content_size;
+    mp_mutex_unlock(&p->mtx);
+    return size;
 }
 
 static void promote_stream(void *arg)
@@ -7878,6 +7909,9 @@ static int open_curl_transport(struct demuxer *demuxer, AVIOContext **pb_out,
         if ((e = av_dict_get(*options, "end_offset", NULL, 0)))
             oa.end_offset = strtoll(e->value, NULL, 10);
     }
+    // Nothing would be requested, and curl_open() waits for an answer.
+    if (oa.offset < 0 || (oa.end_offset > 0 && oa.offset >= oa.end_offset))
+        return AVERROR(EINVAL);
 
     if (!is_protocol_allowed(demuxer->log, *cs, whitelist, blacklist))
         return AVERROR(EINVAL);

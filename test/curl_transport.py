@@ -11,6 +11,7 @@ import array
 import base64
 import contextlib
 import ctypes
+import gzip
 import hashlib
 import http.server
 import json
@@ -18,6 +19,7 @@ import math
 import os
 import pathlib
 import platform
+import random
 import re
 import shutil
 import socket
@@ -2593,6 +2595,128 @@ class CurlTransport(unittest.TestCase):
                 self.assertIsNotNone(origin.fault_range)
                 self.assertEqual(metrics["selected-requests"], 1)
                 self.assertEqual(output.read_bytes(), origin.pcm)
+
+    def assert_stream_bytes(self, url, expected, **options):
+        # Written out before any demuxer could pad, skip or seek.
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / "stream"
+            player = Player(LIBRARY, **{"stream-dump": output, **options})
+            player.command("loadfile", url)
+            deadline = time.monotonic() + 15
+            while (event := player.lib.mpv_wait_event(player.handle, .1).contents).id != 7:
+                # A player stuck in a dump cannot be closed either.
+                self.assertLess(time.monotonic(), deadline, "the stream does not end")
+            error = ctypes.cast(event.data, ctypes.POINTER(EndFile)).contents.error
+            player.close()
+            self.assertEqual(error, 0)
+            actual = output.read_bytes()
+            self.assertEqual(len(actual), len(expected))
+            self.assertTrue(actual == expected)
+
+    def test_a_compressed_range_does_not_end_the_file(self):
+        # An object store serves ranges of the file as it was uploaded.
+        # Subtitles grow when unpacked, other files are long when packed.
+        for name, data in (("unpacked", b"0:00:01.00 a line of subtitles\n" * 20000),
+                           ("packed", random.Random(0).randbytes(1 << 20))):
+            with self.subTest(long=name), Origin() as origin:
+                origin.payload = gzip.compress(data)
+
+                def packed(handler, start, end):
+                    ranged = "Range" in handler.headers
+                    handler.send_response(206 if ranged else 200)
+                    if ranged:
+                        handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                    handler.send_header("Content-Encoding", "gzip")
+                    handler.send_header("Content-Length", str(end - start))
+                    handler.end_headers()
+                    handler.wfile.write(origin.payload[start:end])
+                    return True
+
+                origin.range_response = packed
+                self.assert_stream_bytes(origin.url, data)
+
+    @staticmethod
+    def send_part(handler, payload, start, end, length):
+        # The header promises start to end, the body has only this length.
+        handler.send_response(206)
+        handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(payload)}")
+        handler.send_header("Content-Length", str(length))
+        handler.end_headers()
+        handler.wfile.write(payload[start:start + length])
+        return True
+
+    def test_a_link_expires_for_two_requests_at_once(self):
+        # The first reply leaves a gap before the queue. The request for it
+        # and a later range are refused together, the earlier request first.
+        gap, late = 100000, 1 << 20
+        with Origin(size=4096) as entry, Origin(size=2 << 20, per_lane=0) as media:
+            entry.redirects["/fixture.wav"] = media.url + "?old"
+            waiting, both = {}, threading.Condition()
+
+            def expire(handler, start, end):
+                if handler.path.endswith("?new") or gap < start < late:
+                    return False
+                if not start:
+                    return self.send_part(handler, media.payload, start, end, gap)
+                with both:
+                    waiting[start] = handler.connection
+                    if len(waiting) == 2:
+                        entry.redirects["/fixture.wav"] = media.url + "?new"
+                        for offset in sorted(waiting):
+                            waiting[offset].sendall(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n")
+                        both.notify_all()
+                    else:
+                        both.wait_for(lambda: len(waiting) == 2, 5)
+                return True
+
+            media.range_response = expire
+            self.assert_stream_bytes(entry.url, media.payload, **{
+                "curl-fixed-requests": "2", "referrer": entry.url})
+            self.assertEqual(len(waiting), 2)
+
+    def test_a_long_first_reply_leaves_no_gap_before_the_queue(self):
+        # The server sends twice the range asked for and loses the connection.
+        # The queue starts after all of it, further than the next request goes.
+        with Origin(size=2 << 20, per_lane=0) as origin:
+            def twice(handler, start, end):
+                if start:
+                    return False
+                handler.send_response(206)
+                handler.send_header("Content-Range", f"bytes 0-{2 * end - 1}/{len(origin.payload)}")
+                handler.send_header("Content-Length", str(2 * end))
+                handler.end_headers()
+                handler.wfile.write(origin.payload[:100000])
+                handler.close_connection = True
+                return True
+
+            origin.range_response = twice
+            self.assert_stream_bytes(origin.url, origin.payload, **{"curl-fixed-requests": "2"})
+
+    def test_an_empty_range_is_asked_for_again(self):
+        for name, empty in (("opening", 0), ("rest of the opening", 100000)):
+            with self.subTest(request=name), Origin(size=1 << 20, per_lane=0) as origin:
+                replies = []
+
+                def part(handler, start, end):
+                    if start == empty and start not in replies:
+                        replies.append(start)
+                        return self.send_part(handler, origin.payload, start, end, 0)
+                    if not start and empty:
+                        return self.send_part(handler, origin.payload, start, end, empty)
+                    return False
+
+                origin.range_response = part
+                self.assert_stream_bytes(origin.url, origin.payload, **{"curl-fixed-requests": "2"})
+                self.assertEqual(replies, [empty])
+
+    def test_an_empty_hls_byte_range_is_skipped(self):
+        with Origin(size=4096) as origin, contextlib.closing(Player(LIBRARY)) as player:
+            origin.playlists["/list.m3u8"] = (b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
+                b"#EXTINF:1,\n#EXT-X-BYTERANGE:0@100\nempty.aac\n"
+                b"#EXTINF:1,\npart.aac\n#EXT-X-ENDLIST\n")
+            # One second of silent AAC-LC in ADTS frames.
+            origin.payload = bytes.fromhex("fff14c8001bffc211004608c1c") * 47
+            player.play(origin.url.replace("/fixture.wav", "/list.m3u8"), timeout=8)
 
     def test_range_reply_longer_than_its_range_is_rejected(self):
         # A chunked 206 has no Content-Length to stop it. Bytes past the end

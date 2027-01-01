@@ -126,9 +126,15 @@ void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint
 
 uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64_t rtt)
 {
-    if (!f || cold(f, now, rtt))
+    if (!f || !f->last_ns)
         return 14600;
     uint64_t bytes = f->current > f->previous ? f->current : f->previous;
+    // The sender's congestion window is unknown. Estimate a halving
+    // for each idle retransmission timeout, down to the initial flight.
+    int64_t timeout = rtt > SECOND / 10 ? 2 * rtt : SECOND / 5;
+    int64_t periods = (now - f->last_ns) / timeout;
+    while (periods-- > 0 && bytes > 14600)
+        bytes /= 2;
     return bytes > 14600 ? bytes : 14600;
 }
 

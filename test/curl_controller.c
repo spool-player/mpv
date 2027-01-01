@@ -486,8 +486,13 @@ static void only_recent_delivery_earns_a_larger_piece(void)
     mp_curl_flight_add(&flight, SECOND + rtt / 2, rtt, 96 * 1024);
     mp_curl_flight_add(&flight, SECOND + rtt, rtt, 16384);
     uint64_t busy = mp_curl_flight_bytes(&flight, SECOND + rtt, rtt);
-    uint64_t idle = mp_curl_flight_bytes(&flight, SECOND + 4 * rtt, rtt);
+    uint64_t idle = mp_curl_flight_bytes(NULL, SECOND, rtt);
     assert(busy == 256 * 1024 && idle == 14600);
+    assert(mp_curl_flight_bytes(&flight, SECOND + 2 * rtt, rtt) == busy);
+    assert(mp_curl_flight_bytes(&flight, SECOND + 4 * rtt, rtt) == busy / 2);
+    assert(mp_curl_flight_bytes(&flight, SECOND + 5 * rtt, rtt) == busy / 4);
+    assert(mp_curl_flight_bytes(&flight, SECOND + 11 * rtt, rtt) == idle);
+    assert(mp_curl_flight_bytes(&flight, SECOND + 11 * rtt, 3 * rtt) == busy / 2);
     // Seven cold lanes have to cover the whole decoder and cache reserve.
     uint64_t share = mp_curl_restart_piece(4 * MIB, 9 * MIB, idle, 7 * idle);
     assert(share * 7 >= 9 * MIB && share * 6 < 9 * MIB);

@@ -4671,7 +4671,7 @@ static void size_ranges(struct priv *p)
     // cache. A small baseline can give at most a quarter to this batch.
     if (p->building_reserve && lanes > 1 && !p->controller.preferred &&
         (p->primary_ref.http_version == 11 || p->auto_prefer_h1 || p->split_h2) &&
-        p->next_schedule > p->primary_end && p->next_schedule >= p->restart_end)
+        p->ordered_pos - p->primary_end >= p->segment_size && p->next_schedule >= p->restart_end)
     {
         uint64_t batch = MPMIN(1 << 20, p->ctx->budget.baseline / 4);
         uint64_t share = mp_curl_range_share(batch, 1, lanes);

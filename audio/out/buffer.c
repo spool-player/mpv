@@ -148,6 +148,7 @@ static int read_buffer(struct ao *ao, void **data, int samples, bool *eof,
             memcpy((char *)data[n] + pos * ao->sstride,
                    fdata[n], copy * ao->sstride);
         }
+        ao_post_process_data(ao, data, pos, copy, mp_aframe_get_gain(p->pending));
         mp_aframe_skip_samples(p->pending, copy);
         pos += copy;
         *eof = false;
@@ -158,7 +159,8 @@ static int read_buffer(struct ao *ao, void **data, int samples, bool *eof,
             return 0;
         void **pd = (void *)mp_aframe_get_data_rw(p->pending);
         if (pd)
-            ao_post_process_data(ao, pd, mp_aframe_get_size(p->pending));
+            ao_post_process_data(ao, pd, 0, mp_aframe_get_size(p->pending),
+                                 mp_aframe_get_gain(p->pending));
         return 1;
     }
 
@@ -171,7 +173,6 @@ static int read_buffer(struct ao *ao, void **data, int samples, bool *eof,
         }
     }
 
-    ao_post_process_data(ao, data, pos);
     return pos;
 }
 

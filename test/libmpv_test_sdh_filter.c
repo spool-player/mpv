@@ -77,6 +77,12 @@ static void test_sdh_filter(char *file, char *path, char *harder)
         }
         }
     }
+
+    // Each ASS rebuild needs the same packets while playback is paused.
+    set_property_string("embeddedfonts", "no");
+    check_string("sub-text", expect);
+    set_property_string("embeddedfonts", "yes");
+    check_string("sub-text", expect);
 }
 
 int main(int argc, char *argv[])

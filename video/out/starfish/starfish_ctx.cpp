@@ -48,6 +48,7 @@ extern "C" {
 }
 
 #include "starfish_backend.h"
+#include "starfish_clock.h"
 #include "starfish_json.h"
 
 namespace {
@@ -65,13 +66,14 @@ constexpr int64_t CLOCK_SAMPLE_SLOW_NS = 50LL * 1000 * 1000;
 constexpr int64_t CLOCK_BACKWARD_TOLERANCE_NS = 100LL * 1000 * 1000;
 constexpr int64_t CLOCK_FED_VIDEO_SLACK_NS = 500LL * 1000 * 1000;
 constexpr int64_t CLOCK_FRESHNESS_NS = 250LL * 1000 * 1000;
-constexpr int64_t CLOCK_EXPORT_STABLE_WINDOW_NS = 250LL * 1000 * 1000;
-constexpr double CLOCK_EXPORT_MIN_RATE = 0.80;
-constexpr double CLOCK_EXPORT_MAX_RATE = 1.20;
 constexpr int64_t CLOCK_SEGMENT_TOLERANCE_NS = 5LL * 1000 * 1000 * 1000;
 constexpr int64_t WORKER_STATUS_PERIOD_NS = 1000LL * 1000 * 1000;
 constexpr int64_t FAILURE_WAKE_PERIOD_NS = 250LL * 1000 * 1000;
 constexpr int64_t BUFFERLOW_STARVED_LOG_NS = 5000LL * 1000 * 1000;
+constexpr auto LOAD_TIMEOUT = std::chrono::seconds(10);
+constexpr auto UNLOAD_TIMEOUT = std::chrono::seconds(2);
+constexpr int MAX_RATE_ATTEMPTS = 3;
+constexpr int64_t RATE_RETRY_NS = 250LL * 1000 * 1000;
 constexpr auto WORKER_IDLE_WAIT = std::chrono::milliseconds(20);
 constexpr auto BUFFERFULL_BACKOFF = std::chrono::milliseconds(25);
 
@@ -204,9 +206,15 @@ struct starfish_ctx {
 
   /* pipeline state */
   pipeline_state state = pipeline_state::IDLE;
+  std::chrono::steady_clock::time_point transition_deadline;
   bool play_requested = true;
   int play_rate_millis = 1000;
   bool play_rate_dirty = true;
+  int rate_attempts = 0;
+  int64_t rate_retry_ns = 0;
+  int64_t rate_call_ns = 0;
+  double prior_rate = 1.0;
+  double rate_call_pts = 0.0;
   bool need_segment = false;
   bool flush_requested = false;
   bool unload_requested = false;
@@ -659,6 +667,8 @@ static void prepare_segment_timeline_locked(starfish_ctx *ctx,
                                             int64_t start_pts_ns,
                                             const char *reason) {
   ctx->started = false;
+  ctx->fed_video_pts_ns = INT64_MIN;
+  ctx->fed_audio_pts_ns = INT64_MIN;
   ctx->current_pts_ns = start_pts_ns == INT64_MIN ? 0 : start_pts_ns;
   ctx->video_clock_base_pts_ns = INT64_MIN;
   ctx->video_clock_base_host_ns = 0;
@@ -666,6 +676,7 @@ static void prepare_segment_timeline_locked(starfish_ctx *ctx,
   ctx->play_after_preroll_target_ns = INT64_MIN;
   ctx->ready_frames.clear();
   ctx->clock_sample_valid = false;
+  ctx->rate_call_ns = 0;
   ctx->clock_export_ready = false;
   ctx->clock_stability_probe_pts_ns = INT64_MIN;
   ctx->clock_stability_probe_host_ns = 0;
@@ -704,6 +715,7 @@ static void restart_loaded_pipeline_locked(starfish_ctx *ctx,
   mp_warn(ctx->log, "Starfish restarting pipeline after %s\n",
           reason ? reason : "backend failure");
   ctx->state = pipeline_state::UNLOADING;
+  ctx->transition_deadline = std::chrono::steady_clock::now() + UNLOAD_TIMEOUT;
   lk.unlock();
   const bool ok = sf_backend_unload(ctx->backend);
   lk.lock();
@@ -736,8 +748,10 @@ static bool try_start_load(starfish_ctx *ctx,
                            std::unique_lock<std::mutex> &lk) {
   if (!can_load(ctx))
     return false;
-  if (ctx->window_id.empty() && !ensure_acb(ctx))
+  if (ctx->window_id.empty() && !ensure_acb(ctx)) {
+    mark_pipeline_failed_locked(ctx, "load-failed");
     return false;
+  }
 
   const int64_t first_video_pts_ns = ctx->video_queue.empty()
                                      ? 0
@@ -777,11 +791,12 @@ static bool try_start_load(starfish_ctx *ctx,
 
   std::string payload = starfish_json_build_load(&p);
   ctx->state = pipeline_state::LOADING;
+  ctx->transition_deadline = std::chrono::steady_clock::now() + LOAD_TIMEOUT;
   ctx->ended = false;
   ctx->failure_reason.clear();
   ctx->last_failure_wake_ns = 0;
   ctx->eos_pushed = false;
-  ctx->eos_pending = false;
+  // A short stream can already have queued its EOF before Load starts.
   prepare_segment_timeline_locked(ctx, load_pts_ns, "initial-load");
 
   mp_info(ctx->log,
@@ -805,8 +820,8 @@ static bool try_start_load(starfish_ctx *ctx,
   lk.lock();
 
   if (!ok) {
+    // The failed-state branch wakes clients with the session lock released.
     mark_pipeline_failed_locked(ctx, "load-failed");
-    wake_all(ctx);
     return false;
   }
   return true;
@@ -850,6 +865,57 @@ static bool delayed_play_ready_locked(starfish_ctx *ctx) {
   return true;
 }
 
+static void send_rate_locked(starfish_ctx *ctx, std::unique_lock<std::mutex> &lk) {
+  const int rate = ctx->play_rate_millis;
+  const int attempt = ++ctx->rate_attempts;
+  const int64_t now = mp_time_ns();
+  lk.unlock();
+  bool ok = sf_backend_set_play_rate(ctx->backend, rate, true);
+  lk.lock();
+  mp_info(ctx->log, "Starfish SetPlayRate requested=%.3f attempt=%d returned=%d\n",
+          rate / 1000.0, attempt, ok);
+  // A new request resets the attempt count while the SDK is unlocked.
+  if (ctx->rate_attempts != attempt)
+    return;
+
+  ctx->play_rate_dirty = !ok;
+  ctx->rate_retry_ns = ok ? 0 : mp_time_ns() + RATE_RETRY_NS;
+  ctx->rate_call_ns = 0;
+  if (ok && ctx->play_requested && ctx->prior_rate != rate / 1000.0) {
+    ctx->rate_call_ns = now;
+    ctx->rate_call_pts = ctx->clock_sample_valid
+        ? ctx->clock_sample_pts + ctx->prior_rate * ((now - ctx->clock_sample_host_ns) / 1e9)
+        : MP_NOPTS_VALUE;
+  }
+}
+
+static bool play_locked(starfish_ctx *ctx, std::unique_lock<std::mutex> &lk) {
+  // Play can restore the previous speed, and a new segment can drop it.
+  // Prime immediately before Play and check the result again afterwards.
+  bool changed = ctx->play_rate_dirty && !ctx->rate_attempts;
+  if (!changed)
+    ctx->prior_rate = 1.0;
+  bool primed = ctx->state == pipeline_state::LOADED && ctx->rate_attempts &&
+                ctx->play_rate_millis == 1000;
+  ctx->rate_attempts = primed ? 1 : 0;
+  if (ctx->play_rate_millis != 1000 || changed) {
+    const pipeline_state before = ctx->state;
+    send_rate_locked(ctx, lk);
+    // The lock was released: an error, a seek or closing goes first.
+    if (ctx->state != before || ctx->stop || ctx->flush_requested ||
+        ctx->unload_requested)
+      return true;
+  }
+
+  ctx->state = pipeline_state::PLAYING;
+  lk.unlock();
+  bool ok = sf_backend_play(ctx->backend);
+  lk.lock();
+  if (ok)
+    send_rate_locked(ctx, lk);
+  return ok;
+}
+
 static bool maybe_start_delayed_play_locked(starfish_ctx *ctx,
                                             std::unique_lock<std::mutex> &lk) {
   if (!delayed_play_ready_locked(ctx))
@@ -858,22 +924,10 @@ static bool maybe_start_delayed_play_locked(starfish_ctx *ctx,
   const int64_t target_ns = ctx->play_after_preroll_target_ns;
   ctx->play_after_preroll_pending = false;
   ctx->play_after_preroll_target_ns = INT64_MIN;
-  pipeline_state prev = ctx->state;
-  ctx->state = pipeline_state::PLAYING;
-  const int play_rate_millis = ctx->play_rate_millis;
-  ctx->play_rate_dirty = false;
-
-  lk.unlock();
-  bool ok = sf_backend_play(ctx->backend);
-  sf_backend_set_play_rate(ctx->backend, play_rate_millis, true);
-  lk.lock();
-
+  bool ok = play_locked(ctx, lk);
   if (!ok) {
       mp_warn(ctx->log, "Starfish delayed Play failed target=%.3f\n", (double)target_ns / 1e9);
-      if (!ctx->stop && !ctx->flush_requested)
-          ctx->state = prev;
-      ctx->play_after_preroll_pending = true;
-      ctx->play_after_preroll_target_ns = target_ns;
+      mark_pipeline_failed_locked(ctx, "play-failed");
   } else {
     mp_info(ctx->log, "Starfish Play after preroll target=%.3f fed=%.3f\n",
             (double)target_ns / 1e9, (double)ctx->fed_video_pts_ns / 1e9);
@@ -950,7 +1004,9 @@ static feed_result try_drain(starfish_ctx *ctx,
   if (stream == STARFISH_STREAM_AUDIO && ctx->started &&
       ctx->clock_sample_valid)
     max_ahead_ns = ctx->audio_feed_ahead_ns;
-  if (ctx->current_pts_ns != INT64_MIN &&
+  // The first video packet establishes the actual segment start. It may
+  // be several seconds beyond the requested seek time (e.g. a long GOP).
+  if (!ctx->need_segment && ctx->current_pts_ns != INT64_MIN &&
       packet.pts_ns - ctx->current_pts_ns > max_ahead_ns)
     return feed_result::BLOCKED;
 
@@ -1036,7 +1092,11 @@ static feed_result try_drain(starfish_ctx *ctx,
   ctx->last_feed_media_pts_ns = packet.pts_ns;
   ctx->last_feed_sdk_pts_ns = bp.pts_ns;
 
-  if (ctx->stop || ctx->unload_requested || ctx->flush_requested)
+  // A synchronous error callback or a concurrent reset can discard this
+  // packet while Feed is running. Never account it against a new queue.
+  if (ctx->stop || ctx->unload_requested || ctx->flush_requested ||
+      !is_loaded_state(ctx->state) || queue->empty() ||
+      queue->front().data != packet.data)
     return feed_result::BLOCKED;
 
   if (r == SF_BACKEND_FEED_BUFFER_FULL || r == SF_BACKEND_FEED_RETRY) {
@@ -1269,12 +1329,11 @@ static void sample_clock_if_due(starfish_ctx *ctx,
           sample.host_time_ns - ctx->clock_stability_probe_host_ns;
       const int64_t pts_delta_ns =
           new_ns - ctx->clock_stability_probe_pts_ns;
-      if (wall_delta_ns >= CLOCK_EXPORT_STABLE_WINDOW_NS) {
+      if (starfish_clock_window_complete(wall_delta_ns, ctx->play_rate_millis)) {
         const double rate = pts_delta_ns > 0
                                 ? (double)pts_delta_ns / wall_delta_ns
                                 : 0.0;
-        if (pts_delta_ns >= 0 && rate >= CLOCK_EXPORT_MIN_RATE &&
-            rate <= CLOCK_EXPORT_MAX_RATE) {
+        if (starfish_clock_rate_stable(rate, ctx->play_rate_millis)) {
           ctx->clock_export_ready = true;
           mp_info(ctx->log,
                   "Starfish clock export ready pts=%.3f window=%.3f rate=%.3f\n",
@@ -1290,6 +1349,30 @@ static void sample_clock_if_due(starfish_ctx *ctx,
     ctx->clock_stability_probe_host_ns = sample.host_time_ns;
   }
   new_ns = accept_clock_sample_locked(ctx, new_ns, sample.host_time_ns, true);
+  if (ctx->rate_call_ns) {
+    // After Play there may be no pre-call sample. Start with the first
+    // frame on the new timeline, never a projection across a seek or pause.
+    if (ctx->rate_call_pts == MP_NOPTS_VALUE) {
+      ctx->rate_call_ns = ctx->clock_sample_host_ns;
+      ctx->rate_call_pts = ctx->clock_sample_pts;
+    }
+    double elapsed = (ctx->clock_sample_host_ns - ctx->rate_call_ns) / 1e9;
+    double delta = ctx->clock_sample_pts - ctx->rate_call_pts;
+    double change = ctx->play_rate_millis / 1000.0 - ctx->prior_rate;
+    double frame = ctx->fps > 0 ? 1.0 / ctx->fps : 0.05;
+    // Wait for 50 ms of separation from the old trajectory, one frame
+    // and enough margin for the SDK call and clock sampling.
+    if (elapsed > 0 && std::copysign(1.0, change) * (delta - elapsed * ctx->prior_rate) > 0.05) {
+      mp_info(ctx->log, "Starfish first rate change requested=%.3f baseline=%.3f "
+              "observed_ms=%.1f confirmed attempt=%d\n",
+              ctx->play_rate_millis / 1000.0, ctx->prior_rate,
+              (now - ctx->rate_call_ns) / 1e6, ctx->rate_attempts);
+      ctx->rate_call_ns = 0;
+    } else if (elapsed > 0.05 / std::abs(change) + frame / ctx->prior_rate + 0.1) {
+      ctx->rate_call_ns = 0;
+      ctx->play_rate_dirty = ctx->rate_attempts < MAX_RATE_ATTEMPTS;
+    }
+  }
   if (ctx->clock_export_ready && !ctx->started) {
       queue_first_displayed_frame_locked(ctx, new_ns);
       lk.unlock();
@@ -1385,6 +1468,7 @@ static void apply_unload_locked(starfish_ctx *ctx,
   ctx->eos_pushed = false;
   ctx->ended = false;
   clear_queues_locked(ctx);
+  ctx->transition_deadline = std::chrono::steady_clock::now() + UNLOAD_TIMEOUT;
   ctx->state = call_unload ? pipeline_state::UNLOADING
                            : pipeline_state::IDLE;
 
@@ -1430,6 +1514,25 @@ static void worker_loop(starfish_ctx *ctx) {
       continue;
     }
 
+    // An accepted SDK command may never receive its completion event.
+    // Recovery unloads have no caller waiting in starfish_ctx_unload().
+    if ((ctx->state == pipeline_state::LOADING ||
+         ctx->state == pipeline_state::UNLOADING) &&
+        std::chrono::steady_clock::now() >= ctx->transition_deadline) {
+      if (ctx->state == pipeline_state::LOADING) {
+        mp_warn(ctx->log, "Starfish LOADCOMPLETED timeout\n");
+        mark_pipeline_failed_locked(ctx, "load-timeout");
+      } else {
+        mp_warn(ctx->log, "Starfish UNLOADCOMPLETED timeout, forcing IDLE\n");
+        ctx->state = pipeline_state::IDLE;
+        ctx->cv.notify_all();
+        lk.unlock();
+        wake_all(ctx);
+        lk.lock();
+      }
+      continue;
+    }
+
     if (can_load(ctx)) {
       if (!try_start_load(ctx, lk))
         continue;
@@ -1465,16 +1568,16 @@ static void worker_loop(starfish_ctx *ctx) {
       if (ctx->state == pipeline_state::PLAYING && ctx->started)
         maybe_log_worker_status_locked(ctx, "periodic");
 
-      if (ctx->play_rate_dirty) {
-        const int play_rate_millis = ctx->play_rate_millis;
-        ctx->play_rate_dirty = false;
-        lk.unlock();
-        const bool ok = sf_backend_set_play_rate(ctx->backend,
-                                                 play_rate_millis, true);
-        lk.lock();
-        if (!ok)
-          mp_warn(ctx->log, "Starfish SetPlayRate failed rate=%.3f\n",
-                  play_rate_millis / 1000.0);
+      // Keep the original 1x command before initial segment setup. Other
+      // preroll and paused requests go directly through play_locked().
+      bool initial_rate = ctx->state == pipeline_state::LOADED && ctx->need_segment &&
+                          ctx->play_rate_millis == 1000 && ctx->prior_rate == 1.0 &&
+                          !ctx->rate_attempts;
+      bool playing = ctx->state == pipeline_state::PLAYING && ctx->play_requested &&
+                     !ctx->need_segment && !ctx->play_after_preroll_pending;
+      if (ctx->play_rate_dirty && (initial_rate || playing) &&
+          ctx->rate_attempts < MAX_RATE_ATTEMPTS && mp_time_ns() >= ctx->rate_retry_ns) {
+        send_rate_locked(ctx, lk);
         continue;
       }
 
@@ -1488,7 +1591,7 @@ static void worker_loop(starfish_ctx *ctx) {
         lk.lock();
         if (!ok) {
           mp_warn(ctx->log, "Starfish Pause failed\n");
-          ctx->state = pipeline_state::PLAYING;
+          mark_pipeline_failed_locked(ctx, "pause-failed");
         } else {
           mp_info(ctx->log, "Starfish Pause (user)\n");
         }
@@ -1498,17 +1601,10 @@ static void worker_loop(starfish_ctx *ctx) {
           !ctx->need_segment && !ctx->play_after_preroll_pending &&
           (ctx->state == pipeline_state::PAUSED ||
            ctx->state == pipeline_state::LOADED)) {
-        pipeline_state prev = ctx->state;
-        ctx->state = pipeline_state::PLAYING;
-        const int play_rate_millis = ctx->play_rate_millis;
-        ctx->play_rate_dirty = false;
-        lk.unlock();
-        bool ok = sf_backend_play(ctx->backend);
-        sf_backend_set_play_rate(ctx->backend, play_rate_millis, true);
-        lk.lock();
+        bool ok = play_locked(ctx, lk);
         if (!ok) {
           mp_warn(ctx->log, "Starfish Play failed\n");
-          ctx->state = prev;
+          mark_pipeline_failed_locked(ctx, "play-failed");
         } else {
           mp_info(ctx->log, "Starfish Play (user)\n");
         }
@@ -1562,9 +1658,12 @@ static void worker_loop(starfish_ctx *ctx) {
           ctx->audio_queue.empty()) {
         ctx->eos_pushed = true;
         lk.unlock();
-        if (!sf_backend_push_eos(ctx->backend))
-          mp_warn(ctx->log, "Starfish pushEOS failed\n");
+        const bool ok = sf_backend_push_eos(ctx->backend);
         lk.lock();
+        if (!ok && !ctx->ended) {
+          mp_warn(ctx->log, "Starfish pushEOS failed\n");
+          mark_pipeline_failed_locked(ctx, "eos-failed");
+        }
         ctx->eos_pending = false;
         continue;
       }
@@ -1615,7 +1714,8 @@ static void worker_loop(starfish_ctx *ctx) {
              (is_loaded_state(ctx->state) &&
               ((should_feed_packets_locked(ctx) &&
                 (!ctx->video_queue.empty() || !ctx->audio_queue.empty())) ||
-               (ctx->eos_pending && !ctx->eos_pushed) ||
+               (ctx->eos_pending && !ctx->eos_pushed &&
+                ctx->video_queue.empty() && ctx->audio_queue.empty()) ||
                (ctx->play_requested &&
                 !ctx->need_segment && !ctx->play_after_preroll_pending &&
                 (ctx->state == pipeline_state::PAUSED ||
@@ -1640,9 +1740,12 @@ static void backend_event_cb(void *opaque, enum sf_backend_event_type type,
   bool wake_audio = false;
   const int64_t event_host_ns = mp_time_ns();
 
-  if (ctx->state == pipeline_state::UNLOADING &&
-      type != SF_EVENT_UNLOAD_COMPLETED)
+  if (ctx->state == pipeline_state::IDLE || ctx->state == pipeline_state::FAILED ||
+      (ctx->state == pipeline_state::UNLOADING && type != SF_EVENT_UNLOAD_COMPLETED))
     return;
+
+  if (type == SF_EVENT_UNLOAD_COMPLETED && ctx->state != pipeline_state::UNLOADING)
+    type = SF_EVENT_ERROR;
 
   switch (type) {
   case SF_EVENT_FRAME_READY:
@@ -1655,11 +1758,10 @@ static void backend_event_cb(void *opaque, enum sf_backend_event_type type,
     ctx->state = pipeline_state::LOADED;
     ctx->need_segment = true;
     ctx->ended = false;
-    const char *media_id = sf_backend_get_media_id(ctx->backend);
     sf_backend_acb *acb = ctx->acb;
     if (acb) {
       lk.unlock();
-      sf_backend_acb_attach(acb, media_id);
+      sf_backend_acb_attach(acb, ctx->backend);
       lk.lock();
     }
     wake_video = true;
@@ -1704,6 +1806,8 @@ static void backend_event_cb(void *opaque, enum sf_backend_event_type type,
     wake_audio = true;
     break;
   case SF_EVENT_END_OF_STREAM:
+    if (!ctx->eos_pushed || ctx->flush_requested)
+      break;
     mp_info(ctx->log, "Starfish StateUpdate: ENDOFSTREAM\n");
     ctx->ended = true;
     wake_video = true;
@@ -1849,7 +1953,7 @@ bool starfish_ctx_unload(struct starfish_ctx *ctx) {
         ctx->unload_requested = true;
       ctx->cv.notify_all();
       const auto deadline =
-          std::chrono::steady_clock::now() + std::chrono::seconds(2);
+          std::chrono::steady_clock::now() + UNLOAD_TIMEOUT;
       while ((ctx->state != pipeline_state::IDLE || ctx->unload_requested) &&
              !ctx->stop) {
         if (ctx->cv.wait_until(lk, deadline) == std::cv_status::timeout)
@@ -1865,6 +1969,13 @@ bool starfish_ctx_unload(struct starfish_ctx *ctx) {
       clear_queues_locked(ctx);
     }
     ctx->video_codec.clear();
+    ctx->width = ctx->height = 0;
+    ctx->fps = 0;
+    ctx->fps_num = 0;
+    ctx->fps_den = 1;
+    ctx->pending_seek_target = false;
+    ctx->seek_target_valid = false;
+    ctx->dropped_frames = 0;
     ctx->ended = false;
   }
   ctx->cv.notify_all();
@@ -1973,6 +2084,12 @@ bool starfish_ctx_set_playback_speed(struct starfish_ctx *ctx, double speed) {
     const int rate = (int)llround(speed * 1000.0);
     if (ctx->play_rate_millis == rate)
       return true;
+    mp_info(ctx->log, "Starfish requested rate=%.3f\n", rate / 1000.0);
+    if (!ctx->play_rate_dirty)
+      ctx->prior_rate = ctx->play_rate_millis / 1000.0;
+    ctx->rate_attempts = 0;
+    ctx->rate_retry_ns = 0;
+    ctx->rate_call_ns = 0;
     ctx->play_rate_millis = rate;
     ctx->play_rate_dirty = true;
   }
@@ -2064,6 +2181,20 @@ bool starfish_ctx_enable_generated_dovi(struct starfish_ctx *ctx) {
   ctx->dv_bl_present = true;
   ctx->dv_bl_signal_compatibility_id = 1;
   return true;
+}
+
+// The player decides whether to wait for the AO. Only the AO knows the
+// format, and a running pipeline cannot change its Load configuration.
+void starfish_ctx_set_audio_expected(struct starfish_ctx *ctx, bool expected) {
+  std::lock_guard<std::mutex> lk(ctx->lock);
+  if (ctx->state != pipeline_state::IDLE)
+    return;
+  ctx->need_audio = expected;
+  if (!expected) {
+    ctx->audio_queue.clear();
+    ctx->audio_queue_bytes = 0;
+    ctx->cv.notify_all();
+  }
 }
 
 bool starfish_ctx_configure_audio_passthrough(struct starfish_ctx *ctx,
@@ -2294,6 +2425,7 @@ bool starfish_ctx_pause(struct starfish_ctx *ctx) {
     ctx->clock_stability_probe_pts_ns = INT64_MIN;
     ctx->clock_stability_probe_host_ns = 0;
     ctx->last_clock_attempt_ns = 0;
+    ctx->rate_call_ns = 0;
     ctx->play_requested = false;
   }
   ctx->cv.notify_all();
@@ -2369,6 +2501,12 @@ bool starfish_ctx_push_eos(struct starfish_ctx *ctx) {
     std::lock_guard<std::mutex> lk(ctx->lock);
     if (ctx->eos_pushed)
       return true;
+    // No keyframe made it through the decoder. There is no pipeline to
+    // drain and no SDK event that could wake the decoder at EOF.
+    if (ctx->state == pipeline_state::IDLE && ctx->video_queue.empty()) {
+      ctx->ended = true;
+      return true;
+    }
     ctx->eos_pending = true;
     ctx->ended = false;
   }
@@ -2428,14 +2566,16 @@ int64_t starfish_ctx_take_dropped_frames(struct starfish_ctx *ctx) {
 }
 
 bool starfish_ctx_get_video_clock(struct starfish_ctx *ctx, double *pts,
-                                  int64_t *host_time_ns) {
-  if (!ctx || !pts || !host_time_ns)
+                                  int64_t *host_time_ns, bool *provisional,
+                                  bool *buffering) {
+  if (!ctx || !pts || !host_time_ns || !provisional || !buffering)
     return false;
   std::lock_guard<std::mutex> lk(ctx->lock);
-  if (ctx->state != pipeline_state::PLAYING || !ctx->started)
+  if (ctx->state != pipeline_state::PLAYING || ctx->need_segment ||
+      ctx->flush_requested || !ctx->play_requested)
     return false;
-  if (!ctx->clock_export_ready)
-    return false;
+  *provisional = !ctx->started || !ctx->clock_export_ready;
+  *buffering = ctx->bufferlow_active;
 
   const int64_t now = mp_time_ns();
   if (ctx->clock_sample_valid) {

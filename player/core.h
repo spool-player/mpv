@@ -30,6 +30,7 @@
 #include "options/options.h"
 #include "osdep/als.h"
 #include "osdep/threads.h"
+#include "starfish_rate.h"
 #include "sub/osd.h"
 #include "video/mp_image.h"
 #include "video/out/vo.h"
@@ -198,6 +199,7 @@ struct ao_chain {
     struct mp_filter *queue_filter;
     struct mp_filter *ao_filter;
     double ao_resume_time;
+    float file_gain; // ReplayGain and volume-gain, for the frames of this file
 
     bool out_eof;
     double last_out_pts;
@@ -358,6 +360,8 @@ typedef struct MPContext {
     bool display_sync_active;
     double audio_drift_compensation;
     double avd_filtered;
+    struct starfish_rates starfish_rates;
+    struct starfish_rate_probe starfish_probe;
     int64_t starfish_audio_sync_last_ns;
     int64_t starfish_audio_sync_last_log_ns;
     int64_t starfish_audio_sync_start_ns;
@@ -424,6 +428,7 @@ typedef struct MPContext {
     double last_idle_tick;
     double next_cache_update;
     double next_curl_update; // next playback state report to the transport
+    double curl_restart_deadline;
 
     double sleeptime; // number of seconds to sleep before next iteration
 
@@ -494,6 +499,10 @@ typedef struct MPContext {
 
     // --- Owned by MPContext
     mp_thread open_thread;
+    bool switching_file;
+    struct playlist_entry *prepared_entry;
+    struct mpv_global *open_global, *demux_global;
+    double open_offset, open_reserve;
     bool open_active; // open_thread is a valid thread handle, all setup
     atomic_bool open_done;
     // --- All fields below are immutable while open_active is true.
@@ -503,6 +512,9 @@ typedef struct MPContext {
     char *open_format;
     int open_url_flags;
     bool open_for_prefetch;
+    bool open_allow_playlist;
+    bool open_rebase;
+    double open_target; // MP_NOPTS_VALUE for normal opens and playlist prefetch
     bool demuxer_changed;
     // --- All fields below are owned by open_thread, unless open_done was set
     //     to true.
@@ -534,6 +546,7 @@ struct mp_abort_entry {
 
 // audio.c
 void reset_audio_state(struct MPContext *mpctx);
+void clear_starfish_rates(struct MPContext *mpctx);
 void mark_starfish_audio_sync_seek(struct MPContext *mpctx);
 void prepare_starfish_audio_resume(struct MPContext *mpctx);
 void reinit_audio_chain(struct MPContext *mpctx);
@@ -590,6 +603,15 @@ void prepare_playlist(struct MPContext *mpctx, struct playlist *pl, bool overwri
 void autoload_external_files(struct MPContext *mpctx, struct mp_cancel *cancel);
 struct track *select_default_track(struct MPContext *mpctx, int order, enum stream_type type);
 void prefetch_next(struct MPContext *mpctx);
+struct prepared_state {
+    bool failed, full, eof, low, covered, missed;
+    int64_t bytes;
+    double seconds, rate, fill, position;
+};
+bool mp_prepare_file(struct MPContext *mpctx, struct playlist_entry *entry, double target, double offset, double reserve);
+bool mp_prepared_state(struct MPContext *mpctx, struct prepared_state *state);
+bool mp_commit_prepared(struct MPContext *mpctx, double *position);
+void mp_discard_prepared(struct MPContext *mpctx);
 void update_lavfi_complex(struct MPContext *mpctx);
 void update_vo_chain_el_pair(struct MPContext *mpctx);
 

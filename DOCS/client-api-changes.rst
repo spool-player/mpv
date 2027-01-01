@@ -33,9 +33,15 @@ API changes
 ::
 
  --- Spool fork ---
- 2.7    - add MPV_RENDER_PARAM_BACKEND for selecting the render API backend.
-        - expose mpv_initialize_opts(): apply command-line overrides after
+ 2.9    - distinguish network read interruptions with MPV_ERROR_NETWORK.
+ 2.8    - expose mpv_initialize_opts() to apply command-line overrides after
           config parsing and before input, script and video initialization.
+        - expose mpv_get_audio_decode_cpu_time_ns() for decoder diagnostics.
+        - add MPV_RENDER_API_TYPE_VULKAN, MPV_RENDER_PARAM_VULKAN_INIT_PARAMS
+          and MPV_RENDER_PARAM_VULKAN_IMAGE for caller-owned images.
+ --- mpv 0.43.0 ---
+ 2.7    - add MPV_RENDER_PARAM_RENDERER to select the renderer
+        - use the gpu-next renderer by default
  --- mpv 0.42.0 ---
  2.6    - add MPV_RENDER_API_TYPE_D3D11 render API backend, along with
           MPV_RENDER_PARAM_D3D11_INIT_PARAMS and MPV_RENDER_PARAM_D3D11_FBO,

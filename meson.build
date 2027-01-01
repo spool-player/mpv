@@ -280,8 +280,8 @@ sources = files(
     'video/out/placebo/utils.c',
     'video/out/vo_gpu_next.c',
     'video/out/gpu_next/context.c',
-    'video/out/gpu_next/video.c',
     'video/out/gpu_next/libmpv_gpu_next.c',
+    'video/out/gpu_next/video.c',
 
     ## osdep
     'osdep/io.c',
@@ -347,7 +347,8 @@ features += {'darwin': darwin}
 features += {'posix': posix}
 features += {'dos-paths': win32, 'win32': win32}
 
-mswin_flags = ['-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00', '-DUNICODE',
+# NTDDI 0x0A000003 is Windows 10 1703. Without it the headers hide SIO_TCP_INFO.
+mswin_flags = ['-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00', '-DNTDDI_VERSION=0x0A000003', '-DUNICODE',
                '-DCOBJMACROS', '-DINITGUID', '-DNOMINMAX',
                '-D_USE_MATH_DEFINES', '-DWIN32_LEAN_AND_MEAN',
                '-D_CRT_DECLARE_NONSTDC_NAMES', '-D_CRT_NONSTDC_NO_WARNINGS',
@@ -405,6 +406,7 @@ endif
 win32_threads = get_option('win32-threads').require(win32)
 
 features += {'win32-threads': win32_threads.allowed()}
+features += {'pr-set-timerslack': cc.has_header_symbol('sys/prctl.h', 'PR_SET_TIMERSLACK')}
 if not features['win32-threads']
     pthreads = dependency('threads')
     sources += files('osdep/threads-posix.c')
@@ -413,7 +415,6 @@ if not features['win32-threads']
                                          'pthread_condattr_setclock',
                                          args: '-D_GNU_SOURCE',
                                          dependencies: pthreads)}
-    features += {'pr-set-timerslack': cc.has_header_symbol('sys/prctl.h', 'PR_SET_TIMERSLACK')}
     dependencies += pthreads
 endif
 
@@ -539,6 +540,9 @@ else
                               starfish_playerfactory.found() and
                               starfish_acb.found() and
                               starfish_gobject.found()}
+    if starfish_opt.enabled() and not features['starfish']
+        error('Starfish requires libplayerAPIs, libpf-1.0, libAcbAPI and gobject-2.0')
+    endif
     if features['starfish']
         starfish_deps = [starfish_playerapis, starfish_playerfactory,
                          starfish_acb, starfish_gobject]
@@ -692,8 +696,11 @@ libcurl = dependency('libcurl', version: '>= 8.21.0',
 features += {'libcurl': libcurl.found()}
 if features['libcurl']
     dependencies += [libcurl]
+    if win32
+        dependencies += cc.find_library('ws2_32')
+    endif
     sources += files('demux/avio_crypto.c',
-                     'stream/stream_curl.c', 'stream/curl_controller.c', 'stream/curl_budget.c', 'stream/curl_policy.c')
+                     'stream/stream_curl.c', 'stream/curl_controller.c', 'stream/curl_budget.c', 'stream/curl_policy.c', 'stream/curl_link.c')
 endif
 
 cdda_opt = get_option('cdda').require(
@@ -1745,6 +1752,7 @@ if features['cocoa'] and features['swift']
                            'osdep/mac/event_helper.swift',
                            'osdep/mac/input_helper.swift',
                            'osdep/mac/log_helper.swift',
+                           'osdep/mac/menu.swift',
                            'osdep/mac/menu_bar.swift',
                            'osdep/mac/option_helper.swift',
                            'osdep/mac/precise_timer.swift',
@@ -1753,6 +1761,7 @@ if features['cocoa'] and features['swift']
                            'osdep/mac/swift_extensions.swift',
                            'osdep/mac/type_helper.swift',
                            'video/out/mac/common.swift',
+                           'video/out/mac/menu_context.swift',
                            'video/out/mac/title_bar.swift',
                            'video/out/mac/view.swift',
                            'video/out/mac/window.swift')

@@ -359,6 +359,8 @@ static AVDynamicHDRPlus *find_hdr10plus_in_hevc_sei(struct priv *p,
 
     size_t nalu_start = i + header_len;
     uint8_t nal_type = (buf[nalu_start] >> 1) & 0x3F;
+    if (nal_type < 32)
+      break; // the metadata comes before the picture, which is most of the data
     if (nal_type != 39 && nal_type != 40)
       continue;
 
@@ -682,6 +684,13 @@ static bool feed_pending(struct mp_filter *f) {
   if (!p->pending)
     return false;
 
+  // Neither the bitstream filter nor the pipeline takes an empty packet, and
+  // to some filters it even means the end of the stream.
+  if (!p->pending->len) {
+    clear_pending(p);
+    return true;
+  }
+
   if (p->wait_for_keyframe) {
     if (!p->pending->keyframe) {
       MP_INFO(p,
@@ -708,8 +717,11 @@ static bool feed_pending(struct mp_filter *f) {
   size_t size = p->pending->len;
   if (p->bsf) {
     if (!prepare_filtered_packet(p)) {
-      mp_filter_internal_mark_failed(f);
-      return false;
+      // Offering it again would fail again and stop the picture for good.
+      // The frames after a lost keyframe are of no use until the next one.
+      p->wait_for_keyframe = p->pending->keyframe;
+      clear_pending(p);
+      return true;
     }
     data = p->filtered_pkt->data;
     size = p->filtered_pkt->size;

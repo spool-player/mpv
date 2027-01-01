@@ -16,6 +16,7 @@
  */
 
 #include "config.h"
+#include "osdep/mac/compat.h"
 
 #import "osdep/mac/app_bridge_objc.h"
 
@@ -50,11 +51,7 @@ const struct m_sub_options macos_conf = {
             {"toolTip", MAC_MAT_TOOL_TIP},
             {"contentBackground", MAC_MAT_CONTENT_BACKGROUND},
             {"underWindowBackground", MAC_MAT_UNDER_WINDOW_BACKGROUND},
-            {"underPageBackground", MAC_MAT_UNDER_PAGE_BACKGROUND},
-            {"dark", MAC_MAT_DARK},
-            {"light", MAC_MAT_LIGHT},
-            {"mediumLight", MAC_MAT_MEDIUM_LIGHT},
-            {"ultraDark", MAC_MAT_ULTRA_DARK})},
+            {"underPageBackground", MAC_MAT_UNDER_PAGE_BACKGROUND})},
         {"macos-title-bar-color", OPT_COLOR(macos_title_bar_color)},
         {"macos-fs-animation-duration",
             OPT_CHOICE(macos_fs_animation_duration, {"default", -1}),
@@ -88,6 +85,9 @@ const struct m_sub_options macos_conf = {
             {"srgb-linear", MAC_CSP_SRGB_LINEAR},
             {"rgb-linear", MAC_CSP_RGB_LINEAR},
             {"adobe", MAC_CSP_ADOBE})},
+        {"cocoa-cb-renderer", OPT_CHOICE(cocoa_cb_renderer,
+            {"gpu", MAC_RENDERER_GPU},
+            {"gpu-next", MAC_RENDERER_GPU_NEXT})},
         {0}
     },
     .size = sizeof(struct macos_opts),
@@ -103,6 +103,7 @@ const struct m_sub_options macos_conf = {
         .cocoa_cb_sw_renderer = -1,
         .cocoa_cb_10bit_context = true,
         .cocoa_cb_output_csp = MAC_CSP_AUTO,
+        .cocoa_cb_renderer = MAC_RENDERER_GPU_NEXT,
     },
 };
 

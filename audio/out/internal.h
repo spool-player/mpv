@@ -214,7 +214,8 @@ bool ao_chmap_sel_get_def(struct ao *ao, const struct mp_chmap_sel *s,
 void ao_device_list_add(struct ao_device_list *list, struct ao *ao,
                         struct ao_device_desc *e);
 
-void ao_post_process_data(struct ao *ao, void **data, int num_samples);
+void ao_post_process_data(struct ao *ao, void **data, int pos, int num_samples,
+                          float frame_gain);
 
 struct ao_convert_fmt {
     int src_fmt;        // source AF_FORMAT_*

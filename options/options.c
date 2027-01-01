@@ -314,6 +314,7 @@ const struct m_sub_options mp_subtitle_sub_opts = {
         {"sub-fix-timing-keep", OPT_INT(sub_fix_timing_keep)},
         {"sub-stretch-durations", OPT_BOOL(sub_stretch_durations)},
         {"sub-gauss", OPT_FLOAT(sub_gauss), M_RANGE(0.0, 3.0)},
+        {"sub-sdf-release", OPT_BOOL(sub_sdf_release)},
         {"sub-sdf-softness", OPT_FLOAT(sub_sdf_softness), M_RANGE(0.5, 2.0)},
         {"sub-sdf-shadow", OPT_BOOL(sub_sdf_shadow)},
         {"sub-sdf-shadow-core-sigma", OPT_FLOAT(sub_sdf_shadow_core_sigma), M_RANGE(0.1, 4.0)},
@@ -929,6 +930,11 @@ static const m_option_t mp_opts[] = {
     {"term-osd", OPT_CHOICE(term_osd,
         {"force", 1}, {"auto", 2}, {"no", 0}), .flags = UPDATE_OSD},
 
+    {"term-show-tracks", OPT_CHOICE(term_show_tracks,
+        {"all", 0}, {"selected", 1}, {"none", 2})},
+    {"term-show-editions", OPT_CHOICE(term_show_editions,
+        {"all", 0}, {"selected", 1}, {"none", 2})},
+
     {"term-osd-bar", OPT_BOOL(term_osd_bar), .flags = UPDATE_OSD},
     {"term-osd-bar-chars", OPT_STRING(term_osd_bar_chars), .flags = UPDATE_OSD},
     {"term-title", OPT_STRING(term_title), .flags = UPDATE_OSD},
@@ -1074,7 +1080,7 @@ static const struct MPOpts mp_default_opts = {
     .lua_load_select = true,
     .lua_load_positioning = true,
     .lua_load_commands = true,
-#ifndef _WIN32
+#if !defined(_WIN32) && !HAVE_COCOA
     .lua_load_context_menu = true,
 #endif
 #endif

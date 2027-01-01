@@ -24,7 +24,6 @@
 
 #include "common/common.h"
 #include "common/msg.h"
-#include "options/m_option.h"
 #include "sub/draw_bmp.h"
 #include "sub/img_convert.h"
 #include "sub/osd.h"
@@ -37,13 +36,6 @@
 struct priv {
     struct mp_image *next_image;
     struct mp_hwdec_ctx hwctx;
-
-    // The window this plane is embedded in, in physical pixels. MediaCodec
-    // decides nothing about placement -- the embedder sizes the surface to the
-    // frame and centres it -- so the only thing this output needs the geometry
-    // for is knowing where subtitles go, black bars included.
-    int configured_window_width;
-    int configured_window_height;
 
     struct mp_osd_res osd;
     struct mp_draw_sub_cache *draw_cache;
@@ -265,9 +257,42 @@ static int query_format(struct vo *vo, int format)
     return format == IMGFMT_MEDIACODEC;
 }
 
+// MediaCodec decides nothing about placement -- the embedder sizes the surface
+// to the frame and centres it. What this output needs the window's size for,
+// in physical pixels, is where subtitles go, black bars included. It changes
+// while the film runs: a phone is turned or unfolded, or shares its screen.
+static void resize(struct vo *vo)
+{
+    struct priv *p = vo->priv;
+
+    if (vo->opts->android_surface_size.w > 0 && vo->opts->android_surface_size.h > 0) {
+        vo->dwidth = vo->opts->android_surface_size.w;
+        vo->dheight = vo->opts->android_surface_size.h;
+    }
+
+    struct mp_rect src, dst;
+    vo_get_src_dst_rects(vo, &src, &dst, &p->osd);
+    osd_resize(vo->osd, p->osd);
+    p->osd_state_valid = false;
+    vo_event(vo, VO_EVENT_RESIZE);
+
+    MP_VERBOSE(vo, "MediaCodec geometry window=%dx%d video=%dx%d osd=%dx%d "
+                   "margins=%d,%d,%d,%d\n",
+               vo->dwidth, vo->dheight, vo->params ? vo->params->w : 0,
+               vo->params ? vo->params->h : 0, p->osd.w, p->osd.h,
+               p->osd.mt, p->osd.mb, p->osd.ml, p->osd.mr);
+}
+
 static int control(struct vo *vo, uint32_t request, void *data)
 {
     switch (request) {
+    case VOCTRL_EXTERNAL_RESIZE:
+        // Before the first picture there is nothing to place them on yet.
+        if (vo->params) {
+            resize(vo);
+            vo->want_redraw = true;
+        }
+        return VO_TRUE;
     case VOCTRL_REDRAW:
         // VO_CAP_NORETAIN means there is no frame kept to redraw, and none is
         // needed: the video plane holds its last frame by itself. What a
@@ -285,23 +310,7 @@ static int control(struct vo *vo, uint32_t request, void *data)
 
 static int reconfig(struct vo *vo, struct mp_image_params *params)
 {
-    struct priv *p = vo->priv;
-
-    if (p->configured_window_width > 0 && p->configured_window_height > 0) {
-        vo->dwidth = p->configured_window_width;
-        vo->dheight = p->configured_window_height;
-    }
-
-    struct mp_rect src, dst;
-    vo_get_src_dst_rects(vo, &src, &dst, &p->osd);
-    osd_resize(vo->osd, p->osd);
-    p->osd_state_valid = false;
-
-    MP_VERBOSE(vo, "MediaCodec geometry window=%dx%d video=%dx%d osd=%dx%d "
-                   "margins=%d,%d,%d,%d\n",
-               vo->dwidth, vo->dheight, params ? params->w : 0,
-               params ? params->h : 0, p->osd.w, p->osd.h,
-               p->osd.mt, p->osd.mb, p->osd.ml, p->osd.mr);
+    resize(vo);
     return 0;
 }
 
@@ -316,8 +325,6 @@ static void uninit(struct vo *vo)
     av_buffer_unref(&p->hwctx.av_device_ref);
 }
 
-#define OPT_BASE_STRUCT struct priv
-
 const struct vo_driver video_out_mediacodec_embed = {
     .description = "Android (Embedded MediaCodec Surface)",
     .name = "mediacodec_embed",
@@ -330,10 +337,4 @@ const struct vo_driver video_out_mediacodec_embed = {
     .reconfig = reconfig,
     .uninit = uninit,
     .priv_size = sizeof(struct priv),
-    .options = (const struct m_option[]) {
-        {"window-width", OPT_INT(configured_window_width), M_RANGE(0, 16384)},
-        {"window-height", OPT_INT(configured_window_height), M_RANGE(0, 16384)},
-        {0}
-    },
-    .options_prefix = "vo-mediacodec-embed",
 };

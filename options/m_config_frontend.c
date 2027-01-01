@@ -231,6 +231,25 @@ static void restore_backups(struct m_opt_backup **list, struct m_config *config)
     }
 }
 
+void m_config_copy_global(struct m_config *dst, struct m_config *src)
+{
+    mp_assert(dst->num_opts == src->num_opts);
+    for (int n = 0; n < src->num_opts; n++) {
+        struct m_config_option *co = &src->opts[n];
+        if (!co->data)
+            continue;
+        void *value = co->data;
+        for (struct m_opt_backup *b = src->backup_opts; b; b = b->next) {
+            if (b->co->data == co->data)
+                value = b->backup;
+        }
+        if (!m_option_equal(co->opt, dst->opts[n].data, value)) {
+            m_option_copy(co->opt, dst->opts[n].data, value);
+            m_config_cache_write_opt(dst->cache, dst->opts[n].data);
+        }
+    }
+}
+
 void m_config_restore_backups(struct m_config *config)
 {
     restore_backups(&config->backup_opts, config);

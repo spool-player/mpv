@@ -73,6 +73,13 @@ img_utils = static_library('img-utils', 'img_utils.c', include_directories: incd
                            dependencies: [libavcodec, libplacebo], objects: img_utils_objects)
 
 # The actual tests.
+if features['alsa']
+    ao_alsa = executable('ao-alsa', 'ao_alsa.c', include_directories: [incdir, incdir_public],
+                         objects: libmpv.extract_all_objects(recursive: true),
+                         dependencies: dependencies)
+    test('ao-alsa', ao_alsa)
+endif
+
 chmap_files = [
     'audio/chmap_avchannel.c',
     'audio/chmap_sel.c',
@@ -115,6 +122,9 @@ test('linked-list', linked_list)
 
 timer = executable('timer', files('timer.c'), include_directories: incdir, link_with: test_utils)
 test('timer', timer)
+
+starfish_clock = executable('starfish-clock', 'starfish_clock.c', include_directories: incdir)
+test('starfish-clock', starfish_clock)
 
 format = executable('format', files('format.c'), include_directories: incdir, link_with: test_utils)
 test('format', format)
@@ -164,6 +174,8 @@ if features['libcurl']
     test('curl-budget', curl_budget)
     curl_controller = executable('curl-controller', files('curl_controller.c', '../stream/curl_controller.c'), include_directories: incdir, dependencies: libm)
     test('curl-controller', curl_controller)
+    curl_home = executable('curl-home', files('curl_home.c'), include_directories: incdir)
+    test('curl-home', curl_home)
     curl_policy = executable('curl-policy', files('curl_policy.c', '../stream/curl_policy.c'), include_directories: incdir, dependencies: libm)
     test('curl-policy', curl_policy)
     avio_crypto_objects = libmpv.extract_objects('demux/avio_crypto.c')
@@ -236,9 +248,21 @@ if get_option('libmpv')
                 endif
                 transport_env.prepend('LD_PRELOAD', asan, separator: ':')
             endif
-            test('curl-transport', python,
-                 args: [files('curl_transport.py'), '--libmpv', mpvlib.full_path()],
-                 depends: mpvlib, env: transport_env, suite: 'libmpv', timeout: 600)
+            # Twenty minutes of playback, mostly waiting. Each part has its
+            # own servers and takes up to 90 s on a desktop.
+            transport_parts = ['alone']
+            foreach n : range(1, 17)
+                transport_parts += '@0@/16'.format(n)
+            endforeach
+            foreach part : transport_parts
+                test('curl-transport-' + part.replace('/', '-of-'), python,
+                     args: [files('curl_transport.py'), '--libmpv', mpvlib.full_path(), '--part', part],
+                     depends: mpvlib, env: transport_env, suite: 'libmpv', timeout: 400,
+                     is_parallel: part != 'alone')
+            endforeach
+            test('byte-profile', python,
+                 args: [files('byte_profile.py'), '--libmpv', mpvlib.full_path()],
+                 depends: mpvlib, env: transport_env, suite: 'libmpv', timeout: 120)
         endif
     endif
 endif
@@ -278,5 +302,11 @@ if refdir != ''
                                 objects: scale_zimg_objects, dependencies:[libavutil, libavformat, libswscale, jpeg, zimg, libplacebo],
                                 link_with: [img_utils, test_utils])
         test('scale-zimg', scale_zimg, args: [refdir, outdir], suite: 'ffmpeg')
+    endif
+endif
+
+if host_machine.system() == 'linux' and not meson.is_cross_build()
+    if add_languages('cpp', native: false, required: false)
+        subdir('starfish')
     endif
 endif

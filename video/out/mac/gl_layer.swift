@@ -71,7 +71,6 @@ class GLLayer: CAOpenGLLayer {
     unowned var cocoaCB: CocoaCB
     var libmpv: LibmpvHelper { return cocoaCB.libmpv }
 
-    let displayLock = NSLock()
     let cglContext: CGLContextObj
     let cglPixelFormat: CGLPixelFormatObj
     var needsFlip: Bool = false
@@ -183,6 +182,9 @@ class GLLayer: CAOpenGLLayer {
         }
     }
 
+#if compiler(>=6.4)
+    @diagnose(DeprecatedDeclaration, as: ignored, reason: "NSDisableScreenUpdates still used for atomic drawing")
+#endif
     func atomicDrawingStart() {
         if draw == .normal {
             NSDisableScreenUpdates()
@@ -190,6 +192,9 @@ class GLLayer: CAOpenGLLayer {
         }
     }
 
+#if compiler(>=6.4)
+    @diagnose(DeprecatedDeclaration, as: ignored, reason: "NSEnableScreenUpdates still used for atomic drawing")
+#endif
     func atomicDrawingEnd() {
         if draw.rawValue >= Draw.atomic.rawValue {
             NSEnableScreenUpdates()
@@ -220,7 +225,6 @@ class GLLayer: CAOpenGLLayer {
     }
 
     override func display() {
-        displayLock.lock()
         let isUpdate = needsFlip
         super.display()
         CATransaction.flush()
@@ -232,7 +236,6 @@ class GLLayer: CAOpenGLLayer {
             }
             unlockCglContext()
         }
-        displayLock.unlock()
     }
 
     func update(force: Bool = false) {

@@ -100,7 +100,10 @@ struct mpv_render_context {
     bool need_resize;
     bool need_reset;
     bool need_update_external;
+    bool paused;
     struct vo *vo;
+    uint64_t frame_id_offset;       // added to the frame IDs of the VO
+    uint64_t last_frame_id;         // highest ID a frame was passed on with
 
     // --- Mostly immutable after init.
     struct mp_hwdec_devices *hwdec_devs;
@@ -113,36 +116,12 @@ struct mpv_render_context {
     struct mp_vo_opts *vo_opts;
 };
 
-static const struct render_backend_fns *render_backends[] = {
+const struct render_backend_fns *render_backends[] = {
+    &render_backend_gpu_next,
     &render_backend_gpu,
     &render_backend_sw,
     NULL
 };
-
-static const struct render_backend_fns *render_backends_gpu[] = {
-    &render_backend_gpu,
-    NULL
-};
-
-static const struct render_backend_fns *render_backends_gpu_next[] = {
-    &render_backend_gpu_next,
-    NULL
-};
-
-static const struct render_backend_fns **select_render_backends(
-    struct mpv_render_context *ctx, mpv_render_param *params)
-{
-    char *backend = get_mpv_render_param(params, MPV_RENDER_PARAM_BACKEND, NULL);
-    if (!backend || !backend[0])
-        return render_backends;
-    if (strcmp(backend, "gpu") == 0)
-        return render_backends_gpu;
-    if (strcmp(backend, "gpu-next") == 0)
-        return render_backends_gpu_next;
-
-    MP_ERR(ctx, "Unknown render backend '%s'.\n", backend);
-    return NULL;
-}
 
 static void update(struct mpv_render_context *ctx)
 {
@@ -216,15 +195,18 @@ int mpv_render_context_create(mpv_render_context **res, mpv_handle *mpv,
     if (api_type && api_type[0])
         ctx->render_api_type = talloc_strdup(ctx, api_type);
 
-    const struct render_backend_fns **selected_backends =
-        select_render_backends(ctx, params);
-    int err = selected_backends ? MPV_ERROR_NOT_IMPLEMENTED : MPV_ERROR_INVALID_PARAMETER;
-    for (int n = 0; selected_backends && selected_backends[n]; n++) {
+    char *renderer = get_mpv_render_param(params, MPV_RENDER_PARAM_RENDERER, NULL);
+
+    int err = MPV_ERROR_NOT_IMPLEMENTED;
+    for (int n = 0; render_backends[n]; n++) {
+        const char *name = render_backends[n]->renderer;
+        if (name && renderer && strcmp(name, renderer) != 0)
+            continue;
         ctx->renderer = talloc_zero(NULL, struct render_backend);
         *ctx->renderer = (struct render_backend){
             .global = ctx->global,
             .log = ctx->log,
-            .fns = selected_backends[n],
+            .fns = render_backends[n],
         };
         err = ctx->renderer->fns->init(ctx->renderer, params);
         if (err >= 0)
@@ -240,6 +222,9 @@ int mpv_render_context_create(mpv_render_context **res, mpv_handle *mpv,
         mpv_render_context_free(ctx);
         return err;
     }
+
+    if (ctx->renderer->fns->renderer)
+        MP_VERBOSE(ctx, "Using the %s renderer.\n", ctx->renderer->fns->renderer);
 
     ctx->hwdec_devs = ctx->renderer->hwdec_devs;
 
@@ -406,6 +391,9 @@ int mpv_render_context_render(mpv_render_context *ctx, mpv_render_param *params)
         ctx->renderer->fns->reconfig(ctx->renderer, &ctx->img_params);
     ctx->need_reconfig = false;
 
+    if (ctx->renderer->fns->set_paused)
+        ctx->renderer->fns->set_paused(ctx->renderer, ctx->paused);
+
     if (ctx->need_update_external)
         ctx->renderer->fns->update_external(ctx->renderer, ctx->vo);
     ctx->need_update_external = false;
@@ -537,6 +525,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     mp_mutex_lock(&ctx->lock);
     mp_assert(!ctx->next_frame);
     ctx->next_frame = vo_frame_ref(frame);
+    if (frame->num_frames) {
+        ctx->next_frame->frame_id += ctx->frame_id_offset;
+        ctx->last_frame_id = ctx->next_frame->frame_id + frame->num_frames - 1;
+    }
     ctx->expected_flip_count = ctx->flip_count + 1;
     ctx->redrawing = frame->redraw || !frame->current;
     mp_mutex_unlock(&ctx->lock);
@@ -662,7 +654,15 @@ static int control(struct vo *vo, uint32_t request, void *data)
         vo->want_redraw = true;
         return VO_TRUE;
     case VOCTRL_PAUSE:
+        mp_mutex_lock(&ctx->lock);
+        ctx->paused = true;
+        mp_mutex_unlock(&ctx->lock);
         vo->want_redraw = true;
+        return VO_TRUE;
+    case VOCTRL_RESUME:
+        mp_mutex_lock(&ctx->lock);
+        ctx->paused = false;
+        mp_mutex_unlock(&ctx->lock);
         return VO_TRUE;
     case VOCTRL_SET_PANSCAN:
         mp_mutex_lock(&ctx->lock);
@@ -752,7 +752,9 @@ static void uninit(struct vo *vo)
     ctx->need_resize = true;
     ctx->need_update_external = true;
     ctx->need_reset = true;
+    ctx->paused = false;
     ctx->vo = NULL;
+    ctx->frame_id_offset = ctx->last_frame_id;
 
     // The following do not normally need ctx->lock, however, ctx itself may
     // become invalid once we release ctx->lock.
@@ -784,15 +786,15 @@ static int preinit(struct vo *vo)
         return -1;
     }
 
-    vo->render_backend_name = ctx->renderer->fns->name;
-    vo->render_api_name = ctx->render_api_type;
-
     mp_mutex_lock(&ctx->lock);
     ctx->vo = vo;
     ctx->need_resize = true;
     ctx->need_update_external = true;
     mp_mutex_unlock(&ctx->lock);
 
+    vo->render_backend_name = ctx->renderer->fns->renderer ?
+                              ctx->renderer->fns->renderer : "sw";
+    vo->render_api_name = ctx->render_api_type;
     vo->hwdec_devs = ctx->hwdec_devs;
     control(vo, VOCTRL_PREINIT, NULL);
 

@@ -108,6 +108,35 @@ test('libmpv-test-seek-restart', seek_restart,
      args: seek_restart_sample.full_path(), depends: seek_restart_sample,
      suite: 'libmpv')
 
+# A long line every 30 seconds, and one that changes every second.
+write_srt = '''
+import sys
+step, length = int(sys.argv[2]), int(sys.argv[3])
+with open(sys.argv[1], 'w') as f:
+    for t in range(5, 115, step):
+        start, end = ('00:%02d:%02d,000' % divmod(x, 60) for x in (t, t + length))
+        print(t, start + ' --> ' + end, 'line %d' % t, '', sep=chr(10), file=f)
+'''
+
+sub_long = custom_target('sub-long.srt', output: 'sub-long.srt',
+    command: [python, '-c', write_srt, '@OUTPUT@', '30', '12'])
+sub_dense = custom_target('sub-dense.srt', output: 'sub-dense.srt',
+    command: [python, '-c', write_srt, '@OUTPUT@', '1', '1'])
+
+sub_cache_sample = custom_target('subtitle-cache.mkv',
+    output: 'subtitle-cache.mkv',
+    depends: [sub_long, sub_dense],
+    command: [ffmpeg, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=duration=120:size=128x72',
+              '-i', sub_long, '-i', sub_dense, '-map', '0', '-map', '1', '-map', '2',
+              '-g', '25', '-c:v', 'mpeg2video', '-c:s', 'srt', '@OUTPUT@'],
+)
+
+subtitle_cache = executable('libmpv-test-subtitle-cache', '../libmpv_test_subtitle_cache.c',
+                            include_directories: incdir, dependencies: libmpv_dep)
+test('libmpv-test-subtitle-cache', subtitle_cache,
+     args: sub_cache_sample.full_path(), depends: sub_cache_sample,
+     suite: 'libmpv', timeout: 60)
+
 render_timeout = executable('libmpv-test-render-timeout', '../libmpv_render_timeout.c',
                             include_directories: incdir, dependencies: libmpv_dep)
 test('libmpv-test-render-timeout', render_timeout,

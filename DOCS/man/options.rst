@@ -863,8 +863,8 @@ Program Behavior
 
 ``--idle=<no|yes|once>``
     Makes mpv wait idly instead of quitting when there is no file to play.
-    Mostly useful in input mode, where mpv can be controlled through input
-    commands. (Default: ``no``)
+    Default: ``no``. In pseudo-gui mode (see PSEUDO GUI MODE), this defaults to
+    ``yes``.
 
     ``once`` will only idle at start and let the player close once the
     first playlist has finished playing back.
@@ -2753,6 +2753,13 @@ Subtitles
     This also controls some bitmap subtitle overrides, as well as HTML tags in
     formats like SRT, despite the name of the option.
 
+``--sub-ass-override-colors=<yes|no>``
+    Apply the RGB components of ``--sub-color`` to rendered ASS text, including
+    inline colors (default: no). Preserve each part's transparency. Colors
+    used only for outlines or backgrounds in the script's styles are left
+    alone. If a style also uses the same RGB value for text, text takes
+    precedence. This color override applies even with ``--sub-ass-override=no``.
+
 ``--secondary-sub-ass-override=<no|yes|scale|force|strip>``
     Control whether user secondary substyle overrides should be applied. This
     works exactly like ``--sub-ass-override``.
@@ -3009,11 +3016,17 @@ Subtitles
 
         Never applied to text subtitles.
 
+``--sub-sdf-release=<yes|no>``
+    Release expanded image subtitles and their scaling buffers after display
+    (default: no). This saves memory at the cost of rendering again when
+    stepping back into a cached subtitle.
+
 ``--sub-sdf-softness=<0.5-2.0>``
     Set the anti-aliasing ramp width used when reconstructing image subtitles
     with the signed-distance scaler (default: 1.0). Values below 1.0 produce a
-    crisper edge; values above 1.0 produce a softer edge. Downscaling always
-    uses exact area coverage and is unaffected by this option.
+    crisper edge and values above 1.0 produce a softer edge. When either
+    dimension is reduced below 98% of its source size, the scaler uses area
+    coverage and ignores this option.
 
 ``--sub-sdf-shadow=<yes|no>``
     Add an analytic two-layer black shadow while reconstructing image
@@ -3035,8 +3048,6 @@ Subtitles
 ``--sub-sdf-shadow-dither=<yes|no>``
     Apply triangular-PDF output dithering to partial shadow coverage to prevent
     visible banding (default: yes).
-
-
 
 ``--sub-gray``
     Convert image subtitles to grayscale. Can help to make yellow DVD/Vobsubs
@@ -3071,8 +3082,11 @@ Subtitles
     How ``--sub-image-color`` is applied (default: replace).
 
     :replace: The glyph fill becomes exactly the requested color.
-    :retint:  Each palette entry keeps its own lightness and takes the hue and
-              chroma of the requested color. Preserves gradient fills.
+    :retint:  Keep the fill's lightness and apply the requested hue and chroma.
+              An outline color override fades out toward the fill.
+
+    Both modes preserve the original palette alpha values. A nonzero target
+    alpha enables recoloring without changing the opacity of the subtitle.
 
 ``--sub-image-outline-color=<color>``
     Recolor the outline and shadow of image subtitles (default: fully
@@ -3089,30 +3103,24 @@ Subtitles
     anchored so that the bottom of its ink sits at ``--sub-pos``, matching how
     ``--sub-pos`` positions text subtitles.
 
-    :none:         Do not reposition; only clamp within the frame.
-    :bottom-block: Reposition only the block that starts out in the lower third
-                   of the visible video. Leaves translated signs and other
-                   top-of-frame text where the author put it.
-    :all:          Treat every measured image object as one subtitle layout.
-                   Objects separated by screen-sized horizontal gaps on the
-                   same authored line are kept in left-to-right order and
-                   pulled together with ordinary dialogue spacing; authored
-                   multiline rows remain separate. The complete layout is
-                   translated to ``--sub-pos`` across the complete output
-                   frame, including letterbox and pillarbox bars.
-                   ``--sub-scale`` applies one common transform around its
-                   horizontal center and ink bottom, so scaling cannot
-                   displace the position selected by ``--sub-pos``. Oversized
-                   layouts may use the bars up to the output edges.
+    :none:         Ignore ``--sub-pos``. Scale each part around its center.
+    :bottom-block: Center and reposition the lowest block if its midpoint
+                   lies in the lower third of the subtitle area. Leave other
+                   blocks at their authored positions.
+    :all:          Split widely separated columns of ink and bring distant
+                   objects on the same line together in left-to-right order.
+                   Keep separate rows and center the layout as a whole.
+                   Scale around its horizontal center and ink bottom.
 
-    A ``--sub-pos`` value of 100 keeps the authored vertical placement. In
-    ``all`` mode, distant same-line image objects are still joined into a
-    readable dialogue row.
+    The subtitle area is the visible video rectangle unless
+    ``--sub-use-margins=yes`` allows the entire output frame, including bars.
+    A ``--sub-pos`` value of 100 targets the bottom edge of this area.
+    With ``--video-crop``, authored positions are mapped from the cropped
+    picture before repositioning.
 
-    When ``--video-crop`` is set, authored positions are first mapped from the
-    cropped picture. In ``all`` mode, the explicit position override is then
-    applied across the complete output frame instead of being confined to the
-    visible video rectangle.
+    In all modes, the player estimates the line height and aims for 5.2% of
+    the subtitle area's height multiplied by ``--sub-scale``. The resulting
+    scale factor is limited to 0.5 through 2.5.
 
     .. note::
 
@@ -3548,8 +3556,8 @@ Window
     ignored and does nothing if ``--fs-screen`` is explicitly set.
 
 ``--keep-open=<yes|no|always>``
-    Do not terminate when playing or seeking beyond the end of the file, and
-    there is no next file to be played (and ``--loop`` is not used).
+    Do not unload the current file when playing or seeking beyond the end of the
+    file, and there is no next file to be played (and ``--loop`` is not used).
     Instead, pause the player. When trying to seek beyond end of the file, the
     player will attempt to seek to the last frame.
 
@@ -3558,10 +3566,10 @@ Window
 
     The following arguments can be given:
 
-    :no:        If the current file ends, go to the next file or terminate.
-                (Default.)
-    :yes:       Don't terminate if the current file is the last playlist entry.
-                Equivalent to ``--keep-open`` without arguments.
+    :no:        If the current file ends, go to the next file or unload the
+                current file. (Default.)
+    :yes:       Don't unload file if the current file is the last playlist
+                entry. Equivalent to ``--keep-open`` without arguments.
     :always:    Like ``yes``, but also applies to files before the last playlist
                 entry. This means playback will never automatically advance to
                 the next file.
@@ -3574,6 +3582,9 @@ Window
 
         Also, if errors or unusual circumstances happen, the player can quit
         anyway.
+
+        Whether the player enters idle mode or quits when the current file is
+        unloaded is controlled by ``--idle``.
 
     ``yes`` doesn't pause if there is a next file in the playlist, or the
     playlist is looped. Approximately, this will pause when the player would
@@ -5672,6 +5683,20 @@ Terminal
 
     Default: ``[-+-]``.
 
+``--term-show-tracks=<all|selected|none>``
+    Control which tracks are printed on the terminal (default: all).
+
+    :all:       print all available tracks
+    :selected:  print only selected tracks
+    :none:      do not print any tracks
+
+``--term-show-editions=<all|selected|none>``
+    Control which editions are printed on the terminal (default: all).
+
+    :all:       print all available editions
+    :selected:  print only the active edition
+    :none:      do not print any edition listings
+
 ``--term-playing-msg=<string>``
     Print out a string after starting playback. The string is expanded for
     properties, e.g. ``--term-playing-msg='file: ${filename}'`` will print the string
@@ -5991,10 +6016,18 @@ Network
 Network backend (libcurl)
 -------------------------
 
-When mpv is built with libcurl support, ``http://``, ``https://``, ``ftp://``
-and ``ftps://`` URLs are served by an internal libcurl-based stream backend
-instead of FFmpeg. The backend fully supports all features of libcurl, making it
-more robust and compatible with a wide range of servers and CDNs, and faster too.
+When mpv is built with libcurl support, an internal libcurl-based stream
+backend handles ``http://`` and ``https://`` URLs instead of FFmpeg. The initial
+URL may include userinfo (``user:password@``). Redirect targets must use HTTP
+or HTTPS and must not supply userinfo. A relative redirect on the same origin
+can retain the initial credentials. An HTTPS server can redirect playback to
+an HTTP server. Ranges follow redirects afresh unless custom headers, a
+referrer or a client certificate require a separate request to the target.
+Nested playlists and media parts on other origins retain the user agent,
+referrer and only these custom fields: ``User-Agent``, ``Referer``, ``Origin``,
+``Accept`` and ``Accept-Language``. Avoid putting secrets in these fields.
+On HTTP 401, 403, 404 or 410 from a redirected URL the backend can resolve the
+original address again. A successful request permits another renewal.
 
 For HTTP transfers, the backend transparently negotiates HTTP/1.1, HTTP/2
 multiplexing or HTTP/3 (QUIC) when the server offers them, with HSTS enabled
@@ -6021,9 +6054,15 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     cleanup bug that can cause crashes or memory leaks. The issue happens only
     on transfer failures or aborts.
 
-``--curl-http-version=<auto|1.0|1.1|2|2tls|2-prior-knowledge|3|3only>``
-    Select the maximum HTTP protocol version libcurl is allowed to negotiate.
-    (default: ``auto``, i.e. let libcurl pick)
+``--curl-allow-home=<yes|no>``
+    Allow direct curl connections to local networks (default: yes).
+    With ``no``, refuse loopback, private, link-local, site-local, shared
+    carrier, multicast, broadcast and unspecified addresses, including
+    embedded IPv4 addresses. This applies to redirects and reused connections.
+    A proxy may itself be local and must enforce its own destination policy.
+    A restriction forces curl for supported streams even if
+    ``--curl-enabled=no`` and is inherited by expanded playlist entries.
+    It does not cover other protocols or requests outside the curl backend.
 
 ``--curl-max-redirects=<0-100>``
     Maximum number of HTTP redirects to follow before reporting an error
@@ -6034,6 +6073,18 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     re-attempted after a recoverable error (timeout, connection drop,
     HTTP/2 stream reset, ...) before the stream gives up (default: 5).
     Non-seekable transfers cannot be retried and ignore this option.
+    While no connection of an established stream gets an answer, only the
+    time limit below applies.
+    Dropped connections back off from 250 ms to 4 seconds. HTTP 429 and 5xx
+    responses also retry the initial request and ignore the attempt count.
+    They honor Retry-After, limiting a wait to 4 seconds if it would exceed
+    the remaining budget. Retries stop after 5 seconds while opening. During
+    playback, the 15-second limit starts when at most one second remains
+    buffered and excludes user pauses. A parallel range refused with 429, or with 503
+    while other lanes receive data, lowers the concurrency limit. It rises
+    one lane at a time, with longer waits on repeated refusals (up to
+    ten minutes). For HLS, a missing file or one failed segment is skipped.
+    If a different segment also fails, playback reports a network error.
 
 ``--curl-connect-timeout=<seconds>``
     TCP/TLS connect timeout in seconds (default: 30, range 0-600). 0 lets
@@ -6042,20 +6093,19 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     missing byte (see ``--curl-max-retries``).
 
 ``--curl-buffer-size=<bytes>``
-    Size of the per-stream producer-side ring buffer that decouples the
-    network thread from the consumer (default: 4 MiB, minimum: 32 KiB).
-    Lower values may reduce in-flight data and reduce latency.
+    Baseline allowance for buffered media data shared by streams in one
+    player core (default: 8 MiB, minimum: 32 KiB). The host can grant extra
+    memory through ``curl-transport-control``.
 
 ``--curl-read-size=<bytes>``
     Preferred libcurl receive buffer size (default: 256KiB, 16KiB to 10MiB).
     Larger values may reduce receive calls, but body write callbacks remain
-    capped by libcurl's ``CURL_MAX_WRITE_SIZE``. Since curl 8.7, one transfer
-    buffer is shared by every easy handle in a multi handle; older curl
-    versions allocate per transfer. This is not a whole-process memory limit.
+    capped by libcurl's ``CURL_MAX_WRITE_SIZE``. The easy handles in one multi
+    handle share a transfer buffer.
 
 ``--curl-max-request-size=<bytes>``
-    For seekable streams, split the transfer into Range requests of at most
-    this size (default: 0, i.e. one open-ended request for the whole stream).
+    Limit the size of chunked Range requests for seekable streams (default:
+    16 MiB). Set this to 0 to use an open-ended request instead.
     A non-zero value can help with very long-running connections that some
     CDNs or proxies recycle aggressively, and is also a common workaround for
     per-connection bandwidth throttling employed by some CDNs (notably some
@@ -6074,6 +6124,21 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     automatic). Memory, EOF and protocol safety can reduce the effective count.
     Count restrictions do not disable safety, range or protocol measurements.
 
+``--curl-spare-connections=<-1-4>``
+    With HTTP/1.1, use ordinary media requests to leave this many connections
+    idle for seeks once playback has enough buffered. The default (-1) lets
+    curl retain idle connections and opens at most one extra on a parallel
+    stream with measurable setup cost. Zero disables spares.
+    The limit applies to a single stream's pool, up to the request ceiling.
+    It also bounds how many short HTTP/1.1 tails may finish across a seek.
+    No extra request is sent to keep a connection alive.
+
+``--curl-spare-seconds=<0-300>``
+    Maximum idle age in seconds for reusing a connection (default 0 uses
+    curl's own policy). Curl checks age when looking for a connection to
+    reuse. Once all requests are idle, the worker closes spare connections
+    after this interval (120 seconds by default).
+
 ``--curl-explore=<yes|no>``
     Permit comfortable-cache comparisons (default: yes). Recovery remains
     enabled. Count comparisons use adjacent equal-byte baseline/candidate/
@@ -6081,27 +6146,14 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     invalidate the comparison. The smallest count within 90% of a demonstrated
     matching profile wins near ties. Learning survives seek.
 
-``--curl-receive-mode=<os-auto|measured|fixed>``
-    Receive-window policy (default: measured). OS-auto leaves TCP autotuning
-    untouched. Measured starts with the same baseline and admits bounded fresh
-    socket comparisons when path, kernel ceilings and memory justify them.
-    Fixed requests the size below before connecting each new TCP socket. Socket
-    reservations share the host's extra-memory grant; insufficient admission
-    preserves baseline playback and reports the effective fallback.
-
-``--curl-receive-bytes=<bytes>``
-    Fixed receive-window request, 1..16 MiB (default: 4 MiB). The kernel may clamp
-    it; requested and effective values and the outcome are reported separately.
-    The transport never changes kernel settings or requests extra privileges.
-    UDP receive buffers are sized independently; TCP overrides never apply to
-    a QUIC socket.
-
 ``--curl-http-mode=<auto|tcp|http1|prefer-h3>``
     Automatic starts with negotiated HTTPS HTTP/2 or HTTP/1.1. HTTP/3 requires
     measured path benefit, CPU/crypto, verified batching and admitted UDP buffer
     capacity. TCP disables HTTP/3, HTTP1 forces HTTP/1.1, and prefer-H3 requests
-    HTTP/3 with curl's TCP connection race. Plain HTTP always uses HTTP/1.1.
-    An explicit ``--curl-http-version`` retains precedence.
+    HTTP/3 with curl's TCP connection race. A sustained HTTP/3 shortfall
+    can return this stream to TCP without penalizing future loads. TCP
+    can spread large transfers over separate HTTP/2 connections on long
+    paths. Plain HTTP always uses HTTP/1.1.
 
     Protocol failures downgrade an unfinished validated suffix over a fresh
     connection, including one retry beyond the ordinary retry budget. HTTP/3
@@ -6110,6 +6162,16 @@ TLS/connection diagnostics), set ``--msg-level=curl=trace``.
     persisting or exposing origin addresses. TLS verification remains enabled.
 
 The read-only ``curl-transport-capabilities`` property reports build features.
+``curl-transport-metrics/connections`` identifies active sockets by generation.
+TCP rows report ``tcp-rtt-ms``, advertised ``receive-window-bytes``, unread
+socket data in ``unread-bytes``, and cumulative ``tcp-bytes-received`` and
+``tcp-out-of-order-packets`` where the kernel supplies them. Unavailable
+readings are -1. Reordering alone does not prove loss. The ``idle-reason``
+field is 0 for recent body data, 1 before the first byte, 2 after at least
+250 ms without progress, 3 for a full ring, 4 for a discarded warm tail and 5
+for a multiplexed stream paused by a full ring.
+On multiplexed connections the lowest code among active requests wins.
+
 ``curl-transport-metrics`` reports bounded numeric stream, connection, profile,
 origin-cooldown and desired/committed memory state. Socket reservations are
 conservative charges and raw-memory limits do not claim to cap process RSS or
@@ -6421,7 +6483,7 @@ them.
     The slope of the sigmoid curve used for ``--sigmoid-upscaling``, must be a
     float between 1.0 and 20.0. Defaults to 6.5 if not specified.
 
-``--interpolation``
+``--interpolation=<no|yes|motion>``
     Reduce stuttering caused by mismatches in the video fps and display refresh
     rate (also known as judder).
 
@@ -6431,6 +6493,10 @@ them.
     This essentially attempts to interpolate the missing frames by convoluting
     the video along the temporal axis. The filter used can be controlled using
     the ``--tscale`` setting.
+
+    With ``motion``, the missing frames are interpolated along the motion
+    estimated between two video frames instead. Where that is not possible, it
+    falls back to ``yes``. (``--vo=gpu-next`` only)
 
     Enabling this at runtime may require setting ``--hwdec-extra-frames``, as
     the hardware decoder's surface pool is sized at decoder initialization.
@@ -6471,6 +6537,73 @@ them.
     the cost of slightly higher latency in response to such changes. Defaults
     to on. (Only affects ``--vo=gpu-next``, note that ``--vo=gpu`` always
     invalidates interpolated frames)
+
+``--motion-algo=<gather|visualize>``
+    The algorithm used by ``--interpolation=motion`` (default: gather).
+
+    gather
+        Gather every pixel from both frames along the motion vectors estimated
+        at its position.
+    visualize
+        Show the motion estimation as selected by ``--motion-visualize``. For
+        debugging.
+
+``--motion-visualize=<flow|quality|occlusion>``
+    What ``--motion-algo=visualize`` shows (default: flow).
+
+    flow
+        The direction and length of the motion vectors, as colors.
+    quality
+        The quality of the motion estimation, averaged over each region of the
+        picture.
+    occlusion
+        Where the motion vectors are of low quality, the forward ones in
+        magenta and the backward ones in cyan.
+
+``--motion-strength=<-1..1>``
+    How readily the estimated motion is trusted (default: 0). Where the
+    quality of the estimation is too low for this value, the frames are
+    blended instead. ``1`` always interpolates along the motion, ``-1`` always
+    blends.
+
+``--motion-trace-steps=<0..16>``
+    How many steps the ``gather`` algorithm follows the motion vectors from
+    one position to the next (default: 3). This finds fast moving small
+    objects and costs performance. ``0`` disables it, odd numbers are
+    recommended.
+
+``--motion-block-size-coarse=<2..64>``
+    Side length in pixels of the blocks that the motion search of
+    ``--interpolation=motion`` works on (default: 8). Has to be even. Smaller
+    blocks follow finer detail and are slower.
+
+``--motion-block-size-fine=<1..64>``
+    Side length in pixels of the squares that the motion vectors are refined
+    to after the search (default: 1). The size that is used may be coarser,
+    and is never above ``--motion-block-size-coarse``.
+
+``--motion-pyramid-levels=<auto|1..16>``
+    Number of resolutions the motion is searched at, each half the size of
+    the one before, starting with the full one (default: auto). ``auto``
+    derives it from the size of the video and ``--motion-block-size-coarse``.
+
+``--motion-search-radius-coarse=<0..32>``, ``--motion-search-radius-fine=<0..32>``
+    Search radius of the motion search in pixels, at the smallest resolution
+    (default: 4) and at all the others (default: 1). With a single resolution
+    only the fine radius is used.
+
+``--motion-inpaint-threshold=<0..1>``
+    Motion vectors whose quality is below this value are blended with those of
+    higher quality around them (default: 0.35). ``0`` disables this.
+
+``--motion-scale=<0.5..1>``
+    Scale of the resolution the motion is estimated at (default: 1). Lower
+    values are faster and less accurate.
+
+``--motion-quality-radius=<0..1>``
+    Radius over which the quality of the motion estimation is averaged, as a
+    fraction of the video height (default: 0.0625). ``0`` disables the
+    averaging, ``1`` reduces it to a single quality for the whole picture.
 
 ``--opengl-pbo``
     Enable use of PBOs. On some drivers this can be faster, especially if the
@@ -7328,6 +7461,16 @@ them.
 
     macOS and cocoa-cb only.
 
+``--cocoa-cb-renderer=<renderer>``
+    This sets the renderer used by libmpv when using cocoa-cb.
+
+    ``<renderer>`` can be one of the following:
+
+    :gpu:       The renderer of the gpu video output.
+    :gpu-next:  The renderer of the gpu-next video output (default).
+
+    macOS and cocoa-cb only.
+
 ``--macos-title-bar-appearance=<appearance>``
     Sets the appearance of the title bar (default: auto). Not all combinations
     of appearances and ``--macos-title-bar-material`` materials make sense or
@@ -7373,14 +7516,6 @@ them.
     :contentBackground:     The standard macOS content background material.
     :underWindowBackground: The standard macOS under window background material.
     :underPageBackground:   The standard macOS under page background material.
-                            (deprecated in macOS 10.14+)
-    :dark:                  The standard macOS dark material.
-                            (deprecated in macOS 10.14+)
-    :light:                 The standard macOS light material.
-    :mediumLight:           The standard macOS mediumLight material.
-                            (deprecated in macOS 10.14+)
-    :ultraDark:             The standard macOS ultraDark material.
-                            (deprecated in macOS 10.14+)
 
 ``--macos-title-bar-color=<color>``
     Sets the color of the title bar (default: completely transparent). Is
@@ -7455,7 +7590,10 @@ them.
     Needs to be set by the embedding application if the dimensions change during
     runtime (i.e. if the device is rotated), via the surfaceChanged callback.
 
-    Android with ``--gpu-context=android`` only.
+    With ``--vo=mediacodec_embed`` this is the window around the surface instead,
+    black bars included. Subtitles and the OSD are placed in it.
+
+    Android with ``--gpu-context=android`` or ``--vo=mediacodec_embed`` only.
 
 ``--d3d11-composition-size=<WxH>``
     Set size of the output for d3d11 composition mode.
@@ -7638,7 +7776,9 @@ them.
     ``--target-*`` options override the metadata in both modes.
 
     .. note::
-        The ICC profile always takes precedence over any metadata.
+        The display ICC profile always takes precedence over any metadata.
+        An ICC profile embedded in the file takes the place of its color tags
+        (see ``--use-embedded-icc-profile``).
 
     .. note::
         It is highly recommended to use ``--target-colorspace-hint=<auto|yes>``
@@ -7914,7 +8054,8 @@ them.
 
     ``auto`` behaves like ``both``, with possible platform-specific adjustments
     to ensure a consistent appearance. Depending on the platform, the sRGB EOTF
-    used by the system compositor may differ.
+    used by the system compositor may differ. With a display ICC profile that
+    has the piecewise sRGB curve, sRGB input is linearized with that curve too.
 
     The default is ``auto``. (Only for ``--vo=gpu-next``)
 
@@ -8215,15 +8356,27 @@ them.
     (``--vo=gpu-next`` only)
 
 ``--use-embedded-icc-profile``
-    Load the embedded ICC profile contained in media files such as PNG images.
-    (Default: yes). Note that this option only works when also using a display
-    ICC profile (``--icc-profile`` or ``--icc-profile-auto``), and also
-    requires LittleCMS 2 support.
+    Use the ICC profile embedded in media files such as PNG images as their
+    colorspace, in place of the color tags (Default: yes). Requires LittleCMS 2
+    support.
+
+    With ``--vo=gpu``, this only works when also using a display ICC profile
+    (``--icc-profile`` or ``--icc-profile-auto``).
 
 ``--icc-profile=<file>``
     Load an ICC profile and use it to transform video RGB to screen output.
     Needs LittleCMS 2 support compiled in. This option overrides the
     ``--target-prim``, ``--target-trc`` and ``--icc-profile-auto`` options.
+
+    .. note::
+        With a display ICC profile (this option or ``--icc-profile-auto``) the
+        output is in the colorspace of the display. A system that color manages
+        the window converts it again, from the colorspace of the window (see
+        ``--target-colorspace-hint``). The colors are only right if that is the
+        colorspace of the display, which mpv cannot ensure on every platform.
+        Don't mix display ICC profiles with system color management, unless you
+        know what you are doing and ensure that swapchain colorspace matches the
+        display profile.
 
 ``--icc-profile-auto``
     Automatically select the ICC display profile currently specified by the
@@ -8281,7 +8434,7 @@ them.
     the case, setting this option might help. This only affects BT.1886
     content. The default of ``no`` means to use the profile values. The special
     value ``inf`` causes the BT.1886 curve to be treated as a pure power gamma
-    2.4 function.
+    2.4 function. (Only for ``--vo=gpu``)
 
 ``--icc-use-luma``
     Use ICC profile luminance value. (Only for ``--vo=gpu-next``)

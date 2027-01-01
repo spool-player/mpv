@@ -900,7 +900,7 @@ the following options:
 
         Every profile has its own list of backed up values. If the backup
         already exists (e.g. if ``apply-profile name`` was called more than
-        once in a row), the existing backup is no changed. The restore operation
+        once in a row), the existing backup is not changed. The restore operation
         will remove the backup.
 
         It's important to know that restoring does not "undo" setting an option,
@@ -1155,7 +1155,7 @@ TAKING SCREENSHOTS
 ==================
 
 Screenshots of the currently played file can be taken using the 'screenshot'
-input mode command, which is by default bound to the ``s`` key. Files named
+command, which is by default bound to the ``s`` key. Files named
 ``mpv-shotNNNN.jpg`` will be saved in the working directory, using the first
 available number - no files will be overwritten. In pseudo-GUI mode, the
 screenshot will be saved somewhere else. See `PSEUDO GUI MODE`_.

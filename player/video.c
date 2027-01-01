@@ -289,10 +289,20 @@ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
             mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
             goto err_out;
         }
+        mpctx->starfish_probe = (struct starfish_rate_probe){0};
+        // The initial speed may have been set before the VO existed.
+        if (is_starfish_video_out(mpctx))
+            vo_control(mpctx->video_out, VOCTRL_SET_PLAYBACK_SPEED, &mpctx->opts->playback_speed);
         mpctx->mouse_cursor_visible = true;
     }
 
     update_window_title(mpctx, true);
+
+    // Set the gate before the first video packet, including on a reused VO.
+    struct ao_chain *audio = mpctx->ao_chain;
+    bool expect_audio = audio ? !audio->ao || is_starfish_audio_out(mpctx)
+                              : !!mpctx->current_track[0][STREAM_AUDIO];
+    set_starfish_audio_expected(mpctx, expect_audio);
 
     struct vo_chain *vo_c = talloc_zero(NULL, struct vo_chain);
     mpctx->vo_chain = vo_c;
@@ -428,17 +438,10 @@ static void handle_new_frame(struct MPContext *mpctx)
                     mpctx->video_pts, pts);
             frame_time = 0;
         } else {
-            // The timestamps of the file are rounded, and frames of one rate
-            // come 42, 42 and 41 ms apart. The frame is paced by the time of
-            // the frame before plus its un-rounded duration, as long as its
-            // own timestamp agrees. It moves a 64th of the way to the
-            // timestamp, which holds it there when the duration is a little
-            // off. The pts itself stays what the file says, seeks, frame
-            // steps and subtitles go by it.
-            double duration = mpctx->past_frames[0].approx_duration;
-            double unrounded = mpctx->video_pts_unrounded + duration;
-            if (duration > 0 && fabs(pts - unrounded) < MP_PTS_ROUNDING_TOLERANCE)
-                mpctx->next_pts_unrounded = unrounded + (pts - unrounded) / 64;
+            // The frame is paced by its un-rounded time. The pts itself stays
+            // what the file says, seeks, frame steps and subtitles go by it.
+            mp_pts_unround(mpctx->video_pts_unrounded, mpctx->past_frames[0].approx_duration,
+                           &mpctx->next_pts_unrounded);
             frame_time = mpctx->next_pts_unrounded - mpctx->video_pts_unrounded;
         }
     }
@@ -860,7 +863,7 @@ static bool using_spdif_passthrough(struct MPContext *mpctx)
 // From d(av_diff)/dt = other * (comp - 1) with other = playback_speed *
 // speed_factor_v, the comp that makes av_diff_lp decay with time
 // constant AVD_RECOVERY_TIME is (1 - av_diff_lp / (τ · other)).
-static void adjust_audio_drift_compensation(struct MPContext *mpctx, double vsync)
+static void adjust_audio_drift_compensation(struct MPContext *mpctx, double duration)
 {
     struct MPOpts *opts = mpctx->opts;
     int mode = mpctx->video_out->opts->video_sync;
@@ -891,7 +894,7 @@ static void adjust_audio_drift_compensation(struct MPContext *mpctx, double vsyn
     double other = opts->playback_speed * mpctx->speed_factor_v;
     double comp = 1.0 + mpctx->audio_drift_compensation;
 
-    double alpha = vsync / (AVD_FILTER_TIME + vsync);
+    double alpha = duration / (AVD_FILTER_TIME + duration);
     mpctx->avd_filtered += alpha * (mpctx->last_av_difference -
                                     mpctx->avd_filtered);
     double avd_lp = mpctx->avd_filtered;
@@ -1030,7 +1033,7 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
     mpctx->past_frames[0].num_vsyncs = num_vsyncs;
 
     if (resample || mode == VS_DISP_ADROP || mode == VS_DISP_TEMPO) {
-        adjust_audio_drift_compensation(mpctx, vsync);
+        adjust_audio_drift_compensation(mpctx, num_vsyncs * vsync);
     } else {
         mpctx->speed_factor_a = 1.0;
     }

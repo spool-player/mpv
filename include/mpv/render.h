@@ -54,9 +54,14 @@ extern "C" {
  * Vulkan: via MPV_RENDER_API_TYPE_VULKAN, see render_vk.h header (fork).
  * Software: via MPV_RENDER_API_TYPE_SW, see section "Software renderer"
  *
- * MPV_RENDER_PARAM_BACKEND can be used to request a renderer backend for the
- * selected GPU API. For OpenGL, the default renderer backend is "gpu"; API
- * users can request "gpu-next". This is separate from MPV_RENDER_PARAM_API_TYPE.
+ * Renderers
+ * ---------
+ *
+ * The backend determines the graphics API of the target surface. Which of
+ * mpv's video renderers draws into it is selected independently with
+ * MPV_RENDER_PARAM_RENDERER: the renderer of the `gpu-next` video output, or the
+ * renderer of the `gpu` video output. Both accept the same backend parameters,
+ * so you can switch between them without other changes.
  *
  * Threading
  * ---------
@@ -441,23 +446,24 @@ typedef enum mpv_render_param_type {
      */
     MPV_RENDER_PARAM_D3D11_FBO = 22,
     /**
-     * Name of the renderer backend to use. Valid for
-     * mpv_render_context_create().
-     *
-     * This selects the renderer implementation for the API selected by
-     * MPV_RENDER_PARAM_API_TYPE. It does not select the GPU API itself.
+     * Select the video renderer. Valid for mpv_render_context_create().
      *
      * Type: char*
      *
-     * OpenGL renderer backends:
-     *  "gpu"      legacy renderer
-     *  "gpu-next" libplacebo renderer
+     * Defined renderers:
      *
-     * If omitted, the default backend for the selected API type is used. The
-     * software renderer is selected with MPV_RENDER_API_TYPE_SW, not with this
-     * parameter.
+     *   MPV_RENDER_RENDERER_GPU_NEXT ("gpu-next"):
+     *      The renderer of the gpu-next video output. (recommended)
+     *   MPV_RENDER_RENDERER_GPU ("gpu"):
+     *      The renderer of the gpu video output.
+     *
+     * If omitted, "gpu-next" is used if it initializes on the given backend,
+     * and "gpu" otherwise. Applications that depend on the options of one
+     * renderer should select it explicitly.
+     *
+     * Ignored with MPV_RENDER_API_TYPE_SW.
      */
-    MPV_RENDER_PARAM_BACKEND = 23,
+    MPV_RENDER_PARAM_RENDERER = 23,
     /**
      * Fork extension. Vulkan initialisation parameters, mandatory for
      * MPV_RENDER_API_TYPE_VULKAN.
@@ -520,8 +526,12 @@ typedef struct mpv_render_param {
 #define MPV_RENDER_API_TYPE_SW "sw"
 // Fork extension. See render_vk.h
 #define MPV_RENDER_API_TYPE_VULKAN "vulkan"
-// Fork extension. See render_d3d11.h
-#define MPV_RENDER_API_TYPE_D3D11 "d3d11"
+
+/**
+ * Predefined values for MPV_RENDER_PARAM_RENDERER.
+ */
+#define MPV_RENDER_RENDERER_GPU "gpu"
+#define MPV_RENDER_RENDERER_GPU_NEXT "gpu-next"
 
 /**
  * Flags used in mpv_render_frame_info.flags. Each value represents a bit in it.
@@ -607,8 +617,8 @@ typedef struct mpv_render_frame_info {
  *
  * You should pass the following parameters:
  *  - MPV_RENDER_PARAM_API_TYPE to select the underlying backend/GPU API.
- *  - Optionally MPV_RENDER_PARAM_BACKEND to select a renderer for that API.
  *  - Backend-specific init parameter, like MPV_RENDER_PARAM_OPENGL_INIT_PARAMS.
+ *  - MPV_RENDER_PARAM_RENDERER to select the video renderer.
  *  - Setting MPV_RENDER_PARAM_ADVANCED_CONTROL and following its rules is
  *    strongly recommended.
  *  - If you want to use hwdec, possibly hwdec interop resources.
@@ -624,9 +634,9 @@ typedef struct mpv_render_frame_info {
  * @return error code, including but not limited to:
  *      MPV_ERROR_UNSUPPORTED: the OpenGL version is not supported
  *                             (or required extensions are missing)
- *      MPV_ERROR_NOT_IMPLEMENTED: an unknown API type was provided, or
- *                                 support for the requested API was not
- *                                 built in the used libmpv binary.
+ *      MPV_ERROR_NOT_IMPLEMENTED: an unknown API type or renderer was
+ *                                 provided, or support for the requested API
+ *                                 was not built in the used libmpv binary.
  *      MPV_ERROR_INVALID_PARAMETER: at least one of the provided parameters was
  *                                   not valid.
  */

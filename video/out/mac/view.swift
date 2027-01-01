@@ -30,7 +30,7 @@ class View: NSView, CALayerDelegate {
 
     override var isOpaque: Bool {
         if let metalLayer = layer as? CAMetalLayer {
-            return !metalLayer.isOpaque
+            return metalLayer.isOpaque
         }
 
         return true
@@ -40,8 +40,7 @@ class View: NSView, CALayerDelegate {
         common = com
         super.init(frame: frame)
         autoresizingMask = [.width, .height]
-        wantsBestResolutionOpenGLSurface = true
-        wantsExtendedDynamicRangeOpenGLSurface = true
+        setOpenGLProperties()
         registerForDraggedTypes([ .fileURL, .URL, .string ])
     }
 

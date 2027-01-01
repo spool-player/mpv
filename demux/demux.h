@@ -44,9 +44,12 @@ struct demux_ctrl_ts_info {
 
 struct demux_reader_state {
     bool eof, underrun, idle;
+    int read_error;
     bool bof_cached, eof_cached;
     struct demux_ctrl_ts_info ts_info;
     struct demux_ctrl_ts_info ts_per_stream[STREAM_TYPE_COUNT];
+    double prepare_rate; // packet bytes/s from first to last packet
+    int64_t prepare_bytes;
     int64_t total_bytes;
     int64_t fw_bytes;
     int64_t max_fw_bytes; // effective forward byte limit; donation not included
@@ -61,6 +64,14 @@ struct demux_reader_state {
     int num_seek_ranges;
     struct demux_seek_range seek_ranges[MAX_SEEK_RANGES];
 };
+
+// Where in the file the film is at a time.
+struct demux_byte_point {
+    double pts;
+    int64_t pos;
+};
+
+#define MAX_BYTE_PROFILE 512
 
 extern const struct m_sub_options demux_conf;
 
@@ -125,6 +136,7 @@ enum demux_event {
     DEMUX_EVENT_DURATION = 1 << 3,  // duration updated
     DEMUX_EVENT_LISTS = 1 << 4,     // chapters / editions list changed
     DEMUX_EVENT_CODEC = 1 << 5,     // codec params of a stream replaced
+    DEMUX_EVENT_BYTE_PROFILE = 1 << 6, // demux_get_byte_profile() returns more
     DEMUX_EVENT_ALL = 0xFFFF,
 };
 
@@ -224,7 +236,7 @@ struct demuxer_params {
     struct stream *external_stream; // if set, use this, don't open or close streams
     bool allow_playlist_create;
     // result
-    bool demuxer_failed;
+    bool demuxer_failed, network_error;
 };
 
 typedef struct demuxer {
@@ -295,6 +307,9 @@ typedef struct demuxer {
     // thread-safe, only the demuxer is allowed to access the stream directly.
     // Also note that the stream can get replaced if fully_read is set.
     struct stream *stream;
+    char *failed_segment; // confirm an outage on a different segment
+    int64_t failed_offset;
+    int nested_error; // terminal error on a segment, cleared on seek
 } demuxer_t;
 
 void demux_free(struct demuxer *demuxer);
@@ -314,6 +329,7 @@ bool demux_stream_is_selected(struct sh_stream *stream);
 bool demux_stream_eof_is_lazy(struct sh_stream *stream);
 bool demux_stream_has_packets(struct sh_stream *stream);
 bool demux_stream_is_reading(struct sh_stream *stream);
+bool demux_is_refreshing(struct demuxer *demuxer);
 void demux_set_stream_wakeup_cb(struct sh_stream *sh,
                                 void (*cb)(void *ctx), void *ctx);
 struct demux_packet *demux_read_any_packet(struct demuxer *demuxer,
@@ -335,6 +351,9 @@ void demux_start_thread(struct demuxer *demuxer);
 void demux_stop_thread(struct demuxer *demuxer);
 void demux_set_wakeup_cb(struct demuxer *demuxer, void (*cb)(void *ctx), void *ctx);
 void demux_start_prefetch(struct demuxer *demuxer);
+enum demux_readahead { DEMUX_NORMAL, DEMUX_PLAYING, DEMUX_PREPARING };
+void demux_promote(struct demuxer *demuxer, struct mpv_global *global);
+void demux_set_readahead(struct demuxer *demuxer, enum demux_readahead mode);
 void demux_drive_nav(struct demuxer *demuxer);
 void demux_nav_refresh(struct demuxer *demuxer);
 void demux_set_stream_absent(struct demuxer *demuxer, struct sh_stream *sh,
@@ -352,6 +371,8 @@ int demux_seek(struct demuxer *demuxer, double rel_seek_secs, int flags);
 void demux_set_ts_offset(struct demuxer *demuxer, double offset);
 
 void demux_get_bitrate_stats(struct demuxer *demuxer, double *rates);
+// Wake once when the forward cache reaches seconds. Zero cancels.
+void demux_set_cache_wakeup(struct demuxer *demuxer, double seconds);
 void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *r);
 
 void demux_block_reading(struct demuxer *demuxer, bool block);
@@ -374,6 +395,10 @@ void demux_close_stream(struct demuxer *demuxer);
 void demux_metadata_changed(demuxer_t *demuxer);
 void demux_set_duration(demuxer_t *demuxer, double duration);
 void demux_set_nav_active(demuxer_t *demuxer, bool active);
+void demux_set_byte_profile(demuxer_t *demuxer, int num,
+                            struct demux_byte_point (*get)(void *ctx, int n),
+                            void *ctx);
+struct demux_byte_point *demux_get_byte_profile(demuxer_t *demuxer, int *num);
 void demux_lists_changed(demuxer_t *demuxer);
 void demux_update(demuxer_t *demuxer, double playback_pts);
 

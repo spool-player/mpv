@@ -43,13 +43,16 @@ enum {
     VO_EVENT_WIN_STATE                  = 1 << 3,
     // The ambient light conditions changed and need to be reloaded
     VO_EVENT_AMBIENT_LIGHTING_CHANGED   = 1 << 4,
+    // The presentation delay changed
+    VO_EVENT_PRESENTATION_DELAY         = 1 << 5,
     // For VOCTRL_GET_HIDPI_SCALE changes.
     VO_EVENT_DPI                        = 1 << 6,
     VO_EVENT_FOCUS                      = 1 << 7,
 
     // Set of events the player core may be interested in.
     VO_EVENTS_USER = VO_EVENT_RESIZE | VO_EVENT_WIN_STATE | VO_EVENT_DPI |
-                     VO_EVENT_FOCUS | VO_EVENT_AMBIENT_LIGHTING_CHANGED,
+                     VO_EVENT_FOCUS | VO_EVENT_AMBIENT_LIGHTING_CHANGED |
+                     VO_EVENT_PRESENTATION_DELAY,
 };
 
 enum mp_voctrl {
@@ -138,6 +141,7 @@ enum mp_voctrl {
     // to it.
     VOCTRL_GET_EXTERNAL_VIDEO_CLOCK,     // struct voctrl_external_video_clock*
     VOCTRL_SET_PLAYBACK_SPEED,           // double*
+    VOCTRL_SET_AUDIO_EXPECTED,           // bool*
 };
 
 // Helper to expose what kind of content is currently playing to the VO.
@@ -150,6 +154,8 @@ enum mp_content_type {
 struct voctrl_external_video_clock {
     double pts;
     int64_t host_time_ns;
+    bool provisional; // usable for rate measurement only
+    bool buffering;
 };
 
 #define VO_TRUE         true
@@ -176,7 +182,7 @@ struct mp_pass_perf {
     uint64_t count;
 };
 
-#define VO_PASS_PERF_MAX 64
+#define VO_PASS_PERF_MAX 128
 #define VO_PASS_DESC_MAX_LEN 256
 
 struct mp_frame_perf {
@@ -186,7 +192,7 @@ struct mp_frame_perf {
 };
 
 struct voctrl_performance_data {
-    struct mp_frame_perf fresh, redraw;
+    struct mp_frame_perf fresh, redraw, motion;
 };
 
 struct voctrl_screenshot {

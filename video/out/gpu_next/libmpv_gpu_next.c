@@ -15,13 +15,6 @@
  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-// The gpu-next render backend of the libmpv render API. It drives the same
-// renderer as vo_gpu_next (gpu_next/video.c); the only difference is who owns
-// the target. An OpenGL caller hands over a framebuffer to draw into through a
-// libplacebo swapchain wrapped around it, while Vulkan and Direct3D 11 callers
-// hand over an image they also present, so on those paths there is no
-// swapchain at all.
-
 #include <libplacebo/config.h>
 #include <libplacebo/swapchain.h>
 
@@ -31,6 +24,7 @@
 #include "misc/bstr.h"
 #include "mpv/render_gl.h"
 #include "video/hwdec.h"
+#include "video/mp_image.h"
 #include "video/out/gpu/context.h"
 #include "video/out/gpu/libmpv_gpu.h"
 #include "video/out/libmpv.h"
@@ -39,12 +33,6 @@
 #include "video/out/vo.h"
 #include "context.h"
 #include "video.h"
-
-#if HAVE_GL && defined(PL_HAVE_OPENGL)
-#define MP_LIBMPV_OPENGL 1
-#include <libplacebo/opengl.h>
-#include "video/out/opengl/ra_gl.h"
-#endif
 
 // Rendering into a target somebody else owns needs libplacebo's backend and
 // nothing of mpv's own: no native context, no swapchain, and so neither the
@@ -71,24 +59,22 @@
 #include "mpv/render_vk.h"
 #endif
 
-#if defined(MP_LIBMPV_OPENGL) || defined(MP_LIBMPV_VULKAN) || defined(MP_LIBMPV_D3D11)
-
 struct priv {
     struct mp_log *log;
+    struct libmpv_gpu_context *context;
     struct gpu_ctx *gpu_ctx;
     struct mppl_video *renderer;
-    struct mp_hwdec_devices *hwdec_devs;
+
+    // From MPV_RENDER_PARAM_ICC_PROFILE
+    bstr icc_profile;
+
     bool has_vo;
     struct mp_image_params rendered_target_params;
     struct pl_hdr_metadata rendered_hdr;
     bool rendered_hdr_valid;
     struct mp_image_params target_params;
 
-    // OpenGL: the caller's GL context, and the swapchain over its framebuffer.
-    struct libmpv_gpu_context *gl;
-
-    // Vulkan and Direct3D 11: the caller's device, imported, and the target
-    // it handed over last, wrapped once and again whenever it hands over a
+    // Wrap the caller's target once and again whenever it hands over a
     // different one. A Qt-style renderer keeps handing back the same image
     // until the item resizes, and wrapping one twice is undefined (Vulkan) or
     // takes a reference each time (Direct3D 11).
@@ -96,6 +82,7 @@ struct priv {
     pl_tex target;
     uint64_t target_id;
     int target_w, target_h, target_format;
+    bool target_flipped;
 #if defined(MP_LIBMPV_VULKAN)
     pl_vulkan vulkan;
     // Handing the image back requires a semaphore. A timeline one can be
@@ -109,70 +96,6 @@ struct priv {
     pl_d3d11 d3d11;
 #endif
 };
-
-#if defined(MP_LIBMPV_OPENGL)
-struct native_resource_entry {
-    const char *name;
-    size_t size;
-};
-
-static const struct native_resource_entry native_resource_map[] = {
-    [MPV_RENDER_PARAM_X11_DISPLAY] = {
-        .name = "x11",
-    },
-    [MPV_RENDER_PARAM_WL_DISPLAY] = {
-        .name = "wl",
-    },
-    [MPV_RENDER_PARAM_DRM_DRAW_SURFACE_SIZE] = {
-        .name = "drm_draw_surface_size",
-        .size = sizeof(mpv_opengl_drm_draw_surface_size),
-    },
-    [MPV_RENDER_PARAM_DRM_DISPLAY_V2] = {
-        .name = "drm_params_v2",
-        .size = sizeof(mpv_opengl_drm_params_v2),
-    },
-};
-
-// The hwdec interops find the window system through these.
-static void add_native_resources(struct priv *p, struct ra *ra,
-                                 mpv_render_param *params)
-{
-    for (int n = 0; params && params[n].type; n++) {
-        if (params[n].type <= 0 ||
-            params[n].type >= MP_ARRAY_SIZE(native_resource_map) ||
-            !native_resource_map[params[n].type].name)
-            continue;
-
-        const struct native_resource_entry *entry =
-            &native_resource_map[params[n].type];
-        void *data = params[n].data;
-        if (entry->size)
-            data = talloc_memdup(p, data, entry->size);
-        ra_add_native_resource(ra, entry->name, data);
-    }
-}
-
-static int init_opengl(struct render_backend *ctx, struct priv *p,
-                       mpv_render_param *params)
-{
-    p->gl = talloc_zero(p, struct libmpv_gpu_context);
-    *p->gl = (struct libmpv_gpu_context) {
-        .global = ctx->global,
-        .log = ctx->log,
-        .fns = &libmpv_gpu_context_gl,
-    };
-    int err = p->gl->fns->init(p->gl, params);
-    if (err < 0)
-        return err;
-    add_native_resources(p, p->gl->ra_ctx->ra, params);
-
-    // A software or pre-3.3 GL stack fails here: libplacebo rejects it.
-    p->gpu_ctx = gpu_ctx_create(ctx->log, p->gl->ra_ctx, false);
-    if (!p->gpu_ctx || !gpu_ctx_create_swapchain(p->gpu_ctx, 1))
-        return MPV_ERROR_UNSUPPORTED;
-    return 0;
-}
-#endif
 
 #if defined(MP_LIBMPV_VULKAN) || defined(MP_LIBMPV_D3D11)
 // An imported device presents nothing, so there is no swapchain behind this.
@@ -350,66 +273,23 @@ static int wrap_vulkan_target(struct priv *p, mpv_render_param *params)
 }
 #endif
 
-static void destroy(struct render_backend *ctx)
-{
-    struct priv *p = ctx->priv;
-    if (!p)
-        return;
-
-    if (p->renderer)
-        mppl_video_uninit(p->renderer);
-    hwdec_devices_destroy(p->hwdec_devs);
-    ctx->hwdec_devs = NULL;
-
-    if (p->gl) {
-        gpu_ctx_destroy(&p->gpu_ctx);
-        p->gl->fns->destroy(p->gl);
-        talloc_free(p->gl->priv);
-    } else {
-        // The wrapper goes and its reference with it; the caller's image and
-        // device stay, because neither was ever ours.
-        if (p->gpu_ctx) {
-            pl_tex_destroy(p->gpu_ctx->gpu, &p->target);
-            // ra_pl frees itself, as with vulkan/context.c.
-            struct ra *ra = p->gpu_ctx->ra_ctx->ra;
-            ra->fns->destroy(ra);
-        }
-#if defined(MP_LIBMPV_VULKAN)
-        if (p->vulkan) {
-            pl_vulkan_sem_destroy(p->vulkan->gpu, &p->hold_sem);
-            pl_vulkan_destroy(&p->vulkan);
-        }
-#endif
-#if defined(MP_LIBMPV_D3D11)
-        pl_d3d11_destroy(&p->d3d11);
-#endif
-        pl_log_destroy(&p->pllog);
-    }
-
-    talloc_free(p);
-    ctx->priv = NULL;
-}
-
 static int init(struct render_backend *ctx, mpv_render_param *params)
 {
+    ctx->priv = talloc_zero(NULL, struct priv);
+    struct priv *p = ctx->priv;
+
+    p->log = ctx->log;
     char *api = get_mpv_render_param(params, MPV_RENDER_PARAM_API_TYPE, NULL);
     if (!api)
         return MPV_ERROR_INVALID_PARAMETER;
 
-    ctx->priv = talloc_zero(NULL, struct priv);
-    struct priv *p = ctx->priv;
-    p->log = ctx->log;
-
+    bool probing = !get_mpv_render_param(params, MPV_RENDER_PARAM_RENDERER, NULL);
     int err = MPV_ERROR_NOT_IMPLEMENTED;
-#if defined(MP_LIBMPV_OPENGL)
-    if (strcmp(api, MPV_RENDER_API_TYPE_OPENGL) == 0)
-        err = init_opengl(ctx, p, params);
-#endif
 #if defined(MP_LIBMPV_VULKAN) || defined(MP_LIBMPV_D3D11)
     bool vulkan = strcmp(api, MPV_RENDER_API_TYPE_VULKAN) == 0;
     bool d3d11 = strcmp(api, MPV_RENDER_API_TYPE_D3D11) == 0;
     if (vulkan || d3d11) {
-        p->pllog = mppl_log_create(p, p->log);
+        p->pllog = mppl_log_create(p, ctx->log);
         err = MPV_ERROR_UNSUPPORTED;
 #if defined(MP_LIBMPV_VULKAN)
         if (vulkan && p->pllog)
@@ -419,27 +299,40 @@ static int init(struct render_backend *ctx, mpv_render_param *params)
         if (d3d11 && p->pllog)
             err = init_d3d11(ctx, p, params, p->pllog);
 #endif
-    }
+    } else
 #endif
-    // Anything else must fail too: mpv_render_context_create treats 0 as an
-    // initialised backend and goes on to use it.
-    if (err < 0 || !p->gpu_ctx || !p->gpu_ctx->gpu) {
-        destroy(ctx);
-        return err < 0 ? err : MPV_ERROR_UNSUPPORTED;
+    {
+        err = libmpv_gpu_context_create(ctx->global, ctx->log, params, &p->context);
+        if (err < 0)
+            return err;
+        p->gpu_ctx = gpu_ctx_create(ctx->log, p->context->ra_ctx, probing);
     }
+    if (err < 0)
+        return err;
+    if (!p->gpu_ctx)
+        return probing ? MPV_ERROR_NOT_IMPLEMENTED : MPV_ERROR_UNSUPPORTED;
 
     p->renderer = mppl_video_init(ctx->log, ctx->global, p->gpu_ctx);
-    p->hwdec_devs = hwdec_devices_create();
-    ctx->hwdec_devs = p->hwdec_devs;
+
+    ctx->hwdec_devs = hwdec_devices_create();
+    mppl_video_init_hwdecs(p->renderer, ctx->hwdec_devs, true);
     ctx->driver_caps = VO_CAP_ROTATE90 | VO_CAP_FILM_GRAIN | VO_CAP_VFLIP;
-    mppl_video_init_hwdecs(p->renderer, p->hwdec_devs, true);
     return 0;
 }
 
 static bool check_format(struct render_backend *ctx, int imgfmt)
 {
     struct priv *p = ctx->priv;
+
     return mppl_video_check_format(p->renderer, imgfmt);
+}
+
+// The profile is used with icc-profile-auto only, and the renderer unloads it
+// whenever its options change.
+static void update_icc_profile(struct priv *p)
+{
+    if (mppl_video_icc_auto_enabled(p->renderer))
+        mppl_video_set_icc_profile(p->renderer, bstrdup(NULL, p->icc_profile));
 }
 
 static int set_parameter(struct render_backend *ctx, mpv_render_param param)
@@ -449,7 +342,9 @@ static int set_parameter(struct render_backend *ctx, mpv_render_param param)
     switch (param.type) {
     case MPV_RENDER_PARAM_ICC_PROFILE: {
         mpv_byte_array *data = param.data;
-        mppl_video_set_icc_profile(p->renderer, (bstr){data->data, data->size});
+        talloc_free(p->icc_profile.start);
+        p->icc_profile = bstrdup(p, (bstr){data->data, data->size});
+        update_icc_profile(p);
         return 0;
     }
     default:
@@ -460,56 +355,52 @@ static int set_parameter(struct render_backend *ctx, mpv_render_param param)
 static void reconfig(struct render_backend *ctx, struct mp_image_params *params)
 {
     struct priv *p = ctx->priv;
+
+    // There are no params when the VO is gone, and the video with it.
+    if (!params->imgfmt)
+        mppl_video_flush(p->renderer);
     mppl_video_config(p->renderer, params);
 }
 
 static void reset(struct render_backend *ctx)
 {
     struct priv *p = ctx->priv;
+
     mppl_video_reset(p->renderer);
 }
 
-static void screenshot(struct render_backend *ctx, struct vo_frame *frame,
-                       struct voctrl_screenshot *args)
+static void set_paused(struct render_backend *ctx, bool paused)
 {
     struct priv *p = ctx->priv;
-    mppl_video_screenshot(p->renderer, args);
-}
 
-static void perfdata(struct render_backend *ctx, struct voctrl_performance_data *out)
-{
-    struct priv *p = ctx->priv;
-    mppl_video_perfdata(p->renderer, out);
-}
-
-static struct mp_image *get_image(struct render_backend *ctx, int imgfmt,
-                                  int w, int h, int stride_align, int flags)
-{
-    struct priv *p = ctx->priv;
-    return mppl_video_get_image(p->renderer, imgfmt, w, h, stride_align, flags);
+    mppl_video_set_paused(p->renderer, paused);
 }
 
 static void update_external(struct render_backend *ctx, struct vo *vo)
 {
     struct priv *p = ctx->priv;
+
     p->has_vo = vo != NULL;
     mppl_video_set_osd_source(p->renderer, vo ? vo->osd : NULL);
-    if (vo) {
-        mppl_video_reload_options(p->renderer);
+    mppl_video_reload_options(p->renderer);
+    update_icc_profile(p);
+    if (vo)
         mppl_video_configure_queue(p->renderer, vo);
-    }
 }
 
 static void resize(struct render_backend *ctx, struct mp_rect *src,
                    struct mp_rect *dst, struct mp_osd_res *osd)
 {
     struct priv *p = ctx->priv;
+
     mppl_video_resize(p->renderer, *src, *dst, *osd);
 }
 
 static int get_target_size(struct render_backend *ctx, mpv_render_param *params,
                            int *out_w, int *out_h)
 {
+    struct priv *p = ctx->priv;
+
 #if defined(MP_LIBMPV_D3D11)
     mpv_d3d11_fbo *d3d11_fbo = get_mpv_render_param(params, MPV_RENDER_PARAM_D3D11_FBO, NULL);
     if (d3d11_fbo) {
@@ -531,42 +422,15 @@ static int get_target_size(struct render_backend *ctx, mpv_render_param *params,
         return 0;
     }
 #endif
-    mpv_opengl_fbo *fbo = get_mpv_render_param(params, MPV_RENDER_PARAM_OPENGL_FBO, NULL);
-    if (!fbo || fbo->w < 1 || fbo->h < 1)
+    if (!p->context)
         return MPV_ERROR_INVALID_PARAMETER;
-    *out_w = fbo->w;
-    *out_h = fbo->h;
-    return 0;
-}
-
-// Point the OpenGL swapchain at the caller's framebuffer and start a frame.
-static int start_gl_frame(struct priv *p, mpv_render_param *params,
-                          struct pl_swapchain_frame *swframe)
-{
-#if defined(MP_LIBMPV_OPENGL)
-    mpv_opengl_fbo *fbo = get_mpv_render_param(params, MPV_RENDER_PARAM_OPENGL_FBO, NULL);
-    if (!fbo || fbo->w < 1 || fbo->h < 1)
-        return MPV_ERROR_INVALID_PARAMETER;
-
-    int err = p->gl->fns->start_frame(p->gl, params);
+    struct ra_tex *tex;
+    int err = p->context->fns->wrap_fbo(p->context, params, &tex);
     if (err < 0)
         return err;
-
-    // The render API flag requests compensation for bottom-left GL targets;
-    // libplacebo wants the target origin instead.
-    bool flip = GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_FLIP_Y, int, 0);
-    pl_swapchain sw = p->gpu_ctx->swapchain;
-    pl_opengl_swapchain_update_fb(sw, &(struct pl_opengl_framebuffer) {
-        .id = fbo->fbo,
-        .flipped = !flip,
-    });
-    if (!gpu_ctx_resize(p->gpu_ctx, fbo->w, fbo->h) ||
-        !pl_swapchain_start_frame(sw, swframe))
-        return MPV_ERROR_GENERIC;
+    *out_w = tex->params.w;
+    *out_h = tex->params.h;
     return 0;
-#else
-    return MPV_ERROR_NOT_IMPLEMENTED;
-#endif
 }
 
 static int render(struct render_backend *ctx, mpv_render_param *params,
@@ -576,16 +440,55 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
     if (!p->has_vo)
         return MPV_ERROR_UNINITIALIZED;
 
-    mppl_video_begin_frame(p->renderer, frame, (struct pl_color_space){0}, 0);
-    struct pl_color_space hint = {0};
-    enum mppl_video_hint hint_mode = mppl_video_get_target_hint(p->renderer, frame, &hint);
-
-    struct pl_swapchain_frame swframe;
+    pl_gpu gpu = p->gpu_ctx->gpu;
+    struct pl_swapchain_frame target;
     int err = MPV_ERROR_NOT_IMPLEMENTED;
-    if (p->gl) {
-        pl_swapchain_colorspace_hint(p->gpu_ctx->swapchain,
-                                     hint_mode == MPPL_VIDEO_HINT_SET ? &hint : NULL);
-        err = start_gl_frame(p, params, &swframe);
+    if (p->context) {
+        struct ra *ra = p->context->ra_ctx->ra;
+        struct ra_tex *tex;
+        err = p->context->fns->wrap_fbo(p->context, params, &tex);
+        if (err < 0)
+            return err;
+
+        // Only the framebuffer name is wrapped, not its attachment. A new
+        // attachment under the same name and description works as-is.
+        mpv_opengl_fbo *fb =
+            get_mpv_render_param(params, MPV_RENDER_PARAM_OPENGL_FBO, NULL);
+        bool flipped = GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_FLIP_Y, int, 0);
+        if (fb && (!p->target || p->target_id != (unsigned) fb->fbo ||
+                   p->target_w != fb->w || p->target_h != fb->h ||
+                   p->target_format != fb->internal_format || p->target_flipped != flipped))
+        {
+            gpu_ctx_unwrap_ra_tex(gpu, ra, &p->target);
+            p->target_id = (unsigned) fb->fbo;
+            p->target_w = fb->w;
+            p->target_h = fb->h;
+            p->target_format = fb->internal_format;
+            p->target_flipped = flipped;
+        }
+
+        pl_tex fbo = p->target ? p->target : gpu_ctx_wrap_ra_tex(gpu, ra, tex);
+        if (!fbo) {
+            p->context->fns->done_frame(p->context, frame->display_synced);
+            return MPV_ERROR_UNSUPPORTED;
+        }
+        if (fb)
+            p->target = fbo;
+
+        int fbo_depth = fbo->params.format->component_depth[0];
+        target = (struct pl_swapchain_frame) {
+            .fbo = fbo,
+            .flipped = flipped,
+            .color_repr = {
+                .sys = PL_COLOR_SYSTEM_RGB,
+                .levels = PL_COLOR_LEVELS_FULL,
+                .bits = {
+                    .sample_depth = fbo_depth,
+                    .color_depth = fbo_depth,
+                },
+            },
+            .color_space = pl_color_space_monitor,
+        };
     } else {
 #if defined(MP_LIBMPV_VULKAN)
         if (p->vulkan)
@@ -601,32 +504,24 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
         // swapchain to ask and nothing to wait for. Colorimetry is left at the
         // sRGB default and shaped by the target options, which is the only
         // thing that can describe an image mpv never created.
-        swframe = (struct pl_swapchain_frame) {
+        target = (struct pl_swapchain_frame) {
             .fbo = p->target,
             .color_repr = pl_color_repr_rgb,
             .color_space = pl_color_space_srgb,
         };
-        hint_mode = MPPL_VIDEO_HINT_NONE;
-    }
-    if (err < 0) {
-        mppl_video_skip_frame(p->renderer, frame);
-        if (p->gl)
-            p->gl->fns->done_frame(p->gl, frame->display_synced);
-        return err;
+        if (err < 0)
+            return err;
     }
 
+    int depth = GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_DEPTH, int, 0);
+    mppl_video_begin_frame(p->renderer, frame, (struct pl_color_space){0}, 0);
     struct mp_image_params target_params;
-    bool ok = mppl_video_render_frame(p->renderer, frame, &swframe, 0,
-                                      hint_mode == MPPL_VIDEO_HINT_NONE ? NULL : &hint,
-                                      &target_params);
+    bool ok = mppl_video_render_frame(p->renderer, frame, &target, depth, NULL, &target_params);
 
-    pl_gpu gpu = p->gpu_ctx->gpu;
-    if (p->gl) {
-        if (!pl_swapchain_submit_frame(p->gpu_ctx->swapchain)) {
-            MP_ERR(ctx, "Failed presenting frame!\n");
-            ok = false;
-        }
-        p->gl->fns->done_frame(p->gl, frame->display_synced);
+    if (p->context) {
+        if (!p->target)
+            gpu_ctx_unwrap_ra_tex(gpu, p->context->ra_ctx->ra, &target.fbo);
+        p->context->fns->done_frame(p->context, frame->display_synced);
     } else {
 #if defined(MP_LIBMPV_VULKAN)
         if (p->vulkan) {
@@ -658,6 +553,66 @@ static int render(struct render_backend *ctx, mpv_render_param *params,
     return ok ? 0 : MPV_ERROR_GENERIC;
 }
 
+static struct mp_image *get_image(struct render_backend *ctx, int imgfmt,
+                                  int w, int h, int stride_align, int flags)
+{
+    struct priv *p = ctx->priv;
+
+    return mppl_video_get_image(p->renderer, imgfmt, w, h, stride_align, flags);
+}
+
+static void screenshot(struct render_backend *ctx, struct vo_frame *frame,
+                       struct voctrl_screenshot *args)
+{
+    struct priv *p = ctx->priv;
+
+    mppl_video_screenshot(p->renderer, args);
+}
+
+static void perfdata(struct render_backend *ctx,
+                     struct voctrl_performance_data *out)
+{
+    struct priv *p = ctx->priv;
+
+    mppl_video_perfdata(p->renderer, out);
+}
+
+static void destroy(struct render_backend *ctx)
+{
+    struct priv *p = ctx->priv;
+
+    if (p->renderer)
+        mppl_video_uninit(p->renderer);
+
+    hwdec_devices_destroy(ctx->hwdec_devs);
+
+    if (p->context) {
+        if (p->target)
+            gpu_ctx_unwrap_ra_tex(p->gpu_ctx->gpu, p->context->ra_ctx->ra, &p->target);
+        gpu_ctx_destroy(&p->gpu_ctx);
+        libmpv_gpu_context_destroy(&p->context);
+    } else {
+        // The wrapper goes and its reference with it; the caller's image and
+        // device stay, because neither was ever ours.
+        if (p->gpu_ctx) {
+            pl_tex_destroy(p->gpu_ctx->gpu, &p->target);
+            // ra_pl frees itself, as with vulkan/context.c.
+            struct ra *ra = p->gpu_ctx->ra_ctx->ra;
+            ra->fns->destroy(ra);
+        }
+#if defined(MP_LIBMPV_VULKAN)
+        if (p->vulkan) {
+            pl_vulkan_sem_destroy(p->vulkan->gpu, &p->hold_sem);
+            pl_vulkan_destroy(&p->vulkan);
+        }
+#endif
+#if defined(MP_LIBMPV_D3D11)
+        pl_d3d11_destroy(&p->d3d11);
+#endif
+        pl_log_destroy(&p->pllog);
+    }
+}
+
 static void publish_frame(struct render_backend *ctx, struct vo *vo)
 {
     struct priv *p = ctx->priv;
@@ -673,33 +628,20 @@ static void publish_frame(struct render_backend *ctx, struct vo *vo)
 }
 
 const struct render_backend_fns render_backend_gpu_next = {
-    .name = "gpu-next",
+    .renderer = MPV_RENDER_RENDERER_GPU_NEXT,
     .init = init,
     .check_format = check_format,
     .set_parameter = set_parameter,
     .reconfig = reconfig,
     .reset = reset,
-    .screenshot = screenshot,
-    .perfdata = perfdata,
-    .get_image = get_image,
+    .set_paused = set_paused,
     .update_external = update_external,
     .resize = resize,
     .get_target_size = get_target_size,
     .render = render,
+    .get_image = get_image,
+    .screenshot = screenshot,
+    .perfdata = perfdata,
     .publish_frame = publish_frame,
     .destroy = destroy,
 };
-
-#else
-
-static int init_unavailable(struct render_backend *ctx, mpv_render_param *params)
-{
-    return MPV_ERROR_NOT_IMPLEMENTED;
-}
-
-const struct render_backend_fns render_backend_gpu_next = {
-    .name = "gpu-next",
-    .init = init_unavailable,
-};
-
-#endif

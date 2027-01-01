@@ -204,7 +204,9 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
     bool internal_paused = get_internal_paused(mpctx);
     if (internal_paused != mpctx->paused) {
         mpctx->paused = internal_paused;
-        if (!internal_paused)
+        if (internal_paused)
+            clear_starfish_rates(mpctx);
+        else
             prepare_starfish_audio_resume(mpctx);
 
         if (mpctx->ao) {
@@ -305,9 +307,16 @@ void reset_playback_state(struct MPContext *mpctx)
             sub_set_play_dir(t->d_sub, mpctx->play_dir);
     }
 
+    if (mpctx->curl_restart_deadline && mpctx->demuxer)
+        demux_set_cache_wakeup(mpctx->demuxer, 0);
+    mpctx->curl_restart_deadline = 0;
+
     // May need unpause first
-    if (mpctx->paused_for_cache)
+    if (mpctx->paused_for_cache) {
+        if (mpctx->demuxer)
+            demux_set_cache_wakeup(mpctx->demuxer, 0);
         update_internal_pause_state(mpctx);
+    }
 
     mpctx->hrseek_active = false;
     mpctx->hrseek_lastframe = false;
@@ -832,8 +841,12 @@ static void handle_update_cache(struct MPContext *mpctx)
         // underrun detection.)
         bool output_underrun = false;
 
-        if (mpctx->ao_chain)
-            output_underrun |= mpctx->ao_chain->underrun;
+        // The sound can run dry before the reader does. Its one-time note is
+        // gone by then, but ao_underrun lasts until the sound plays again.
+        if (mpctx->ao_chain) {
+            output_underrun |= mpctx->ao_chain->underrun
+                || mpctx->ao_chain->ao_underrun;
+        }
         if (mpctx->vo_chain)
             output_underrun |= mpctx->vo_chain->underrun;
 
@@ -849,8 +862,10 @@ static void handle_update_cache(struct MPContext *mpctx)
     if (!is_low)
         mpctx->demux_underrun = false;
 
-    if (mpctx->paused_for_cache != need_wait) {
+    bool cache_changed = mpctx->paused_for_cache != need_wait;
+    if (cache_changed) {
         mpctx->paused_for_cache = need_wait;
+        demux_set_cache_wakeup(mpctx->demuxer, need_wait ? opts->cache_pause_wait : 0);
         update_internal_pause_state(mpctx);
         force_update = true;
         if (mpctx->paused_for_cache)
@@ -902,13 +917,22 @@ static void handle_update_cache(struct MPContext *mpctx)
     // The transport learns from consumption even while the cache is full or
     // idle, when the ordinary cache-update timer stops.
     if (mp_curl_has_streams(mpctx->global)) {
-        if (mpctx->next_curl_update <= now) {
-            mpctx->next_curl_update = now + 0.25;
+        // Send the final pause and the first resume immediately. Until
+        // then a full paused cache has no consumption to report.
+        bool resting = opts->pause && s.idle && mpctx->restart_complete;
+        if (cache_changed || resting != (mpctx->next_curl_update == INFINITY) ||
+            mpctx->next_curl_update <= now)
+        {
+            mpctx->next_curl_update = resting ? INFINITY : now + 0.25;
             double rates[STREAM_TYPE_COUNT];
             demux_get_bitrate_stats(mpctx->demuxer, rates);
             double speed = opts->playback_speed;
             struct mp_curl_playback_state state = {
                 .buffer_seconds = s.ts_info.duration,
+                .cache_wait_seconds = opts->cache_pause && opts->cache_pause_initial
+                    ? opts->cache_pause_wait : 0,
+                .video_fps = mpctx->vo_chain ? mpctx->vo_chain->filter->container_fps : 0,
+                .retry_buffer_seconds = s.ts_info.duration,
                 .fw_bytes = s.fw_bytes,
                 .max_fw_bytes = s.max_fw_bytes,
                 .speed = speed,
@@ -922,12 +946,27 @@ static void handle_update_cache(struct MPContext *mpctx)
                 .eof = s.eof,
                 // paused_for_cache is starvation, which the transport must
                 // see as demand, not as the viewer pausing.
+                .paused_for_cache = mpctx->paused_for_cache,
                 .user_paused = opts->pause,
                 .seeking = s.seeking != MP_NOPTS_VALUE,
+                .restart_complete = mpctx->restart_complete,
             };
+            // An external track can run dry while the main file is full.
+            // Only the retry deadline needs the shortest reserve.
+            for (int n = 0; n < mpctx->num_tracks; n++) {
+                struct track *track = mpctx->tracks[n];
+                if (!track->selected || !track->demuxer || track->demuxer == mpctx->demuxer)
+                    continue;
+                struct demux_reader_state other;
+                demux_get_reader_state(track->demuxer, &other);
+                if (!other.eof)
+                    state.retry_buffer_seconds = MPMIN(state.retry_buffer_seconds,
+                                                       other.ts_info.duration);
+            }
             mp_curl_set_playback_state(mpctx->global, &state);
         }
-        mp_set_timeout(mpctx, mpctx->next_curl_update - now);
+        if (!resting)
+            mp_set_timeout(mpctx, mpctx->next_curl_update - now);
     }
 #endif
 
@@ -965,6 +1004,10 @@ static void handle_update_subtitles(struct MPContext *mpctx)
             if (track)
                 track->demuxer_ready = true;
         }
+        // The redraw requested by osd_set_sub() may already have happened
+        // while the demuxer was still fetching the subtitle.
+        if (mpctx->paused)
+            osd_changed(mpctx->osd);
         pending = false;
     }
 
@@ -1024,6 +1067,8 @@ static void handle_vo_events(struct MPContext *mpctx)
         mp_notify(mpctx, MP_EVENT_FOCUS, NULL);
     if (events & VO_EVENT_AMBIENT_LIGHTING_CHANGED)
         mp_notify(mpctx, MP_EVENT_AMBIENT_LIGHTING_CHANGED, NULL);
+    if (events & VO_EVENT_PRESENTATION_DELAY)
+        mp_notify(mpctx, MP_EVENT_PRESENTATION_DELAY, NULL);
 }
 
 static void handle_sstep(struct MPContext *mpctx)
@@ -1285,6 +1330,35 @@ static void handle_playback_restart(struct MPContext *mpctx)
 
     handle_update_cache(mpctx);
 
+#if HAVE_LIBCURL
+    // A ready video frame can be the last playable packet. On a path
+    // with a recent gap, let a short reserve arrive before starting
+    // either output. This is still startup, never a reported rebuffer.
+    double guard = mpctx->restart_complete ? 0 : mp_curl_restart_guard(mpctx->global);
+    if (guard > 0 && mpctx->video_status == STATUS_READY && !mpctx->restart_complete &&
+        !mpctx->paused && !mpctx->seek.type && mpctx->play_dir > 0 &&
+        opts->cache_pause && !opts->cache_pause_initial && mpctx->demuxer)
+    {
+        struct demux_reader_state state;
+        demux_get_reader_state(mpctx->demuxer, &state);
+        double now = mp_time_sec();
+        if (!mpctx->curl_restart_deadline)
+            mpctx->curl_restart_deadline = now + guard;
+        double left = mpctx->curl_restart_deadline - now;
+        double target = guard * opts->playback_speed;
+        if (left > 0 && !state.idle && !state.eof && state.ts_info.duration < target) {
+            demux_set_cache_wakeup(mpctx->demuxer, target);
+            mp_set_timeout(mpctx, left);
+            return;
+        }
+    }
+    if (mpctx->curl_restart_deadline) {
+        if (mpctx->demuxer && !mpctx->paused_for_cache)
+            demux_set_cache_wakeup(mpctx->demuxer, 0);
+        mpctx->curl_restart_deadline = 0;
+    }
+#endif
+
     if (mpctx->video_status == STATUS_READY) {
         mpctx->video_status = STATUS_PLAYING;
         get_relative_time(mpctx);
@@ -1303,7 +1377,10 @@ static void handle_playback_restart(struct MPContext *mpctx)
         }
 
         audio_start_ao(mpctx);
-        if (mpctx->audio_status == STATUS_READY)
+        // Only split-clock playback waits for a live video clock. A normal
+        // audio gap cannot count down while paused. Report the seek now and
+        // let fill_audio_out_buffers() start the AO when playback resumes.
+        if (mpctx->audio_status == STATUS_READY && starfish_split_clock(mpctx))
             return;
     }
 
@@ -1409,6 +1486,20 @@ static void handle_eof(struct MPContext *mpctx)
      * drains and the menu frame is shown. Hold it until the user navigates,
      * rather than ending the file. */
     prevent_eof |= mpctx->disc_nav_still_frame;
+    // A selected external track has its own demuxer. Don't let video
+    // play on silently or mask a failed audio read with a clean EOF.
+    struct track *audio = mpctx->current_track[0][STREAM_AUDIO];
+    if (audio && audio->demuxer && audio->demuxer != mpctx->demuxer &&
+        mpctx->audio_status == STATUS_EOF && !mpctx->stop_play)
+    {
+        struct demux_reader_state state;
+        demux_get_reader_state(audio->demuxer, &state);
+        if (state.read_error) {
+            mpctx->error_playing = state.read_error;
+            mpctx->stop_play = PT_ERROR;
+            return;
+        }
+    }
     /* It's possible for the user to simultaneously switch both audio
      * and video streams to "disabled" at runtime. Handle this by waiting
      * rather than immediately stopping playback due to EOF.
@@ -1425,13 +1516,14 @@ static void handle_eof(struct MPContext *mpctx)
                         !mpctx->vo_chain->track->dec) ||
                        (mpctx->ao_chain && mpctx->ao_chain->track &&
                         !mpctx->ao_chain->track->dec);
-        if (waiting) {
-            struct demux_reader_state s;
+        struct demux_reader_state s = { 0 };
+        if (mpctx->demuxer)
             demux_get_reader_state(mpctx->demuxer, &s);
-            if (!s.eof)
-                return;
-        }
-        mpctx->stop_play = AT_END_OF_FILE;
+        if (waiting && !s.eof)
+            return;
+        if (s.read_error)
+            mpctx->error_playing = s.read_error;
+        mpctx->stop_play = s.read_error ? PT_ERROR : AT_END_OF_FILE;
     }
 }
 

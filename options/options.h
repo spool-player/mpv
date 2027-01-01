@@ -113,6 +113,7 @@ struct mp_subtitle_opts {
     bool sub_scale_signs;
     bool ass_override_colors;
     float sub_gauss;
+    bool sub_sdf_release;
     float sub_sdf_softness;
     bool sub_sdf_shadow;
     float sub_sdf_shadow_core_sigma;
@@ -298,6 +299,8 @@ typedef struct MPOpts {
     int frame_dropping;
     bool video_latency_hacks;
     int term_osd;
+    int term_show_tracks;
+    int term_show_editions;
     bool term_osd_bar;
     char *term_osd_bar_chars;
     char *term_title;

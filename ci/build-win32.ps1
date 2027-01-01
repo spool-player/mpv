@@ -174,12 +174,11 @@ libjxl_threads_dep = libjxl_proj.dependency('jxl_threads')
 meson.override_dependency('libjxl_threads', libjxl_threads_dep)
 "@
 
-$aomVersion = "3.13.3"
 if (-not (Test-Path "$subprojects/aom")) {
     New-Item -Path "$subprojects/aom" -ItemType Directory | Out-Null
 }
 Set-Content -Path "$subprojects/aom/meson.build" -Value @"
-project('aom', 'cpp', version: '$aomVersion')
+project('aom', 'cpp', version: '3.13.1')
 cmake = import('cmake')
 opts = cmake.subproject_options()
 opts.add_cmake_defines({
@@ -283,7 +282,7 @@ $projects = @(
     @{
         Path = "$subprojects/vulkan-loader.wrap"
         URL = "https://github.com/KhronosGroup/Vulkan-Loader"
-        Revision = "main"
+        Revision = "v1.4.369"
         Method = "cmake"
     },
     @{
@@ -294,7 +293,7 @@ $projects = @(
     @{
         Path = "$subprojects/aom-cmake.wrap"
         URL = "https://aomedia.googlesource.com/aom"
-        Revision = "v$aomVersion"
+        Revision = "b64bd5b78635440b68dc7e62c26957be0be6b7cf"
     }
 )
 
@@ -366,4 +365,5 @@ meson setup build `
 ninja -C build mpv.exe mpv.com
 cp ./build/subprojects/vulkan-loader/vulkan.dll ./build/vulkan-1.dll
 cp ./etc/mpv-*.bat ./build
+python ci/build-details.py build | Out-File -Encoding ascii build/build-details.md
 ./build/mpv.com -v --no-config

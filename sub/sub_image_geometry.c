@@ -28,7 +28,7 @@ struct mp_rect mp_image_subtitle_viewport(struct mp_osd_res output, bool allow_m
     };
     return mp_rect_w(video) > 0 && mp_rect_h(video) > 0 ? video : full;
 }
-static struct mp_rect part_ink(const struct sub_bitmap *part, int extend)
+struct mp_rect mp_image_subtitle_ink(const struct sub_bitmap *part, int extend)
 {
     int pad_x = part->w > 0 ? lrint(extend * part->dw / (double)part->w) : 0;
     int pad_y = part->h > 0 ? lrint(extend * part->dh / (double)part->h) : 0;
@@ -52,7 +52,7 @@ static bool overlaps_vertically(struct mp_rect part, int y0, int y1)
 static void compact_distant_groups(struct sub_bitmaps *imgs, int extend)
 {
     for (int leader = 0; leader < imgs->num_parts; leader++) {
-        struct mp_rect seed = part_ink(&imgs->parts[leader], extend);
+        struct mp_rect seed = mp_image_subtitle_ink(&imgs->parts[leader], extend);
         int row_y0 = seed.y0;
         int row_y1 = seed.y1;
 
@@ -60,7 +60,7 @@ static void compact_distant_groups(struct sub_bitmaps *imgs, int extend)
         do {
             changed = false;
             for (int i = 0; i < imgs->num_parts; i++) {
-                struct mp_rect ink = part_ink(&imgs->parts[i], extend);
+                struct mp_rect ink = mp_image_subtitle_ink(&imgs->parts[i], extend);
                 if (!overlaps_vertically(ink, row_y0, row_y1))
                     continue;
                 int y0 = MPMIN(row_y0, ink.y0);
@@ -73,7 +73,7 @@ static void compact_distant_groups(struct sub_bitmaps *imgs, int extend)
 
         bool handled = false;
         for (int i = 0; i < leader; i++) {
-            if (overlaps_vertically(part_ink(&imgs->parts[i], extend), row_y0, row_y1)) {
+            if (overlaps_vertically(mp_image_subtitle_ink(&imgs->parts[i], extend), row_y0, row_y1)) {
                 handled = true;
                 break;
             }
@@ -84,7 +84,7 @@ static void compact_distant_groups(struct sub_bitmaps *imgs, int extend)
         int original_x0 = INT_MAX;
         int original_x1 = INT_MIN;
         for (int i = 0; i < imgs->num_parts; i++) {
-            struct mp_rect ink = part_ink(&imgs->parts[i], extend);
+            struct mp_rect ink = mp_image_subtitle_ink(&imgs->parts[i], extend);
             if (!overlaps_vertically(ink, row_y0, row_y1))
                 continue;
             original_x0 = MPMIN(original_x0, ink.x0);
@@ -104,7 +104,7 @@ static void compact_distant_groups(struct sub_bitmaps *imgs, int extend)
             do {
                 expanded = false;
                 for (int i = 0; i < imgs->num_parts; i++) {
-                    struct mp_rect ink = part_ink(&imgs->parts[i], extend);
+                    struct mp_rect ink = mp_image_subtitle_ink(&imgs->parts[i], extend);
                     if (!overlaps_vertically(ink, row_y0, row_y1) || ink.x0 > covered_to || ink.x1 <= cursor)
                         continue;
                     if (ink.x1 > covered_to) {
@@ -116,7 +116,7 @@ static void compact_distant_groups(struct sub_bitmaps *imgs, int extend)
 
             int next = INT_MAX;
             for (int i = 0; i < imgs->num_parts; i++) {
-                struct mp_rect ink = part_ink(&imgs->parts[i], extend);
+                struct mp_rect ink = mp_image_subtitle_ink(&imgs->parts[i], extend);
                 if (overlaps_vertically(ink, row_y0, row_y1) && ink.x0 > covered_to)
                     next = MPMIN(next, ink.x0);
             }
@@ -127,7 +127,7 @@ static void compact_distant_groups(struct sub_bitmaps *imgs, int extend)
             if (gap > distant_gap) {
                 int dx = gap - desired_gap;
                 for (int i = 0; i < imgs->num_parts; i++) {
-                    struct mp_rect ink = part_ink(&imgs->parts[i], extend);
+                    struct mp_rect ink = mp_image_subtitle_ink(&imgs->parts[i], extend);
                     if (overlaps_vertically(ink, row_y0, row_y1) && ink.x0 >= next)
                         imgs->parts[i].x -= dx;
                 }
@@ -139,7 +139,7 @@ static void compact_distant_groups(struct sub_bitmaps *imgs, int extend)
         int compact_x0 = INT_MAX;
         int compact_x1 = INT_MIN;
         for (int i = 0; i < imgs->num_parts; i++) {
-            struct mp_rect ink = part_ink(&imgs->parts[i], extend);
+            struct mp_rect ink = mp_image_subtitle_ink(&imgs->parts[i], extend);
             if (!overlaps_vertically(ink, row_y0, row_y1))
                 continue;
             compact_x0 = MPMIN(compact_x0, ink.x0);
@@ -147,7 +147,7 @@ static void compact_distant_groups(struct sub_bitmaps *imgs, int extend)
         }
         int center_dx = (original_x0 + original_x1 - compact_x0 - compact_x1) / 2;
         for (int i = 0; i < imgs->num_parts; i++) {
-            if (overlaps_vertically(part_ink(&imgs->parts[i], extend), row_y0, row_y1))
+            if (overlaps_vertically(mp_image_subtitle_ink(&imgs->parts[i], extend), row_y0, row_y1))
                 imgs->parts[i].x += center_dx;
         }
     }
@@ -162,7 +162,7 @@ void mp_image_subtitle_reposition_all(struct sub_bitmaps *imgs, int extend, stru
 
     struct mp_rect ink = { INT_MAX, INT_MAX, INT_MIN, INT_MIN };
     for (int i = 0; i < imgs->num_parts; i++) {
-        struct mp_rect part = part_ink(&imgs->parts[i], extend);
+        struct mp_rect part = mp_image_subtitle_ink(&imgs->parts[i], extend);
         ink.x0 = MPMIN(ink.x0, part.x0);
         ink.y0 = MPMIN(ink.y0, part.y0);
         ink.x1 = MPMAX(ink.x1, part.x1);
@@ -238,7 +238,7 @@ float mp_image_subtitle_text_scale(
 
     if (height_count == 0) {
         for (int i = 0; i < imgs->num_parts; i++) {
-            struct mp_rect ink = part_ink(&imgs->parts[i], extend);
+            struct mp_rect ink = mp_image_subtitle_ink(&imgs->parts[i], extend);
             int height = ink.y1 - ink.y0;
             if (height > 0) {
                 height_sum += height;

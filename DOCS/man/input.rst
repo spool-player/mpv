@@ -658,7 +658,7 @@ Playlist Manipulation
 ``playlist-clear``
     Clear the playlist, except the currently played file.
 
-``curl-preconnect <url>``
+``curl-preconnect <url> [<allow-home>]``
     Start connecting to the origin of an ``http://`` or ``https://`` URL and
     return at once, without waiting for the connection. Only the scheme, host
     and port of the URL are used. The connection (name lookup, TCP and TLS
@@ -673,6 +673,46 @@ Playlist Manipulation
     none of ``--http-header-fields``. Nothing is reported if the connection
     fails; the load then connects as usual. Only the curl transport has this
     command.
+
+    With ``allow-home`` set to ``no`` (default: ``yes``), or with
+    ``--curl-allow-home=no``, it connects to no local address. Pass what the
+    later ``loadfile`` will set for ``--curl-allow-home``.
+
+``curl-link-trace <socket-generation>``
+    Watch data arrive on one connection of ``curl-link-readings`` for 50 ms.
+    Runs on its own thread for up to a second, because it waits for data that
+    follows a pause: packets sent back to back show the pace of the narrowest
+    link, whatever the average rate is. Send it asynchronously. It ends early,
+    with an error, when the file ends or the connection closes. At most one
+    trace per connection and second is made; others fail at once. Costs a few
+    milliseconds of CPU time.
+
+    The result is a map: ``path`` (see ``curl-link-readings``), ``t-us`` (the
+    start, on the same clock), ``duration-us``, ``looks`` (how often the count was
+    read in that time), ``mss``, ``out-of-order`` (how many more segments, on
+    macOS bytes, arrived past a hole by the end), and ``arrivals``, a
+    flat array of pairs: microseconds since the start and data segments since
+    the start, one pair each time the count was seen to have grown, beginning
+    with 0, 0. Needs a kernel that counts segments (Linux 4.2, macOS).
+
+``curl-link-probe <socket-generation>``
+    Time a bare TCP connect between the two ends of that connection of
+    ``curl-link-readings``. Nothing is sent over it, and the stream is not
+    touched. Send it asynchronously: it takes up to three seconds. It ends
+    early, with an error, when the file ends.
+
+    Each one is another connection to somebody's server, so a probe fails at
+    once unless the connection is open and TCP, data is on its way over the
+    same path, and the player is neither paused, idle nor in the background
+    without audio, nor its cache full. One runs at a time, and at most fifteen
+    begin in any minute at one server. After one that did not get through, the
+    next waits for ten seconds, then twenty, and after three in a row, while
+    the stream's own data came, there are no more. All this counts for the
+    whole process, whichever player asks.
+
+    The result is a map with ``path`` (see ``curl-link-readings``), ``t-us``,
+    when it began, and ``delay-us``. ``delay-us`` is missing if the connection
+    was refused or nothing came back within three seconds.
 
 ``playlist-remove <index>``
     Remove the playlist entry at the given index. Index values start counting
@@ -2744,9 +2784,11 @@ Property list
         windows, empty windows and failed CPU queries are unavailable: a shared
         worker cannot precisely attribute CPU to individual streams.
 
-    ``active-requests``, ``peak-active-requests``, ``active-streams``, ``peak-active-streams``, ``started-requests``, ``finished-requests``, ``failed-requests``, ``retry-attempts``
-        Current activity and core-lifetime request counters. Removed/cancelled
-        handles need not produce a request-completion event.
+    ``active-requests``, ``peak-active-requests``, ``active-streams``, ``peak-active-streams``, ``started-requests``, ``finished-requests``, ``failed-requests``, ``retry-attempts``, ``competing-requests``
+        Current activity and core-lifetime request counters. A competing
+        request fetches a validated suffix while the original is still active.
+        Only failures, timeouts and unanswered requests returned to the queue
+        count as retries. Cancelled handles can leave without a completion event.
 
     ``requests-per-stream``, ``selected-requests``, ``range-bytes``, ``ring-bytes``
         Latest stream's maximum lane budget, selected budget, configured maximum
@@ -2799,12 +2841,14 @@ Property list
 
     ``playback-state-updates``, ``playback-buffer-seconds``, ``playback-demand-bits-per-second``, ``playback-user-paused``
         Playback state the player reports to the transport every 250 ms while
-        a curl stream is open, including while the cache is full. Demand is the
-        larger of the demuxer's measured audio plus video bitrate (scaled by
-        playback speed) and the ``curl-transport-control`` bitrate. Only
-        the viewer's pause counts as paused; pausing for cache does not. Once
-        the player reports, ``curl-transport-control`` supplies only that
-        bitrate prior, and its buffer and pause fields are ignored.
+        a curl stream is open, including during playback from a full cache.
+        A user pause with an idle cache stops the periodic reports until
+        playback or cache activity resumes. The player initially uses
+        the declared bitrate scaled by playback speed. Two
+        seconds after the first positive measurement, demand follows the
+        larger of the smoothed audio plus video bitrate and its recent peak.
+        Both measurements account for playback speed. Only the viewer's
+        pause counts as paused.
 
     ``stream-id``, ``ttfb-ms``, ``capacity-bytes-per-second``, ``capacity-samples``
         Monotonic identity of the latest opened stream, estimated first-byte
@@ -2832,6 +2876,62 @@ Property list
         and server stalls, but excluding intentional idle/backpressure. These
         are measurements, not a curve extrapolated from individual lane rates.
 
+``curl-link-readings``
+    The last few seconds of every connection of the curl transport as its
+    receiver sees it, for a host that wants to find out what holds a stream
+    back. Available when the curl backend is initialized. About ten readings a
+    second while data is on its way, unevenly spaced so that they do not keep
+    step with the requests, and two while everything waits for room. Five
+    seconds are kept, also of connections that have closed. A reading the
+    platform or kernel does not supply is absent, never zero.
+
+    ``now-us``
+        The time of the query. All times share this clock.
+
+    ``connections``
+        Array of maps with ``socket-generation``, which identifies the
+        connection, ``path``, a number that connections between the same two
+        ends share (absent until the connection is up), and ``readings``,
+        oldest first. Each reading has some of:
+
+        ``t-us``
+            When it was taken.
+        ``bytes``
+            Bytes read from the socket so far.
+        ``unread``
+            Bytes that arrived in order and wait to be read.
+        ``segments``
+            Data segments that arrived so far, in any order. macOS counts
+            segments without data as well.
+        ``mss``
+            Size of the segments that arrive.
+        ``window``, ``window-cap``, ``rcvbuf``
+            The receive window last advertised, what the kernel currently lets
+            it grow to, and the socket's receive buffer.
+        ``adv-mss``
+            The largest segment this end accepts.
+        ``delay-us``
+            Round trip as arriving data shows it. Includes any time the sender
+            holds back data.
+        ``base-delay-us``
+            Round trip of the handshake.
+        ``out-of-order``
+            Segments (bytes on Windows and macOS) that arrived past a hole.
+        ``idle-ms``
+            Time since the last data segment.
+        ``idle-reason``
+            What the transport is waiting for: data (``reading``) or the start
+            of an answer (``waiting-for-headers``), which are the other end's
+            turn; the reader to make room (``paused-cache-full``, or
+            ``paused-http2-window`` on a connection that several streams
+            share); nothing, because it has nothing to ask for on this
+            connection (``between-requests``); or ``closed``.
+
+    ``trial``
+        The last complete comparison of two connection counts, if there was
+        one: ``ended-us``, ``connections``, ``trial-connections``, and
+        ``bytes-per-second-before``, ``-during`` and ``-after`` the trial.
+
 ``curl-transport-control`` (write-only)
     Host control map for the curl transport. Every map has ``format`` (the
     integer 2), ``op`` and a positive integer ``playback-epoch``; any other key
@@ -2839,9 +2939,9 @@ Property list
     Playback pause, buffer and consumption come from the player itself.
 
     ``op`` 0 configures one playback's media facts, before or after load. It
-    installs only a strictly newer epoch; repeating the installed configure is
-    accepted, a different one under the same epoch is an error, and older
-    epochs are ignored (counted as ``stale-controls``). Optional facts:
+    requires a strictly newer epoch. Reusing the current epoch fails even
+    for an identical map and increments ``rejected-controls``. Older epochs
+    fail and increment ``stale-controls``. Optional facts:
     ``source-bitrate`` and ``delivery-bitrate`` (bits/s, at most 1e12),
     ``source-size-bytes`` and ``delivery-size-bytes`` (integers),
     ``source-duration-seconds`` and ``delivery-duration-seconds``, and
@@ -2853,7 +2953,10 @@ Property list
     ``op`` 1 updates the current epoch: ``background-network`` (boolean) says
     the host is fetching other data over the network. While it is set,
     capacity evidence is not accepted, as when another core in the process
-    is transferring. Updates for any other epoch are ignored.
+    is transferring. Set ``suspend-retries`` (boolean) while the app is in
+    the background without audio playback to hold pending retries until
+    the next update clears it. Updates for any other epoch fail and increment
+    ``stale-controls``.
 
 
 ``demuxer-cache-duration``
@@ -2869,6 +2972,30 @@ Property list
 ``demuxer-cache-idle``
     Whether the demuxer is idle, which means that the demuxer cache is filled
     to the requested amount, and is currently not reading more data.
+
+``demuxer-byte-profile``
+    Where in the file the film is at which time, from the index of the file. A
+    player can tell from it that a scene ahead needs more than the average
+    bitrate. It has at most 512 entries, spread evenly over the whole duration
+    and ordered by time.
+
+    It is unavailable while no index of the whole file has been read. For most
+    MP4 and AVI files that is done on opening. If a Matroska file has nothing
+    but its index at the end, the index is read by the first seek that is not
+    satisfied by the cache, or by starting later than at the beginning; the
+    property changes at that time. Transport streams and MP4 files with a
+    segment index, for example, have none.
+
+    When querying the property with the client API using ``MPV_FORMAT_NODE``,
+    or with Lua ``mp.get_property_native``, this will return a mpv_node with
+    the following contents:
+
+    ::
+
+        MPV_FORMAT_NODE_ARRAY
+            MPV_FORMAT_NODE_MAP (for each entry)
+                "time"  MPV_FORMAT_DOUBLE (playback time, as in ``time-pos``)
+                "pos"   MPV_FORMAT_INT64 (byte offset in the file)
 
 ``demuxer-cache-state``
     Each entry in ``seekable-ranges`` represents a region in the demuxer cache
@@ -4121,6 +4248,7 @@ Property list
     This is further subdivided into two frame types, ``vo-passes/fresh`` for
     fresh frames (which have to be uploaded, scaled, etc.) and
     ``vo-passes/redraw`` for redrawn frames (which only have to be re-painted).
+    ``vo-passes/motion`` lists the passes of the motion estimation.
     The number of passes for any given subtype can change from frame to frame,
     and should not be relied upon.
 
@@ -4258,7 +4386,7 @@ Property list
 ``current-render-backend``
     Current renderer backend when it is separate from the video output driver.
     For ``vo=libmpv``, this is the backend selected with
-    ``MPV_RENDER_PARAM_BACKEND``.
+    ``MPV_RENDER_PARAM_RENDERER``.
 
 ``current-render-api``
     Current render API type when exposed by the video output driver. For

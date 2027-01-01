@@ -10,6 +10,28 @@
 #define MIB UINT64_C(1048576)
 #define SECOND INT64_C(1000000000)
 
+static int limit, asked;
+
+static bool refuse_above_limit(void *opaque, int bytes)
+{
+    asked++;
+    return bytes <= limit;
+}
+
+static void receive_buffer(void)
+{
+    int bytes[][3] = { // limit, accepted, asked: of 8 MiB, at least 1 MiB
+        {8 << 20, 8 << 20, 1}, {7 << 20, 4 << 20, 2}, {3 << 20, 2 << 20, 3},
+        {1 << 20, 1 << 20, 4}, {(1 << 20) - 1, 0, 4},
+    };
+    for (int n = 0; n < 5; n++) {
+        limit = bytes[n][0];
+        asked = 0;
+        assert(mp_curl_accepted_buffer(8 << 20, 1 << 20, refuse_above_limit, NULL) == bytes[n][1]);
+        assert(asked == bytes[n][2]);
+    }
+}
+
 static struct mp_curl_h3_input remote(void)
 {
     return (struct mp_curl_h3_input) {
@@ -99,79 +121,6 @@ static void h3_eligibility(void)
     assert(mp_curl_udp_receive_bytes(1000000000, 1000) == 8 * MIB);
 }
 
-static struct mp_curl_window_input window(void)
-{
-    return (struct mp_curl_window_input) {
-        .file_average_bps = 75000000,
-        .playback_speed = 1,
-        .rtt_ms = 300,
-        .rtt_available = true,
-        .consumer_draining = true,
-        .receive_window_available = true,
-        .receive_window_bytes = MIB,
-        .manual_ceiling_available = true,
-        .manual_ceiling_bytes = 32 * MIB,
-        .autotune_ceiling_available = true,
-        .autotune_ceiling_bytes = 16 * MIB,
-        .range_bytes = MIB,
-        .physical_connections = 1,
-        .socket_budget_available = true,
-        .available_socket_bytes = 64 * MIB,
-    };
-}
-
-static void receive_window(void)
-{
-    struct mp_curl_window_input i = window();
-    struct mp_curl_policy_decision decision = mp_curl_window_candidate(&i);
-    assert(decision.eligible && decision.requested_bytes == 9 * MIB);
-    assert(decision.reserved_bytes == 18 * MIB && !decision.policy_limited);
-    i.file_average_bps = 150000000;
-    decision = mp_curl_window_candidate(&i);
-    assert(decision.eligible && decision.requested_bytes == 16 * MIB && decision.policy_limited);
-    i = window();
-    i.physical_connections = 4;
-    decision = mp_curl_window_candidate(&i);
-    assert(decision.requested_bytes == 3 * MIB && decision.reserved_bytes == 24 * MIB);
-    i = window();
-    i.manual_ceiling_bytes = 208 * 1024;
-    assert(mp_curl_window_candidate(&i).reason == MP_CURL_REASON_RECEIVE_CLAMP);
-    i = window();
-    i.manual_ceiling_available = false;
-    assert(mp_curl_window_candidate(&i).reason == MP_CURL_REASON_UNSUPPORTED);
-    i = window();
-    i.range_bytes = 0;
-    assert(mp_curl_window_candidate(&i).reason == MP_CURL_REASON_AUTOTUNE);
-    i.range_bytes = 64 * MIB;
-    assert(mp_curl_window_candidate(&i).reason == MP_CURL_REASON_AUTOTUNE);
-    i.slow_connection_ramp = true;
-    assert(mp_curl_window_candidate(&i).eligible);
-    i = window();
-    i.available_socket_bytes = 17 * MIB;
-    assert(mp_curl_window_candidate(&i).reason == MP_CURL_REASON_SOCKET_BUDGET);
-    i = window();
-    i.receive_window_bytes = 32 * MIB;
-    assert(mp_curl_window_candidate(&i).reason == MP_CURL_REASON_AUTOTUNE);
-    i.receive_ceiling_suspected = true;
-    assert(mp_curl_window_candidate(&i).eligible);
-    i = window();
-    i.windows = true;
-    assert(!mp_curl_window_candidate(&i).eligible);
-    i.slow_connection_ramp = true;
-    assert(mp_curl_window_candidate(&i).eligible);
-    i.rtt_ms = 99;
-    assert(!mp_curl_window_candidate(&i).eligible);
-    i = window();
-    i.producer_backpressure = .05;
-    assert(!mp_curl_window_candidate(&i).eligible);
-    i = window();
-    i.file_average_bps = 0;
-    i.observed_peak_bps = 150000000;
-    assert(!mp_curl_window_candidate(&i).eligible);
-    i.observed_steady_bps = 75000000;
-    assert(mp_curl_window_candidate(&i).eligible);
-}
-
 static void h3_adoption(void)
 {
     struct mp_curl_h3_watch watch = { 0 };
@@ -216,6 +165,58 @@ static void h3_adoption(void)
 
 int main(void)
 {
+    // Before Linux 6.2, the live receive window is absent from TCP_INFO.
+    // A real measurement, including zero, always wins over an estimate.
+    assert(mp_curl_linux_window(70000, 100000, 1, 60000, 200000) == 70000);
+    assert(mp_curl_linux_window(0, 100000, 1, 60000, 200000) == 0);
+    assert(mp_curl_linux_window(-1, 100000, 1, 60000, 200000) == 50000);
+    assert(mp_curl_linux_window(-1, 100000, 2, 60000, 200000) == 60000);
+    assert(mp_curl_linux_window(-1, 100000, -2, -1, 200000) == 25000);
+    assert(mp_curl_linux_window(-1, 100000, 0, -1, 200000) == 100000);
+    assert(mp_curl_linux_window(-1, 100000, INT64_MIN, 60000, 200000) == 60000);
+    assert(mp_curl_linux_window(-1, -1, 1, -1, 200000) == -1);
+
+    // A new or idle spare must not make a healthy line look limited.
+    assert(mp_curl_linux_window(-1, 131072, 1, 64000, 0) == -1);
+    assert(mp_curl_linux_window(-1, 131072, 1, 64000, 12000) == -1);
+    assert(mp_curl_linux_window(-1, 131072, 1, 64000, 64000) == 64000);
+    assert(mp_curl_linux_window(93000, 131072, 1, 64000, 0) == 93000);
+    assert(mp_curl_linux_initial_window(-1, 0, MP_CURL_ANDROID) == MIB);
+    assert(mp_curl_linux_initial_window(-1, 2 * MIB, MP_CURL_ANDROID) == 2 * MIB);
+    assert(mp_curl_linux_initial_window(6 * MIB, 0, MP_CURL_ANDROID) == 3 * MIB);
+    assert(mp_curl_linux_initial_window(-1, 0, MP_CURL_LINUX) == 256 * 1024);
+    assert(mp_curl_linux_initial_window(-1, 0, MP_CURL_WEBOS) == 3 * MIB);
+    assert(mp_curl_linux_initial_window(2 * MIB, 0, MP_CURL_WEBOS) == MIB);
+    assert(mp_curl_linux_initial_window(-1, 128 * 1024, MP_CURL_WEBOS) == 128 * 1024);
+    assert(mp_curl_linux_initial_window(-1, 4 * MIB, MP_CURL_WEBOS) == 4 * MIB);
+
+    // A blocked read-ahead thread need not mean playback has stalled.
+    assert(mp_curl_read_deadline(SECOND, 90, false) == 0);
+    assert(mp_curl_read_deadline(SECOND, .25, false) == 16 * SECOND);
+    assert(mp_curl_read_deadline(SECOND, 1, false) == 16 * SECOND);
+    assert(mp_curl_read_deadline(SECOND, 2, false) == 0);
+    assert(mp_curl_read_deadline(SECOND, 2, true) == 16 * SECOND);
+    assert(mp_curl_seek_deadline(SECOND, 2 * SECOND, true) == 2 * SECOND);
+    assert(mp_curl_seek_deadline(SECOND, 2 * SECOND, false) == 0);
+    assert(mp_curl_seek_deadline(SECOND, SECOND, true) == 0);
+    assert(mp_curl_seek_deadline(SECOND, SECOND - 1, true) == 0);
+    // An idle connection with a large window does not lift a tested small one.
+    assert(mp_curl_path_window(0, 2 << 20, false) == 0);
+    assert(mp_curl_path_window(mp_curl_path_window(0, 256 << 10, true), 2 << 20, false) == 256 << 10);
+    assert(mp_curl_path_window(mp_curl_path_window(0, 2 << 20, false), 256 << 10, true) == 256 << 10);
+    assert(mp_curl_path_window(256 << 10, 2 << 20, true) == 2 << 20);
+    // A refusing server hears from us less and less often.
+    int64_t wait = 0;
+    const int waits[] = {60, 120, 240, 480, 600, 600};
+    for (int n = 0; n < 6; n++) {
+        wait = mp_curl_probe_wait(wait, n > 0, false);
+        assert(wait == waits[n] * SECOND);
+        // An attempt that nothing made use of proves neither.
+        assert(mp_curl_probe_wait(wait, false, false) == wait);
+    }
+    assert(mp_curl_probe_wait(wait, false, true) == 60 * SECOND);
+    assert(mp_curl_probe_wait(wait, true, true) == 60 * SECOND);
+
     // A near HTTPS origin can take 226 ms to answer without being TCP-bound.
     assert(mp_curl_slow_response_on_near_path(1, 226));
     assert(!mp_curl_use_multiple_tcp_connections(4, 1, 65000000, 256 << 10, false));
@@ -223,7 +224,17 @@ int main(void)
     assert(mp_curl_use_multiple_tcp_connections(4, 300, 65000000, 256 << 10, false));
     // A shared HTTP/2 connection that measurably misses demand escapes on any path.
     assert(mp_curl_use_multiple_tcp_connections(4, 1, 65000000, 256 << 10, true));
+    // On older kernels the advertised window is unknown. A measured H2
+    // shortfall is sufficient to split even in the 35–50 ms interval.
+    assert(!mp_curl_use_multiple_tcp_connections(4, 40, 65000000, 0, false));
+    assert(mp_curl_use_multiple_tcp_connections(4, 40, 65000000, 0, true));
     assert(!mp_curl_use_multiple_tcp_connections(1, 1, 65000000, 256 << 10, true));
+    // What a new or a growing connection advertises says nothing of its limit.
+    assert(!mp_curl_window_exercised(64 << 10, 0));
+    assert(!mp_curl_window_exercised(64 << 10, 200 << 10));
+    assert(!mp_curl_window_exercised(300 << 10, 400 << 10));
+    assert(!mp_curl_window_exercised(-1, 64 << 20));
+    assert(mp_curl_window_exercised(64 << 10, 256 << 10));
 
     // 65 Mbit/s needs 14.2 MB/s from one connection. A 256 KiB prefix over
     // an 8 ms Wi-Fi LAN spends ~5 round trips in slow start (~40 ms), which is
@@ -236,9 +247,9 @@ int main(void)
     // A local proxy hiding a 140 ms window-capped path: the TCP hop is near.
     assert(mp_curl_single_request_too_slow(256 << 10, .700, .05, target));
     assert(!mp_curl_single_request_too_slow(0, 1, 1, target));
+    receive_buffer();
     h3_eligibility();
-    receive_window();
     h3_adoption();
-    puts("curl HTTP/3 and receive-window policy passed");
+    puts("curl HTTP/3 and TCP policy passed");
     return 0;
 }

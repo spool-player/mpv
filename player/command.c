@@ -55,6 +55,7 @@
 #include "sub/osd_state.h"
 #include "stream/stream.h"
 #if HAVE_LIBCURL
+#include "stream/curl_link.h"
 #include "stream/stream_curl.h"
 #endif
 #include "demux/demux.h"
@@ -1589,6 +1590,28 @@ static int mp_property_cache_speed(void *ctx, struct m_property *prop,
     return m_property_int64_ro(action, arg, val);
 }
 
+static int mp_property_prepared_state(void *ctx, struct m_property *prop,
+                                      int action, void *arg)
+{
+    struct prepared_state s;
+    if (!mp_prepared_state(ctx, &s))
+        return M_PROPERTY_UNAVAILABLE;
+    struct m_sub_property props[] = {
+        {"seconds", SUB_PROP_DOUBLE(s.seconds)},
+        {"rate", SUB_PROP_DOUBLE(s.rate)},
+        {"fill", SUB_PROP_DOUBLE(s.fill)},
+        {"covered", SUB_PROP_BOOL(s.covered)},
+        {"low", SUB_PROP_BOOL(s.low)},
+        {"missed", SUB_PROP_BOOL(s.missed)},
+        {"bytes", SUB_PROP_INT64(s.bytes)},
+        {"full", SUB_PROP_BOOL(s.full)},
+        {"eof", SUB_PROP_BOOL(s.eof)},
+        {"failed", SUB_PROP_BOOL(s.failed)},
+        {0}
+    };
+    return m_property_read_sub(props, action, arg);
+}
+
 static int mp_property_demuxer_cache_duration(void *ctx, struct m_property *prop,
                                               int action, void *arg)
 {
@@ -1713,6 +1736,32 @@ static int mp_property_demuxer_cache_state(void *ctx, struct m_property *prop,
     return M_PROPERTY_OK;
 }
 
+static int get_byte_profile_entry(int item, int action, void *arg, void *ctx)
+{
+    struct demux_byte_point *point = &((struct demux_byte_point *)ctx)[item];
+    struct m_sub_property props[] = {
+        {"time",        SUB_PROP_DOUBLE(point->pts)},
+        {"pos",         SUB_PROP_INT64(point->pos)},
+        {0}
+    };
+    return m_property_read_sub(props, action, arg);
+}
+
+static int mp_property_demuxer_byte_profile(void *ctx, struct m_property *prop,
+                                            int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    if (!mpctx->demuxer)
+        return M_PROPERTY_UNAVAILABLE;
+
+    int num = 0;
+    struct demux_byte_point *points = demux_get_byte_profile(mpctx->demuxer, &num);
+    int r = num ? m_property_read_list(action, arg, num, get_byte_profile_entry, points)
+                : M_PROPERTY_UNAVAILABLE;
+    talloc_free(points);
+    return r;
+}
+
 #if HAVE_LIBCURL
 static int mp_property_curl_transport_capabilities(void *ctx, struct m_property *prop,
                                                   int action, void *arg)
@@ -1774,6 +1823,7 @@ static int mp_property_curl_transport_metrics(void *ctx,
     node_map_add_int64(result, "finished-requests", metrics.finished_requests);
     node_map_add_int64(result, "failed-requests", metrics.failed_requests);
     node_map_add_int64(result, "retry-attempts", metrics.retry_attempts);
+    node_map_add_int64(result, "competing-requests", metrics.competing_requests);
     node_map_add_int64(result, "received-bytes", metrics.received_bytes);
     node_map_add_int64(result, "ordered-available-bytes", metrics.ordered_available_bytes);
     node_map_add_int64(result, "consumer-delivered-bytes", metrics.consumer_delivered_bytes);
@@ -1868,6 +1918,10 @@ static int mp_property_curl_transport_metrics(void *ctx,
         node_map_add_flag(entry, "socket-receive-buffer-available", connection->receive_buffer >= 0);
         node_map_add_int64(entry, "receive-window-bytes", connection->receive_window);
         node_map_add_flag(entry, "receive-window-available", connection->receive_window >= 0);
+        node_map_add_int64(entry, "unread-bytes", connection->unread_bytes);
+        node_map_add_int64(entry, "tcp-bytes-received", connection->tcp_bytes_received);
+        node_map_add_int64(entry, "tcp-out-of-order-packets", connection->tcp_out_of_order);
+        node_map_add_int64(entry, "idle-reason", connection->idle_reason);
         node_map_add_double(entry, "tcp-rtt-ms", connection->rtt_ms);
         node_map_add_flag(entry, "tcp-rtt-available", connection->rtt_ms >= 0);
         node_map_add_flag(entry, "http-version-available", connection->http_version != 0);
@@ -1952,10 +2006,10 @@ static int mp_property_curl_transport_metrics(void *ctx,
         struct mpv_node *entry = node_array_add(samples, MPV_FORMAT_NODE_MAP);
         node_map_add_int64(entry, "requests", sample->requests);
         node_map_add_int64(entry, "http-version", sample->http_version);
-        node_map_add_int64(entry, "receive-profile", sample->receive_profile);
-        node_map_add_int64(entry, "receive-bytes", sample->receive_bytes);
         node_map_add_int64(entry, "range-bytes", sample->range_bytes);
         node_map_add_int64(entry, "ordered-bytes-per-second", sample->ordered_bps);
+        node_map_add_int64(entry, "demand-bps", sample->demand_bps);
+        node_map_add_int64(entry, "winner", sample->winner);
         node_map_add_double(entry, "ttfb-ms", sample->ttfb_ms);
         node_map_add_int64(entry, "updated-at-ms", sample->updated_ms);
         node_map_add_int64(entry, "source", sample->source);
@@ -2000,6 +2054,79 @@ static int mp_property_curl_transport_metrics(void *ctx,
     return M_PROPERTY_OK;
 }
 
+// A number this platform or kernel does not have is left out, never zero.
+static void add_link_number(struct mpv_node *map, const char *key, int64_t value)
+{
+    if (value >= 0)
+        node_map_add_int64(map, key, value);
+}
+
+static int mp_property_curl_link_readings(void *ctx, struct m_property *prop,
+                                          int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    if (action == M_PROPERTY_GET_TYPE) {
+        *(struct m_option *)arg = (struct m_option){.type = CONF_TYPE_NODE};
+        return M_PROPERTY_OK;
+    }
+    if (action != M_PROPERTY_GET)
+        return M_PROPERTY_NOT_IMPLEMENTED;
+    struct mp_curl_links *links = mp_curl_get_links(NULL, mpctx->global);
+    if (!links)
+        return M_PROPERTY_UNAVAILABLE;
+
+    static const char *const idle_reasons[] = {
+        [MP_CURL_READING] = "reading",
+        [MP_CURL_GAP] = "reading",
+        [MP_CURL_AWAITING_HEADERS] = "waiting-for-headers",
+        [MP_CURL_PAUSED_FULL] = "paused-cache-full",
+        [MP_CURL_PAUSED_HTTP2] = "paused-http2-window",
+        [MP_CURL_BETWEEN_REQUESTS] = "between-requests",
+        [MP_CURL_CLOSED] = "closed",
+    };
+    struct mpv_node *result = arg;
+    node_init(result, MPV_FORMAT_NODE_MAP, NULL);
+    node_map_add_int64(result, "now-us", links->now_us);
+    if (links->trial.ended_ns) {
+        struct mpv_node *trial = node_map_add(result, "trial", MPV_FORMAT_NODE_MAP);
+        node_map_add_int64(trial, "ended-us", links->trial.ended_ns / 1000);
+        node_map_add_int64(trial, "connections", links->trial.connections);
+        node_map_add_int64(trial, "trial-connections", links->trial.trial_connections);
+        node_map_add_double(trial, "bytes-per-second-before", links->trial.before);
+        node_map_add_double(trial, "bytes-per-second-during", links->trial.during);
+        node_map_add_double(trial, "bytes-per-second-after", links->trial.after);
+    }
+    struct mpv_node *connections = node_map_add(result, "connections", MPV_FORMAT_NODE_ARRAY);
+    for (int n = 0; n < links->num_links; n++) {
+        const struct mp_curl_link *link = &links->links[n];
+        struct mpv_node *entry = node_array_add(connections, MPV_FORMAT_NODE_MAP);
+        node_map_add_int64(entry, "socket-generation", link->socket_generation);
+        if (link->path)
+            node_map_add_int64(entry, "path", link->path);
+        struct mpv_node *readings = node_map_add(entry, "readings", MPV_FORMAT_NODE_ARRAY);
+        for (int i = 0; i < link->num_readings; i++) {
+            const struct mp_curl_link_reading *r = &link->readings[i];
+            struct mpv_node *map = node_array_add(readings, MPV_FORMAT_NODE_MAP);
+            node_map_add_int64(map, "t-us", r->t_us);
+            add_link_number(map, "bytes", r->bytes);
+            add_link_number(map, "unread", r->unread);
+            add_link_number(map, "segments", r->segments);
+            add_link_number(map, "mss", r->mss);
+            add_link_number(map, "window", r->window);
+            add_link_number(map, "window-cap", r->window_cap);
+            add_link_number(map, "adv-mss", r->adv_mss);
+            add_link_number(map, "rcvbuf", r->rcvbuf);
+            add_link_number(map, "delay-us", r->delay_us);
+            add_link_number(map, "base-delay-us", r->base_delay_us);
+            add_link_number(map, "out-of-order", r->out_of_order);
+            add_link_number(map, "idle-ms", r->idle_ms);
+            node_map_add_string(map, "idle-reason", idle_reasons[r->idle_reason]);
+        }
+    }
+    talloc_free(links);
+    return M_PROPERTY_OK;
+}
+
 static bool curl_sample_field(struct mpv_node *node, const char *key,
                               struct mp_curl_sample *sample)
 {
@@ -2018,14 +2145,14 @@ static bool curl_sample_field(struct mpv_node *node, const char *key,
         sample->requests = value;
     else if (!strcmp(key, "http-version") && (value == 0 || value == 11 || value == 20 || value == 30))
         sample->http_version = value;
-    else if (!strcmp(key, "receive-profile") && value <= 1)
-        sample->receive_profile = value;
-    else if (!strcmp(key, "receive-bytes") && value <= (16 << 20))
-        sample->receive_bytes = value;
     else if (!strcmp(key, "range-bytes") && value <= (16 << 20))
         sample->range_bytes = value;
     else if (!strcmp(key, "ordered-bytes-per-second") && value > 0)
         sample->ordered_bps = value;
+    else if (!strcmp(key, "demand-bps") && value <= INT64_C(1000000000000))
+        sample->demand_bps = value;
+    else if (!strcmp(key, "winner") && value <= 1)
+        sample->winner = value;
     else if (!strcmp(key, "updated-at-ms"))
         sample->updated_ms = value;
     else if (!strcmp(key, "source") && value >= 1 && value <= 2)
@@ -2062,13 +2189,20 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
             c->joint_extra_grant = node->u.int64;
             return true;
         }
-        if (strcmp(key, "background-network") || node->format != MPV_FORMAT_FLAG)
+        if (node->format != MPV_FORMAT_FLAG)
             return false;
-        c->background_network = node->u.flag;
+        if (!strcmp(key, "background-network"))
+            c->background_network = node->u.flag;
+        else if (!strcmp(key, "app-hidden"))
+            c->app_hidden = node->u.flag;
+        else if (!strcmp(key, "suspend-retries"))
+            c->suspend_retries = node->u.flag;
+        else
+            return false;
         return true;
     }
     if (!strcmp(key, "max-requests") || !strcmp(key, "fixed-requests") ||
-        !strcmp(key, "receive-mode") || !strcmp(key, "http-mode")) {
+        !strcmp(key, "http-mode")) {
         if (!count)
             return false;
         int64_t restriction = node->u.int64;
@@ -2076,8 +2210,6 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
             c->max_requests = restriction;
         else if (!strcmp(key, "fixed-requests") && restriction <= 16)
             c->fixed_requests = restriction;
-        else if (!strcmp(key, "receive-mode") && restriction <= 2)
-            c->receive_mode = restriction;
         else if (!strcmp(key, "http-mode") && restriction <= 3)
             c->http_mode = restriction;
         else
@@ -2086,12 +2218,6 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
     }
     if (!strcmp(key, "explore") && node->format == MPV_FORMAT_FLAG) {
         c->explore = node->u.flag;
-        return true;
-    }
-    if (!strcmp(key, "receive-bytes")) {
-        if (!count || node->u.int64 < (1 << 20) || node->u.int64 > (16 << 20))
-            return false;
-        c->receive_bytes = node->u.int64;
         return true;
     }
     if (!strcmp(key, "primary-origin")) {
@@ -2118,6 +2244,7 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
             }
             if (!c->samples[n].requests || !c->samples[n].ordered_bps ||
                 !c->samples[n].samples || !c->samples[n].source ||
+                (c->samples[n].winner && (c->samples[n].source != 2 || !c->samples[n].demand_bps)) ||
                 (c->samples[n].source == 2 && (!c->samples[n].range_bytes || !c->samples[n].http_version)))
                 return false;
         }
@@ -2173,8 +2300,7 @@ static int mp_property_curl_transport_control(void *ctx,
         return M_PROPERTY_ERROR;
     }
     struct mp_curl_control control = { .op = op->u.int64,
-        .max_requests = 4, .explore = true, .receive_mode = 1,
-        .receive_bytes = 4 << 20 };
+        .max_requests = 4, .explore = true };
     for (int n = 0; n < map->u.list->num; n++) {
         for (int previous = 0; previous < n; previous++) {
             if (!strcmp(map->u.list->keys[previous], map->u.list->keys[n]))
@@ -2184,6 +2310,12 @@ static int mp_property_curl_transport_control(void *ctx,
                                 &control))
             return M_PROPERTY_ERROR;
     }
+    // Finite inputs can still overflow when converted to bits per second.
+    if ((control.delivery_duration > 0 &&
+         !isfinite(control.delivery_size * 8.0 / control.delivery_duration)) ||
+        (control.source_duration > 0 &&
+         !isfinite(control.source_size * 8.0 / control.source_duration)))
+        return M_PROPERTY_ERROR;
     if (control.fixed_requests > control.max_requests)
         return M_PROPERTY_ERROR;
     return mp_curl_set_control(mpctx->global, &control)
@@ -2628,7 +2760,9 @@ static int get_track_entry(int item, int action, void *arg, void *ctx)
     struct sh_stream *sh = track->stream;
 
     double par = 0.0;
-    if (p.par_h)
+    if (p.dar_h && p.disp_w)
+        par = p.dar_w * (double) p.disp_h / (p.dar_h * (double) p.disp_w);
+    else if (p.par_h)
         par = p.par_w / (double) p.par_h;
 
     int order = -1;
@@ -3593,6 +3727,10 @@ static int mp_property_vo_passes(void *ctx, struct m_property *prop,
         char *res = NULL;
         res = talloc_asprintf_append(res, "fresh:\n");
         res = asprint_perf(res, &data->fresh);
+        if (data->motion.count) {
+            res = talloc_asprintf_append(res, "\nmotion:\n");
+            res = asprint_perf(res, &data->motion);
+        }
         res = talloc_asprintf_append(res, "\nredraw:\n");
         res = asprint_perf(res, &data->redraw);
         *(char **)arg = res;
@@ -3606,6 +3744,10 @@ static int mp_property_vo_passes(void *ctx, struct m_property *prop,
         struct mpv_node *redraw = node_map_add(&node, "redraw", MPV_FORMAT_NODE_ARRAY);
         get_frame_perf(fresh, &data->fresh);
         get_frame_perf(redraw, &data->redraw);
+        if (data->motion.count) {
+            struct mpv_node *motion = node_map_add(&node, "motion", MPV_FORMAT_NODE_ARRAY);
+            get_frame_perf(motion, &data->motion);
+        }
         *(struct mpv_node *)arg = node;
         break;
     }
@@ -5254,13 +5396,16 @@ static const struct m_property mp_properties_base[] = {
     {"seeking", mp_property_seeking},
     {"playback-abort", mp_property_playback_abort},
     {"cache-speed", mp_property_cache_speed},
+    {"prepared-state", mp_property_prepared_state},
     {"demuxer-cache-duration", mp_property_demuxer_cache_duration},
     {"demuxer-cache-time", mp_property_demuxer_cache_time},
     {"demuxer-cache-idle", mp_property_demuxer_cache_idle},
     {"demuxer-start-time", mp_property_demuxer_start_time},
     {"demuxer-cache-state", mp_property_demuxer_cache_state},
+    {"demuxer-byte-profile", mp_property_demuxer_byte_profile},
 #if HAVE_LIBCURL
     {"curl-transport-metrics", mp_property_curl_transport_metrics},
+    {"curl-link-readings", mp_property_curl_link_readings},
     {"curl-transport-capabilities", mp_property_curl_transport_capabilities},
     {"curl-transport-control", mp_property_curl_transport_control},
 #endif
@@ -5459,7 +5604,7 @@ static const char *const *const mp_event_property_change[] = {
       "percent-pos", "time-remaining", "playtime-remaining", "playback-time",
       "estimated-vf-fps", "total-avsync-change", "audio-speed-correction",
       "video-speed-correction", "vo-delayed-frame-count", "mistimed-frame-count",
-      "vo-presentation-delay", "vsync-ratio", "estimated-display-fps",
+      "vsync-ratio", "estimated-display-fps",
       "vsync-jitter", "sub-text",
       "secondary-sub-text", "audio-bitrate", "video-bitrate", "sub-bitrate",
       "decoder-frame-drop-count", "frame-drop-count", "video-frame-info",
@@ -5492,6 +5637,7 @@ static const char *const *const mp_event_property_change[] = {
     E(MP_EVENT_WIN_STATE2, "display-hidpi-scale"),
     E(MP_EVENT_FOCUS, "focused"),
     E(MP_EVENT_AMBIENT_LIGHTING_CHANGED, "ambient-light"),
+    E(MP_EVENT_PRESENTATION_DELAY, "vo-presentation-delay"),
     E(MP_EVENT_CHANGE_PLAYLIST, "playlist", "playlist-pos", "playlist-pos-1",
       "playlist-count", "playlist/count", "playlist-current-pos",
       "playlist-playing-pos"),
@@ -7067,11 +7213,41 @@ static struct playlist_entry *get_insert_entry(struct MPContext *mpctx, struct l
     }
 }
 
+static struct playlist_entry *file_entry(struct mp_cmd_ctx *cmd, char **pairs)
+{
+    char *path = mp_get_user_path(NULL, cmd->mpctx->global, cmd->args[0].v.s);
+    struct playlist_entry *entry = playlist_entry_new(path);
+    talloc_free(path);
+    for (int i = 0; pairs && pairs[i] && pairs[i + 1]; i += 2)
+        playlist_entry_add_param(entry, bstr0(pairs[i]), bstr0(pairs[i + 1]));
+    return entry;
+}
+
+static void cmd_prepare_file(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct playlist_entry *entry = file_entry(cmd, cmd->args[2].v.str_list);
+    cmd->success = mp_prepare_file(cmd->mpctx, entry, cmd->args[1].v.d,
+                                   cmd->args[3].v.d, cmd->args[4].v.d);
+}
+
+static void cmd_commit_prepared(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    cmd->result.format = MPV_FORMAT_DOUBLE;
+    cmd->success = mp_commit_prepared(cmd->mpctx, &cmd->result.u.double_);
+}
+
+static void cmd_discard_prepared(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    mp_discard_prepared(cmd->mpctx);
+}
+
 static void cmd_loadfile(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
     struct MPContext *mpctx = cmd->mpctx;
-    char *filename = cmd->args[0].v.s;
     int action_flag = cmd->args[1].v.i;
     int insert_at_idx = cmd->args[2].v.i;
 
@@ -7080,14 +7256,7 @@ static void cmd_loadfile(void *p)
     if (action.type == LOAD_TYPE_REPLACE)
         playlist_clear(mpctx->playlist);
 
-    char *path = mp_get_user_path(NULL, mpctx->global, filename);
-    struct playlist_entry *entry = playlist_entry_new(path);
-    talloc_free(path);
-    if (cmd->args[3].v.str_list) {
-        char **pairs = cmd->args[3].v.str_list;
-        for (int i = 0; pairs[i] && pairs[i + 1]; i += 2)
-            playlist_entry_add_param(entry, bstr0(pairs[i]), bstr0(pairs[i + 1]));
-    }
+    struct playlist_entry *entry = file_entry(cmd, cmd->args[3].v.str_list);
 
     struct playlist_entry *at = get_insert_entry(mpctx, &action, insert_at_idx);
     playlist_insert_at(mpctx->playlist, entry, at);
@@ -7108,8 +7277,8 @@ static void cmd_loadfile(void *p)
 static void cmd_loadlist(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
-    struct MPContext *mpctx = cmd->mpctx;
     char *filename = cmd->args[0].v.s;
+    struct MPContext *mpctx = cmd->mpctx;
     int action_flag = cmd->args[1].v.i;
     int insert_at_idx = cmd->args[2].v.i;
 
@@ -7164,7 +7333,65 @@ static void cmd_loadlist(void *p)
 static void cmd_curl_preconnect(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
-    cmd->success = mp_curl_preconnect(cmd->mpctx->global, cmd->args[0].v.s);
+    cmd->success = mp_curl_preconnect(cmd->mpctx->global, cmd->args[0].v.s,
+                                      cmd->args[1].v.b);
+}
+
+static void cmd_curl_link_trace(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+    struct mp_curl_arrivals *arrivals = talloc_zero(NULL, struct mp_curl_arrivals);
+
+    mp_core_unlock(mpctx);
+    cmd->success = mp_curl_trace_arrivals(mpctx->global, cmd->args[0].v.i64,
+                                          cmd->abort->cancel, arrivals);
+    mp_core_lock(mpctx);
+
+    if (cmd->success) {
+        struct mpv_node *result = &cmd->result;
+        node_init(result, MPV_FORMAT_NODE_MAP, NULL);
+        node_map_add_int64(result, "path", arrivals->path);
+        node_map_add_int64(result, "t-us", arrivals->t_us);
+        node_map_add_int64(result, "duration-us", arrivals->duration_us);
+        node_map_add_int64(result, "looks", arrivals->looks);
+        add_link_number(result, "mss", arrivals->mss);
+        add_link_number(result, "out-of-order", arrivals->out_of_order);
+        struct mpv_node *pairs = node_map_add(result, "arrivals", MPV_FORMAT_NODE_ARRAY);
+        for (int n = 0; n < arrivals->count; n++) {
+            node_array_add(pairs, MPV_FORMAT_INT64)->u.int64 = arrivals->us[n];
+            node_array_add(pairs, MPV_FORMAT_INT64)->u.int64 = arrivals->segments[n];
+        }
+    }
+    talloc_free(arrivals);
+}
+
+static void cmd_curl_link_probe(void *p)
+{
+    struct mp_cmd_ctx *cmd = p;
+    struct MPContext *mpctx = cmd->mpctx;
+    struct mp_curl_connect_probe probe;
+
+    // The transport hears of these only four times a second.
+    struct demux_reader_state s = {.idle = true};
+    if (mpctx->demuxer)
+        demux_get_reader_state(mpctx->demuxer, &s);
+    if (mpctx->opts->pause || s.idle) {
+        cmd->success = false;
+        return;
+    }
+
+    mp_core_unlock(mpctx);
+    cmd->success = mp_curl_probe_connect(mpctx->global, cmd->args[0].v.i64,
+                                         cmd->abort->cancel, &probe);
+    mp_core_lock(mpctx);
+
+    if (cmd->success) {
+        node_init(&cmd->result, MPV_FORMAT_NODE_MAP, NULL);
+        node_map_add_int64(&cmd->result, "path", probe.path);
+        node_map_add_int64(&cmd->result, "t-us", probe.t_us);
+        add_link_number(&cmd->result, "delay-us", probe.delay_us);
+    }
 }
 #endif
 
@@ -8434,6 +8661,14 @@ const struct mp_cmd_def mp_cmds[] = {
                 OPTDEF_INT(0)},
         },
     },
+    { "prepare-file", cmd_prepare_file, {
+        {"url", OPT_STRING(v.s)}, {"start", OPT_DOUBLE(v.d)},
+        {"options", OPT_KEYVALUELIST(v.str_list), .flags = MP_CMD_OPT_ARG},
+        {"clock-offset", OPT_DOUBLE(v.d), OPTDEF_DOUBLE(0)},
+        {"reserve", OPT_DOUBLE(v.d), OPTDEF_DOUBLE(1)},
+    }},
+    { "commit-prepared", cmd_commit_prepared },
+    { "discard-prepared", cmd_discard_prepared },
     { "loadfile", cmd_loadfile,
         {
             {"url", OPT_STRING(v.s)},
@@ -8473,7 +8708,20 @@ const struct mp_cmd_def mp_cmds[] = {
     },
     { "playlist-clear", cmd_playlist_clear },
 #if HAVE_LIBCURL
-    { "curl-preconnect", cmd_curl_preconnect, { {"url", OPT_STRING(v.s)} } },
+    { "curl-preconnect", cmd_curl_preconnect,
+        { {"url", OPT_STRING(v.s)}, {"allow-home", OPT_BOOL(v.b), OPTDEF_INT(1)} } },
+    { "curl-link-trace", cmd_curl_link_trace,
+        { {"socket-generation", OPT_INT64(v.i64)} },
+        .spawn_thread = true,
+        .can_abort = true,
+        .abort_on_playback_end = true,
+    },
+    { "curl-link-probe", cmd_curl_link_probe,
+        { {"socket-generation", OPT_INT64(v.i64)} },
+        .spawn_thread = true,
+        .can_abort = true,
+        .abort_on_playback_end = true,
+    },
 #endif
     { "playlist-remove", cmd_playlist_remove, {
         {"index", OPT_CHOICE(v.i, {"current", -1}),
@@ -8999,9 +9247,12 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
                 int ret = sub_control(sub, SD_CTRL_UPDATE_OPTS, &flags);
                 if (ret == CONTROL_OK && flags & (UPDATE_SUB_FILT | UPDATE_SUB_HARD | UPDATE_SUB_ASS_HARD)) {
                     sub_redecode_cached_packets(sub);
-                    sub_reset(sub);
-                    if (track->selected && flags & (UPDATE_SUB_FILT | UPDATE_SUB_HARD))
+                    // ASS-only changes do not reread the stream. Keep the
+                    // packets for subsequent changes at the same position.
+                    if (track->selected && flags & (UPDATE_SUB_FILT | UPDATE_SUB_HARD)) {
+                        sub_reset(sub);
                         reselect_demux_stream(mpctx, track, true);
+                    }
                 }
             }
         }
@@ -9202,7 +9453,9 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
 
     if (opt_ptr == &opts->audio_delay) {
         if (mpctx->ao_chain) {
-            mpctx->delay += mpctx->opts->audio_delay - mpctx->ao_chain->delay;
+            double change = mpctx->opts->audio_delay - mpctx->ao_chain->delay;
+            mpctx->delay += change;
+            mpctx->ao_chain->delayed_start_gap += change;
             mpctx->ao_chain->delay = mpctx->opts->audio_delay;
         }
         mp_wakeup_core(mpctx);

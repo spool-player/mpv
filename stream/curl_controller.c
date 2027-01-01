@@ -9,6 +9,8 @@
 
 static const double demand_headroom = 1.75;
 static const double recovery_urgency = 0.7;
+// Above this much buffered playback no consumer is waiting.
+static const double ample_buffer_seconds = 8;
 
 static int bounded_count(int count, int maximum)
 {
@@ -24,18 +26,18 @@ static double clamp(double value, double minimum, double maximum)
 static bool same_shape(const struct mp_curl_profile *a, const struct mp_curl_profile *b)
 {
     return a->http_version == b->http_version && a->http_mode == b->http_mode
-        && (a->http_version == 11 || a->connections == b->connections) && a->receive_profile == b->receive_profile
-        && a->receive_bytes == b->receive_bytes && a->range_bytes == b->range_bytes
-        && a->udp_receive_bytes == b->udp_receive_bytes;
+        && (a->http_version == 11 || a->connections == b->connections
+            || (a->http_version == 20 && a->connections == a->requests && b->connections == b->requests))
+        && a->range_bytes == b->range_bytes && a->udp_receive_bytes == b->udp_receive_bytes;
 }
 
 static bool compatible_evidence(const struct mp_curl_count_evidence *e, const struct mp_curl_profile *p)
 {
     // Only explicit Qt probe priors have unknown protocol/range. They may
     // bootstrap an untouched TCP baseline, never stand in for a known native
-    // profile or a manual receive/QUIC measurement.
+    // profile or a QUIC measurement.
     if (e->source == 1 && !e->profile.http_version && !e->profile.range_bytes)
-        return !p->receive_profile && !p->udp_receive_bytes && p->http_version != 30;
+        return !p->udp_receive_bytes && p->http_version != 30;
     return same_shape(&e->profile, p);
 }
 
@@ -49,9 +51,14 @@ static double confidence(const struct mp_curl_count_evidence *e, int64_t now)
     return fmin(e->samples, 64) * exp2(-age / 600) * (e->playback_samples ? 4 : 1);
 }
 
-int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum)
+static int best_observed(const struct mp_curl_controller *c, int maximum)
 {
     maximum = bounded_count(maximum, 16);
+    if (c->preferred > 0 && c->preferred <= maximum) {
+        const struct mp_curl_count_evidence *e = &c->counts[c->preferred - 1];
+        if (confidence(e, c->last_now_ns) >= .125 && compatible_evidence(e, &c->active_profile))
+            return c->preferred;
+    }
     double best = 0;
     bool actual = false;
     for (int n = 0; n < maximum; n++) {
@@ -74,6 +81,12 @@ int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum)
     return 1;
 }
 
+int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum)
+{
+    int best = best_observed(c, maximum);
+    return bounded_count(best < c->refill_floor ? c->refill_floor : best, maximum);
+}
+
 double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb_ms)
 {
     if (isfinite(tcp_rtt_ms) && tcp_rtt_ms > 0)
@@ -81,6 +94,146 @@ double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb
     if (isfinite(connect_rtt_ms) && connect_rtt_ms > 0)
         return connect_rtt_ms;
     return isfinite(ttfb_ms) && ttfb_ms > 0 ? fmin(ttfb_ms, 500) : 0;
+}
+
+uint64_t mp_curl_range_share(uint64_t size, int before, int after)
+{
+    // Range sizes are bounded by the stream allocation, counts by 16.
+    uint64_t unit = 64 * 1024;
+    uint64_t batch = size * before;
+    return (batch + unit * after - 1) / (unit * after) * unit;
+}
+
+uint64_t mp_curl_range_for_count(uint64_t size, int before, int lanes,
+                                 uint64_t room, uint64_t maximum)
+{
+    // While the first count is still being found no batch has covered
+    // anything, and a near path would keep the small ranges for good.
+    if (before && before != lanes)
+        size = mp_curl_range_share(size, before, lanes);
+    // Whatever count the size grew at, a piece for each request may fill
+    // half the room. The other half takes what arrives behind a gap.
+    uint64_t limit = room / (2 * lanes);
+    if (limit < 64 * 1024)
+        limit = 64 * 1024;
+    if (limit > maximum)
+        limit = maximum;
+    return size < limit ? size : limit;
+}
+
+// An open but idle connection can save a handshake without retaining
+// its sending window. Only recent body data earns more than IW10.
+static bool cold(const struct mp_curl_flight *f, int64_t now, int64_t rtt)
+{
+    return !f->last_ns || (now - f->last_ns > SECOND / 5 && now - f->last_ns > 2 * rtt);
+}
+
+void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint64_t bytes)
+{
+    if (cold(f, now, rtt)) {
+        *f = (struct mp_curl_flight){.start_ns = now};
+    } else if (now - f->start_ns >= rtt) {
+        f->previous = now - f->start_ns < 2 * rtt ? f->current : 0;
+        f->current = 0;
+        f->start_ns = now;
+    }
+    f->current += bytes;
+    f->last_ns = now;
+}
+
+uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64_t rtt)
+{
+    if (!f || !f->last_ns)
+        return 14600;
+    uint64_t bytes = f->current > f->previous ? f->current : f->previous;
+    // The sender's congestion window is unknown. Estimate a halving
+    // for each idle retransmission timeout, down to the initial flight.
+    int64_t timeout = rtt > SECOND / 10 ? 2 * rtt : SECOND / 5;
+    int64_t periods = (now - f->last_ns) / timeout;
+    while (periods-- > 0 && bytes > 14600)
+        bytes /= 2;
+    return bytes > 14600 ? bytes : 14600;
+}
+
+int mp_curl_restart_guard_ms(int64_t rtt_us, int64_t before, int64_t after)
+{
+    // An increasing out-of-order counter is a signal of a hole, not
+    // a count of lost packets. Cover a round trip and a retransmission.
+    if (rtt_us < 50000 || after <= 0 || after <= before)
+        return 0;
+    return rtt_us >= 150000 ? 300 : (int)(rtt_us / 500);
+}
+
+uint64_t mp_curl_restart_bytes(double rate, double wait, double fps,
+                               uint64_t decoder, uint64_t room)
+{
+    if (!(rate > 0))
+        return 0;
+    // Only complete packets count towards the cache wait. Estimate
+    // preroll from the last restart on this file, initially 250 ms.
+    wait = fmax(0, wait);
+    double pictures = decoder ? decoder : rate / 4;
+    double need = pictures + rate * wait;
+    if (fps > 0 && isfinite(fps)) {
+        // The decoder and its queues still need a prefix when the
+        // player starts immediately. This plans work, never a pause.
+        need = fmax(16 * rate / fps, pictures + ceil(wait * fps) * rate / fps);
+    }
+    return (uint64_t)fmin(room, ceil(need / 65536) * 65536);
+}
+
+uint64_t mp_curl_restart_piece(uint64_t limit, uint64_t left, uint64_t flight, uint64_t sum)
+{
+    // Over the same number of slow-start rounds the growth factor
+    // cancels. Share the entire remaining prefix in proportion to the
+    // last flights. On a cold start this gives equal pieces.
+    double bytes = sum ? (double)left * flight / sum : left;
+    return (uint64_t)fmin(limit, ceil(bytes / 65536) * 65536);
+}
+
+uint64_t mp_curl_seek_batch(uint64_t size, uint64_t scheduled, int lanes, uint64_t target)
+{
+    if (lanes < 2 || scheduled >= target || target - scheduled < 64 * 1024 ||
+        target / lanes < 64 * 1024)
+        return 0;
+    // The probe occupies one lane. Give the others a short first range
+    // each before returning to the normal size behind that prefix.
+    uint64_t front = target / (lanes - 1);
+    if (front > MIB)
+        front = MIB;
+    if (front < size && scheduled < front * (lanes - 1))
+        size = front;
+    return size < target - scheduled ? size : target - scheduled;
+}
+
+uint64_t mp_curl_seek_range(uint64_t size, uint64_t outstanding, double rate, double rtt_ms)
+{
+    if (!outstanding)
+        return size;
+    if (!(rate > 0) || !(rtt_ms > 0))
+        return 0;
+    double room = rate * rtt_ms / 1000 - outstanding;
+    // Do not turn every body callback into another tiny GET.
+    if (room < 64 * 1024)
+        return 0;
+    return room < size ? (uint64_t)room : size;
+}
+
+int mp_curl_connection_count(int maximum, double demand_bps, double rtt_ms,
+                             double response_ms, uint64_t window, double bytes_per_second)
+{
+    if (!(demand_bps > 0) || !(rtt_ms > 0))
+        return 1;
+    // A warm response already includes the round trip. A sustained sample
+    // includes congestion and loss that an advertised window cannot reveal.
+    double wait = fmax(rtt_ms, response_ms) / 1000;
+    double rate = window ? window / wait : INFINITY;
+    if (bytes_per_second > 0)
+        rate = fmin(rate, bytes_per_second);
+    if (!(rate > 0))
+        return 1;
+    double sockets = ceil(demand_headroom * demand_bps / 8 / rate);
+    return bounded_count((int)clamp(sockets, 1, 16), maximum);
 }
 
 int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
@@ -92,18 +245,28 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
     if (in->fixed_requests > 0)
         return bounded_count(in->fixed_requests, maximum);
 
-    double demand_bps = isfinite(in->demand_bps) && in->demand_bps > 0 ? in->demand_bps : 0;
+    if (c && c->line_rate > 0 && in->now_ns - c->refill_ns < 600 * SECOND)
+        maximum = bounded_count(c->line_requests, maximum);
+    double demand_bps = !in->secondary && isfinite(in->demand_bps) && in->demand_bps > 0
+        ? in->demand_bps : 0;
     double rtt_ms = mp_curl_path_rtt_ms(in->rtt_ms, 0, in->ttfb_ms);
     double pace_ms = fmax(50.0, rtt_ms);
 
     // Give a proven healthy single request time to open the file when it
     // already clears demand headroom. A stalled prefix still needs the ramp.
-    if (c && demand_bps > 0) {
+    if (c && !c->refill_floor && demand_bps > 0) {
         const struct mp_curl_count_evidence *single = &c->counts[0];
         int64_t sample_now = in->now_ns > 0 ? in->now_ns : c->last_now_ns;
         double grace_ns = clamp(fmax(4 * pace_ms, in->ttfb_ms + 2 * pace_ms),
                                 250, 1000) * (SECOND / 1000);
-        if (in->prefix_wait_ns < grace_ns
+        if (c->preferred > 0 && c->preferred <= maximum && in->prefix_wait_ns < grace_ns &&
+            demand_bps >= c->preferred_demand * .67 && demand_bps <= c->preferred_demand * 1.5)
+        {
+            const struct mp_curl_count_evidence *winner = &c->counts[c->preferred - 1];
+            if (confidence(winner, sample_now) >= .125 && compatible_evidence(winner, &c->active_profile))
+                return c->preferred;
+        }
+        if (!in->independent && in->prefix_wait_ns < grace_ns
             && confidence(single, sample_now) >= .125
             && compatible_evidence(single, &c->active_profile)
             && single->capacity >= demand_headroom * demand_bps / 8.0)
@@ -114,24 +277,14 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
     int physics = 1;
     if (rtt_ms >= 35 && demand_bps > 0) {
         double rtt_s = rtt_ms / 1000.0;
-        double target_bytes_per_sec = demand_headroom * demand_bps / 8.0;
+        int window_lanes = mp_curl_connection_count(maximum, demand_bps, rtt_ms,
+                                                    in->response_ms, in->receive_window_bytes, 0);
 
-        // 1. Per-socket receive-window BDP floor: when a single socket's window
-        //    cannot carry 1.75x demand over this RTT, open enough sockets up front.
-        int window_lanes = 1;
-        if (in->receive_window_bytes > 0) {
-            double single_socket_rate = (double)in->receive_window_bytes / rtt_s;
-            if (single_socket_rate > 0 && target_bytes_per_sec > single_socket_rate)
-                window_lanes = (int)ceil(target_bytes_per_sec / single_socket_rate);
-        }
-
-        // 2. TCP IW10 slow-start warmup floor: a fresh TCP connection starts at
-        //    ~14.6 KiB and doubles once per RTT. Size parallel connections so
-        //    startup / uncached seek fills ~1.5s of media within ~0.6s instead
-        //    of stalling through 6-8 serial slow-start RTTs.
+        // Estimate the sockets needed for the first half second of media
+        // while a fresh connection is still growing from an assumed IW10.
         int warmup_lanes = 1;
         if (rtt_ms >= 50) {
-            double startup_bytes = clamp(1.5 * demand_bps / 8.0, 512.0 * 1024.0, 6.0 * MIB);
+            double startup_bytes = clamp(.5 * demand_bps / 8.0, 256.0 * 1024.0, 6.0 * MIB);
             int target_rtts = (int)clamp(floor(0.6 / rtt_s), 2.0, 5.0);
             double iw_budget = 14600.0 * (double)((1 << target_rtts) - 1);
             if (iw_budget > 0)
@@ -154,12 +307,36 @@ int mp_curl_controller_startup_requests(const struct mp_curl_controller *c,
         ladder = age >= 2 * one_rtt_ns ? 4 : age >= one_rtt_ns ? 2 : 1;
     }
 
+    // An empty cache needs both the next pictures and a reserve.
+    // Start independent lanes up to the old eight-request ceiling.
+    // Keep a larger working set across seeks. A measured winner above
+    // can do better with fewer, and the server limit always applies.
     int desired = best;
+    if (in->independent && demand_bps > 0 && desired < 8)
+        desired = 8;
+    if (desired < in->previous_requests)
+        desired = in->previous_requests;
+    // A fast multiplexed prefix has already paid for the connection. Cover
+    // the rest of the half-second startup target without waiting for timers.
+    if (rtt_ms > 0 && rtt_ms < 35 && in->multiplex_range_bytes) {
+        double suffixes = ceil(demand_bps / 16 / in->multiplex_range_bytes) - 1;
+        if (desired < 4 && suffixes > desired)
+            desired = (int)fmin(4, suffixes);
+    }
     if (physics > desired)
         desired = physics;
     if (ladder > desired)
         desired = ladder;
     return bounded_count(desired, maximum);
+}
+
+// A downward trial that could not finish is not retried on the same path when
+// playback had little buffered: each attempt starves an already waiting
+// consumer. With a full buffer it costs nothing and may run again.
+static bool starves_consumer(const struct mp_curl_controller *c)
+{
+    return c->candidate && c->candidate < c->baseline
+        && c->trial_buffer_seconds < ample_buffer_seconds;
 }
 
 static void retire(struct mp_curl_controller *c, int reason)
@@ -168,9 +345,7 @@ static void retire(struct mp_curl_controller *c, int reason)
     // a disturbed trial may be retried after eight seconds.
     if (c->experiment && (reason == MP_CURL_REASON_INCONCLUSIVE || reason == MP_CURL_REASON_DEADLINE)) {
         c->last_trial_ns = c->last_now_ns - 22 * SECOND;
-        // A downward trial that could not finish is not retried on the same
-        // path either: each attempt starves an already waiting consumer.
-        if (c->candidate && c->candidate < c->baseline) {
+        if (starves_consumer(c)) {
             c->counts[c->candidate - 1].rejected_ns = c->last_now_ns;
             c->counts[c->candidate - 1].rejected_capacity = c->previous_capacity;
         }
@@ -198,15 +373,225 @@ static bool current_epoch(struct mp_curl_controller *c, const struct mp_curl_obs
     if (c->profile_generation && o->profile_generation != c->profile_generation) {
         struct mp_curl_profile expected = c->active_profile;
         expected.range_bytes = c->trial_range_bytes;
-        // A new transfer shape ends the experiment, not what was learned:
-        // evidence is matched against the shape whenever it is used.
-        if (!c->experiment || !same_shape(&expected, &o->profile)) {
-            retire(c, MP_CURL_REASON_INCONCLUSIVE);
+        // A seek drops the old byte interval even when the new requests
+        // have exactly the same shape. Keep the evidence across both.
+        bool moved = c->experiment && c->phase_start != o->phase_start;
+        if (moved || !c->experiment || !same_shape(&expected, &o->profile)) {
+            retire(c, moved ? MP_CURL_REASON_STARTUP : MP_CURL_REASON_INCONCLUSIVE);
             c->stable_since_ns = 0;
         }
     }
     c->profile_generation = o->profile_generation;
     return true;
+}
+
+static bool rejected(const struct mp_curl_count_evidence *e, const struct mp_curl_observation *o);
+
+static bool reserve_full(const struct mp_curl_observation *o)
+{
+    return o->cache_target_reached || o->buffer_seconds >= ample_buffer_seconds;
+}
+
+// Do not undo a refill on the strength of an old burst. Count only
+// fully busy seconds, once each. The lower quartile must cover demand
+// even at the smaller count, and the reserve must have recovered.
+static void review_refill(struct mp_curl_controller *c, const struct mp_curl_observation *o)
+{
+    if (!c->refill_floor)
+        return;
+    bool usable = o->buffer_valid && !o->paused && !o->seeking && !o->retrying &&
+        !o->foreign && !o->blocked && !o->overlap && !o->memory_pressure;
+    int64_t second = o->now_ns / SECOND;
+    if (second == c->lane_second)
+        return;
+    if (second - c->lane_second >= 10) {
+        memset(c->lane_rate, 0, sizeof(c->lane_rate));
+    } else {
+        for (int64_t n = c->lane_second + 1; n <= second; n++)
+            c->lane_rate[n % 10] = 0;
+    }
+    c->lane_second = second;
+    if (!usable || !(o->demand_bps > 0) || o->profile.connections < 1)
+        return;
+    c->lane_rate[second % 10] = o->received_per_second / o->profile.connections;
+    if (c->buffer_slope < 0 || !reserve_full(o))
+        return;
+
+    double rates[10];
+    int count = 0;
+    for (int i = 0; i < 10; i++) {
+        double rate = c->lane_rate[i];
+        if (!(rate > 0))
+            continue;
+        int n = count++;
+        while (n && rates[n - 1] > rate) {
+            rates[n] = rates[n - 1];
+            n--;
+        }
+        rates[n] = rate;
+    }
+    double lane = count >= 4 ? rates[(count - 1) / 4] : 0;
+    // Behind a full cache all lanes together bring no more than the film
+    // uses. Only the time they were busy, averaged over several complete
+    // phases, shows what one of them can carry.
+    const struct mp_curl_count_evidence *e = &c->counts[bounded_count(o->requests, 16) - 1];
+    if (o->cache_target_reached && e->playback_samples >= 4 && o->now_ns - e->sampled_ns < 60 * SECOND)
+        lane = fmax(lane, e->capacity / o->profile.connections);
+    if (!(lane > 0))
+        return;
+    double need = ceil(1.25 * o->demand_bps / 8 / lane);
+    if (need < c->refill_floor)
+        c->refill_floor = need > 1 ? (int)need : 0;
+}
+
+// When the line itself is full, more connections only take a larger share
+// from others. Take such a refill back. Four seconds let the new ones leave
+// slow start, then four separate seconds must show a tenth more in total.
+static bool undo_refill(struct mp_curl_controller *c, const struct mp_curl_observation *o)
+{
+    if (!c->step_from)
+        return false;
+    // A pause or jump interrupts the sample. Start measuring the
+    // added connections again when the reader resumes.
+    if (o->seeking || o->paused) {
+        c->step_ns = o->now_ns;
+        c->step_sum = c->step_samples = 0;
+        return false;
+    }
+    if (o->requests <= c->step_from || o->now_ns - c->step_ns > 30 * SECOND) {
+        int before = c->step_from;
+        c->step_from = 0;
+        c->refill_floor = c->step_floor;
+        if (o->requests <= before)
+            return false;
+        c->refill_ns = o->now_ns;
+        c->action = MP_CURL_RESTORE;
+        c->reason = MP_CURL_REASON_INCONCLUSIVE;
+        c->target_requests = before;
+        return true;
+    }
+    if (o->now_ns - c->step_ns < 4 * SECOND || o->now_ns / SECOND == c->step_second ||
+        !(o->received_per_second > 0) || o->retrying || o->foreign || o->blocked ||
+        !o->resources_valid || c->state != MP_CURL_OBSERVE)
+        return false;
+    c->step_second = o->now_ns / SECOND;
+    c->step_sum += o->received_per_second;
+    if (++c->step_samples < 4)
+        return false;
+    double rate = c->step_sum / c->step_samples;
+    int before = c->step_from;
+    c->step_from = 0;
+    if (rate >= o->demand_bps / 8 || rate >= 1.1 * c->step_rate)
+        return false;
+    c->line_rate = fmax(rate, c->step_rate); // more connections can carry less
+    c->line_requests = before;
+    c->refill_floor = c->step_floor;
+    c->refill_since_ns = 0;
+    c->refill_ns = o->now_ns;
+    c->action = MP_CURL_RESTORE;
+    c->reason = MP_CURL_REASON_REJECTED;
+    c->target_requests = before;
+    return true;
+}
+
+// A full comparison can take longer than the remaining cache. Add work
+// while it can help the reader, without recording a win for the new count.
+static void refill(struct mp_curl_controller *c, const struct mp_curl_observation *o)
+{
+    // The restored count may have just one lane. A full second on
+    // that lane can disprove an old limit even above playback demand.
+    double received = o->received_per_second;
+    bool changed = received > 0 && !o->blocked && !o->paused && !o->seeking &&
+        !o->retrying && !o->overlap && !o->foreign && o->resources_valid &&
+        o->now_ns - c->refill_ns >= 2 * SECOND &&
+        (received <= .67 * c->line_rate || received >= 1.5 * c->line_rate);
+    if (c->line_rate && (changed || o->now_ns - c->refill_ns >= 600 * SECOND))
+        c->line_rate = 0;
+    // One late range can make ordered delivery look slow. Only widen
+    // across a gap when even all the arriving bytes miss the demand.
+    bool measured = o->received_per_second > 0 && o->profile.connections > 1 &&
+        o->received_per_second < o->demand_bps / 8 && c->buffer_slope <= 0;
+    // A fixed request count can still use independent connections
+    // when the protocol is automatic. No extra slots are needed.
+    bool shared = o->requests > 1 && !o->profile.http_mode && o->profile.http_version == 20 &&
+        o->profile.connections == 1;
+    // The worker has already restored the original lanes. Do not
+    // wait for another complete phase to acknowledge the retirement.
+    bool restored = measured && c->state == MP_CURL_RETIRING && c->target_requests == o->requests;
+    bool hungry = !reserve_full(o) &&
+        (measured || o->capacity < o->demand_bps / 8 ||
+         (o->buffer_seconds < 2 && o->capacity < 1.25 * o->demand_bps / 8));
+    if (c->line_rate || !hungry || (!measured && !(o->capacity > 0)) ||
+        !o->consumer_wanted || !o->buffer_valid || o->eof ||
+        (!shared && o->fixed_requests) || o->paused || o->seeking || o->retrying || o->overlap ||
+        o->blocked || o->memory_pressure || o->foreign || !o->resources_valid ||
+        !o->network_wait_available || o->network_wait_ratio < .5 || o->storage_ratio >= .05 ||
+        (o->worker_cpu_available && o->worker_cpu >= .7) ||
+        o->requests < 1 || (!shared && o->requests >= o->max_requests) || o->max_requests > 16 ||
+        !o->profile.range_bytes || !o->free_raw_bytes ||
+        (c->state != MP_CURL_OBSERVE && !restored) || c->experiment ||
+        c->action == MP_CURL_CANCEL_SUFFIX)
+    {
+        c->refill_since_ns = 0;
+        return;
+    }
+    double rate = measured ? o->received_per_second : o->capacity;
+    if (!c->refill_since_ns)
+        c->refill_since_ns = o->now_ns;
+    if (!measured && (o->now_ns - c->refill_since_ns < SECOND || !o->prefix_incomplete))
+        return;
+    if (o->reorder_growing && !measured)
+        return;
+    // More streams on this same TCP connection would restart the
+    // measurement without adding another way to serve the reader.
+    if (shared) {
+        c->refill_since_ns = 0;
+        c->refill_ns = o->now_ns;
+        c->action = MP_CURL_HOLD;
+        c->reason = MP_CURL_REASON_PROTOCOL;
+        c->target_requests = o->requests;
+        return;
+    }
+    int maximum = bounded_count(o->max_requests, 16);
+    int connections = bounded_count(o->profile.connections, o->requests);
+    int target;
+    if (measured) {
+        // The current lanes are all serving. Skip the intermediate
+        // counts when their sustained rate cannot cover playback.
+        double per_connection = o->received_per_second / connections;
+        double need = ceil(1.25 * o->demand_bps / 8 / per_connection);
+        target = (int)fmin(maximum, fmax(need, 2 * o->requests));
+    } else {
+        int need = mp_curl_connection_count(maximum, o->demand_bps, o->rtt_ms,
+                                            o->ttfb_ms, 0, o->capacity / connections);
+        target = bounded_count(need, o->requests * 2);
+    }
+    if (target <= o->requests)
+        target = o->requests + 1;
+    // A refill splits the same batch. The range queue charges each
+    // actual allocation as space returns. Only trials need a reservation.
+    while (target > o->requests &&
+           (target - o->requests > o->free_descriptors ||
+            rejected(&c->counts[target - 1], o)))
+        target--;
+    if (target <= o->requests)
+        return;
+    if (!c->step_from) {
+        c->step_from = o->requests;
+        c->step_floor = c->refill_floor;
+        c->step_rate = rate;
+    }
+    c->step_ns = o->now_ns;
+    c->step_sum = c->step_samples = 0;
+    c->refill_since_ns = 0;
+    c->refill_ns = o->now_ns;
+    if (measured) {
+        c->state = MP_CURL_OBSERVE;
+        c->refill_floor = target;
+    }
+    c->action = MP_CURL_RESTORE;
+    c->reason = MP_CURL_REASON_DEMAND;
+    c->target_requests = target;
 }
 
 void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_observation *o)
@@ -227,6 +612,20 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
         c->prefix_progress_ns = o->now_ns;
     }
     c->last_now_ns = o->now_ns;
+    // Play again with the count in use now. A jump may have changed it, and
+    // a line that became slower meanwhile cannot wait for a whole phase.
+    if (c->state == MP_CURL_PAUSED && !o->paused) {
+        c->state = MP_CURL_OBSERVE;
+        c->action = MP_CURL_HOLD;
+        c->target_requests = o->requests;
+    }
+    if (c->preferred && (o->underrun || o->demand_bps < c->preferred_demand * .67 ||
+                         o->demand_bps > c->preferred_demand * 1.5)) {
+        struct mp_curl_count_evidence *e = &c->counts[c->preferred - 1];
+        if (!e->playback_samples)
+            *e = (struct mp_curl_count_evidence){0};
+        c->preferred = 0;
+    }
     c->runway_seconds = INFINITY;
     c->urgency = 0;
     bool buffer = o->buffer_valid && isfinite(o->buffer_seconds) && o->buffer_seconds >= 0;
@@ -284,7 +683,11 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
             c->stable_since_ns = o->now_ns;
     } else
         c->stable_since_ns = 0;
-    if (o->paused || o->seeking || o->retrying || o->overlap || o->memory_pressure || o->foreign || o->blocked) {
+    if (c->experiment && (o->reader_starved || o->waiting_for_cache)) {
+        // Keep a comparison's small ranges out of a cache stop, even
+        // while the prefix is still making some progress.
+        retire(c, MP_CURL_REASON_DEMAND);
+    } else if (o->paused || o->seeking || o->retrying || o->overlap || o->memory_pressure || o->foreign || o->blocked) {
         retire(c,
             o->memory_pressure ? MP_CURL_REASON_MEMORY
                 : o->foreign   ? MP_CURL_REASON_FOREIGN
@@ -303,7 +706,10 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
     } else if (c->experiment
         && ((c->completion_deadline_ns && o->now_ns > c->completion_deadline_ns)
             || (c->safety_deadline_ns && o->now_ns > c->safety_deadline_ns)
-            || (buffer && c->trial_buffer_seconds - o->buffer_seconds > 2 - c->urgency)
+            // The smaller ranges of a trial hold less than the ranges they
+            // replace, so a large buffer shrinks with nothing wrong.
+            || (buffer && o->buffer_seconds < ample_buffer_seconds
+                && c->trial_buffer_seconds - o->buffer_seconds > 2 - c->urgency)
             // An underrun ends a trial that had buffer to lose. A consumer that
             // was already starving underruns throughout the very trial that
             // may get it out.
@@ -320,11 +726,14 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
         // must not continuously cancel a freshly reissued suffix.
         c->prefix_progress_ns = o->now_ns;
     }
+    review_refill(c, o);
+    if (!undo_refill(c, o))
+        refill(c, o);
 }
 
 static bool rejected(const struct mp_curl_count_evidence *e, const struct mp_curl_observation *o)
 {
-    return e->rejected_ns
+    return e->rejected_ns && o->now_ns - e->rejected_ns < 600 * SECOND
         && (o->now_ns - e->rejected_ns < 30 * SECOND
             || (o->capacity > e->rejected_capacity * .67 && o->capacity < e->rejected_capacity * 1.5));
 }
@@ -332,10 +741,14 @@ static bool rejected(const struct mp_curl_count_evidence *e, const struct mp_cur
 static void record(struct mp_curl_controller *c, const struct mp_curl_observation *o)
 {
     struct mp_curl_count_evidence *e = &c->counts[o->requests - 1];
+    if (c->preferred == o->requests &&
+        (!same_shape(&e->profile, &o->profile) || o->capacity < o->demand_bps / 8))
+        c->preferred = 0;
     if (!same_shape(&e->profile, &o->profile))
         memset(e, 0, sizeof(*e));
     e->capacity = e->playback_samples ? e->capacity * .75 + o->capacity * .25 : o->capacity;
     e->sampled_ns = o->now_ns;
+    e->demand_bps = o->demand_bps;
     e->updated_ms = o->wall_ms;
     e->source = 2;
     e->profile = o->profile;
@@ -381,7 +794,15 @@ static bool shape(struct mp_curl_controller *c, const struct mp_curl_observation
     uint64_t limit = minimum(
         o->range_limit ? o->range_limit : 16 * MIB, o->profile.range_bytes ? o->profile.range_bytes : 512 * 1024);
     uint64_t smallest = power_floor(minimum(consuming ? 64 * 1024 : 256 * 1024, limit));
-    uint64_t range = power_floor(minimum(limit, minimum(cap / (2 * k), o->free_raw_bytes / ((consuming ? 4 : 6) * k))));
+    // On a small ring the reader can drain one batch as the next
+    // arrives. Two batches of sixteen 64 KiB pairs would fill 4 MiB
+    // before leaving even the primary read buffer.
+    int batches = !consuming ? 3 : o->constrained && o->consumer_progress ? 1 : 2;
+    uint64_t available = o->free_raw_bytes;
+    if (batches == 1)
+        available += o->queued_raw_bytes;
+    uint64_t budget = minimum(cap, available / batches);
+    uint64_t range = power_floor(minimum(limit, budget / (2 * k)));
     // Smaller trial ranges penalize the candidate for server waits that
     // would not occur at the steady-state count.
     bool keep_range = candidate < o->requests && o->slow_origin;
@@ -419,7 +840,6 @@ static bool shape(struct mp_curl_controller *c, const struct mp_curl_observation
     while (units < (uint64_t)(2 * k))
         units *= 2;
     uint64_t minimum_batch = units * range;
-    uint64_t budget = minimum(cap, o->free_raw_bytes / (consuming ? 2 : 3));
     if (minimum_batch > budget) {
         c->reason = MP_CURL_REASON_BATCH;
         return false;
@@ -434,7 +854,7 @@ static bool shape(struct mp_curl_controller *c, const struct mp_curl_observation
     }
     c->trial_range_bytes = range;
     c->batch_bytes = batch;
-    c->required_raw_bytes = batch * (consuming ? 2 : 3);
+    c->required_raw_bytes = batch * batches;
     c->required_descriptors = descriptors;
     c->consuming = consuming;
     return true;
@@ -448,6 +868,27 @@ static void phase(struct mp_curl_controller *c, int state, int requests)
     c->phase_end = c->phase_start + c->batch_bytes;
 }
 
+// Replay each equal-byte phase against the same starting reserve. The
+// largest hole in the ordered prefix and an observed buffer drain describe
+// the same shortfall. Count it once, including any sustained deficit over
+// the next eight seconds of playback. Charge only work visible to this worker.
+static double playback_cost(const struct mp_curl_controller *c, const struct mp_curl_observation *o)
+{
+    double media = c->trial_demand > 0 ? o->phase_bytes / c->trial_demand : 0;
+    double lag = o->prefix_lag_seconds;
+    if (o->buffer_valid && o->consumer_wanted)
+        lag = fmax(lag, c->phase_buffer_seconds - o->buffer_seconds);
+    if (media > 0)
+        lag = fmax(lag, ample_buffer_seconds * (1 - media / o->phase_seconds));
+    double wait = fmax(0, lag - c->trial_buffer_seconds);
+    double cpu = o->worker_cpu_available ? clamp(o->worker_cpu, 0, 1) : 0;
+    double memory = o->requests * (double)o->profile.range_bytes / MIB;
+    double sockets = fmax(0, o->profile.connections - 1);
+    double gets = (double)o->phase_bytes / c->trial_range_bytes;
+    return (wait > 0 ? 3 + 2 * wait : 0) + .0002 * gets
+        + o->phase_seconds * (.02 * cpu + .0001 * memory + .001 * sockets);
+}
+
 int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl_observation *o)
 {
     int selected = bounded_count(o->requests, o->max_requests);
@@ -459,14 +900,18 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
     }
     c->last_decision_ns = o->now_ns;
     mp_curl_controller_tick(c, o);
+    if (c->refill_ns && c->refill_ns == o->now_ns)
+        return c->target_requests;
     if (c->action == MP_CURL_CANCEL_SUFFIX)
         return selected;
     if (o->seeking) {
-        c->active_profile = o->profile;
+        if (c->state != MP_CURL_RETIRING)
+            c->active_profile = o->profile;
         int best = mp_curl_controller_best(c, o->max_requests);
         int seek_target = best;
-        if (selected > best && !(c->counts[best - 1].playback_samples > 0
-                && o->demand_bps > 0 && c->counts[best - 1].capacity >= 1.75 * o->demand_bps / 8))
+        if (selected > best && ((o->building_reserve && c->preferred != best) ||
+                !c->counts[best - 1].playback_samples || !(o->demand_bps > 0) ||
+                c->counts[best - 1].capacity < 1.75 * o->demand_bps / 8))
             seek_target = selected;
         c->target_requests = o->fixed_requests ? bounded_count(o->fixed_requests, o->max_requests) : seek_target;
         c->action = MP_CURL_RESTORE;
@@ -482,11 +927,10 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         return o->fixed_requests ? bounded_count(o->fixed_requests, o->max_requests) : target;
     }
     if (o->paused || o->seeking || o->blocked || o->foreign || o->retrying || o->overlap || o->memory_pressure
-        || o->phase_short || !isfinite(o->capacity) || o->capacity <= 0) {
+        || o->reader_starved || o->phase_short || !isfinite(o->capacity) || o->capacity <= 0) {
         retire(c, o->foreign ? MP_CURL_REASON_FOREIGN : MP_CURL_REASON_INCONCLUSIVE);
         return selected;
     }
-    c->active_profile = o->profile;
     if (c->experiment) {
         if (o->phase_start != c->phase_start || o->phase_bytes != c->batch_bytes
             || o->profile.range_bytes != c->trial_range_bytes || !isfinite(o->phase_seconds) || o->phase_seconds <= 0
@@ -495,10 +939,11 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
             return c->target_requests;
         }
         double capacity = o->phase_bytes / o->phase_seconds;
+        double cost = playback_cost(c, o);
+        c->phase_buffer_seconds = o->buffer_seconds;
         if (c->state == MP_CURL_BASELINE_BEFORE) {
             c->baseline_capacity = capacity;
-            c->baseline_buffer_slope = (o->buffer_seconds - c->phase_buffer_seconds) / o->phase_seconds;
-            c->phase_buffer_seconds = o->buffer_seconds;
+            c->baseline_cost = cost;
             c->phase_start = c->phase_end;
             phase(c, MP_CURL_CANDIDATE, c->candidate);
             return c->candidate;
@@ -506,53 +951,57 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         if (c->state == MP_CURL_CANDIDATE) {
             c->candidate_capacity = capacity;
             c->candidate_profile = o->profile;
-            c->candidate_buffer_gain = o->buffer_seconds - c->phase_buffer_seconds;
-            c->candidate_buffer_slope = c->candidate_buffer_gain / o->phase_seconds;
-            c->phase_buffer_seconds = o->buffer_seconds;
+            c->candidate_cost = cost;
             c->phase_start = c->phase_end;
             phase(c, MP_CURL_BASELINE_AFTER, c->baseline);
             return c->baseline;
         }
+        c->last_trial = (struct mp_curl_trial) {
+            .ended_ns = o->now_ns,
+            .connections = o->profile.connections,
+            .trial_connections = c->candidate_profile.connections,
+            .before = c->baseline_capacity,
+            .during = c->candidate_capacity,
+            .after = capacity,
+        };
         // The first baseline drains whatever the stream had in flight. When
         // that was cut to another range size, only the second one compares.
         double reference = c->baseline_comparable ? (c->baseline_capacity + capacity) / 2 : capacity;
         double spread = reference > 0 ? fabs(c->baseline_capacity - capacity) / reference : INFINITY;
         if (!c->baseline_comparable)
             spread = reference > 0 ? 0 : INFINITY;
-        double margin = fmax(.15, 2 * spread);
         bool fewer = c->candidate < c->baseline;
-        bool adequate = o->demand_bps > 0 && c->candidate_capacity >= demand_headroom * o->demand_bps / 8;
-        double after_slope = (o->buffer_seconds - c->phase_buffer_seconds) / o->phase_seconds;
-        // When even the best path cannot yet satisfy demand, a measured
-        // reduction of the buffer deficit is useful recovery. Do not reject
-        // every upward step just because several steps are needed to catch up.
-        bool deficit_improved = c->candidate_capacity > reference * (1 + margin)
-            && c->candidate_buffer_slope > (c->baseline_buffer_slope + after_slope) / 2 + .01;
-        // Fewer requests at no loss of capacity cannot have cost the consumer
-        // anything, whatever an already empty buffer did meanwhile.
-        bool recovered = !c->consuming || !o->consumer_wanted || c->trial_buffer_seconds >= 8
-            || c->candidate_buffer_gain > 0 || deficit_improved
-            || (fewer && c->candidate_capacity >= reference * .95);
-        // Fewer requests are cheaper for both ends. They are kept when they
-        // still carry the media with headroom, or, short of that, when they
-        // lose no more than noise without dropping below playback demand.
-        double demand = o->demand_bps / 8;
-        bool crosses_demand = fewer && reference >= demand && c->candidate_capacity < demand;
-        bool accepted = spread <= .15 && recovered && !crosses_demand
-            && (c->candidate_capacity >= reference * (1 + margin)
-                || (fewer && (adequate || c->candidate_capacity >= reference * .95)));
+        double baseline_cost = c->baseline_comparable ? (c->baseline_cost + cost) / 2 : cost;
+        // With a single baseline its spread is unknown, not zero. Eight ranges
+        // over three lanes cost the same as over four.
+        double noise = c->baseline_comparable ? fabs(c->baseline_cost - cost) : .05 * cost;
+        // When neither keeps up, the buffer is sampled only every 250 ms.
+        // Do not multiply scheduling jitter into a decisive stop difference.
+        if (baseline_cost >= 3 && c->candidate_cost >= 3)
+            noise = fmax(noise, .25);
+        bool sustainable = c->candidate_capacity >= c->trial_demand;
+        bool rescue = reference < c->trial_demand && sustainable && c->candidate_cost < 3;
+        // Never trade sustained playback for a cheaper phase. Within
+        // measurement noise prefer the smaller request count.
+        bool accepted = rescue || ((sustainable || reference < c->trial_demand) &&
+            (c->candidate_cost < baseline_cost - noise || (fewer && c->candidate_cost <= baseline_cost + noise)));
         int candidate = c->candidate;
-        if (spread > .15) {
+        // Two baselines far apart do not matter to a smaller count that
+        // delivered clearly more than either of them.
+        bool clear = fewer && c->candidate_capacity > 1.15 * fmax(c->baseline_capacity, capacity);
+        accepted |= clear;
+        if (!clear && (spread > .15 || (c->baseline_comparable && (c->baseline_cost >= 3) != (cost >= 3)))) {
+            bool starves = starves_consumer(c);
             retire(c, MP_CURL_REASON_INCONCLUSIVE);
-            // An unsettled path is no reason to keep starving playback with
-            // the same downward trial; wait for it to change, as on rejection.
-            if (fewer) {
+            if (starves) {
                 c->counts[candidate - 1].rejected_ns = o->now_ns;
                 c->counts[candidate - 1].rejected_capacity = reference;
             }
         } else {
             retire(c, accepted ? MP_CURL_REASON_ACCEPTED : MP_CURL_REASON_REJECTED);
             c->target_requests = accepted ? candidate : c->baseline;
+            if (accepted)
+                c->active_profile = c->candidate_profile;
             // Only complete, stable A/B/A observations enter reusable evidence.
             struct mp_curl_observation baseline = *o;
             baseline.capacity = reference;
@@ -562,8 +1011,11 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
             trial.profile = c->candidate_profile;
             trial.capacity = c->candidate_capacity;
             record(c, &trial);
-            // The count that lost is not tried again until the path changes:
-            // a rejected candidate, or the count a downshift moved away from.
+            // A smaller test batch cannot certify the restored range size.
+            c->preferred = accepted || c->baseline_comparable ? c->target_requests : 0;
+            c->preferred_demand = c->trial_demand * 8;
+            // Back off the losing count until the path changes or the
+            // evidence ages out, including a count we just moved away from.
             // A downshift also rules out the counts it skipped.
             int first = accepted ? (fewer ? candidate + 1 : 0) : candidate;
             int last = accepted ? (fewer ? c->baseline : 0) : candidate;
@@ -572,10 +1024,13 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
                 e->rejected_ns = o->now_ns;
                 e->rejected_capacity = accepted ? c->candidate_capacity : reference;
             }
+            c->last_trial_ns = o->now_ns;
         }
-        c->last_trial_ns = o->now_ns;
         return c->target_requests;
     }
+    // Trial batches can be much smaller than the ordinary ranges. Keep
+    // the pre-trial shape until a completed comparison chooses another.
+    c->active_profile = o->profile;
     c->action = MP_CURL_HOLD;
     c->target_requests = selected;
     double previous = c->previous_capacity;
@@ -585,10 +1040,23 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         c->reason = MP_CURL_REASON_FIXED;
         return c->target_requests = bounded_count(o->fixed_requests, o->max_requests);
     }
+    if (c->step_from)
+        return selected;
+    // An unsuccessful refill or a starting ceiling has no evidence
+    // in favour of the extra connections. If even the arrivals fall
+    // short, a smaller count may be the only way to recover.
+    bool saturated = !c->refill_floor &&
+        (c->line_rate > 0 || selected == o->max_requests || rejected(&c->counts[selected], o)) &&
+        fmax(o->capacity, o->received_per_second) < o->demand_bps / 8;
+    bool independent = c->refill_ns || o->received_per_second > 0;
+    if (independent && !saturated && !o->cache_target_reached &&
+        (!o->buffer_valid || o->buffer_seconds < ample_buffer_seconds / 3))
+        return selected;
     bool recovery = c->urgency >= recovery_urgency || (c->negative_since_ns && o->now_ns - c->negative_since_ns >= SECOND)
         || (c->deficit_since_ns && o->now_ns - c->deficit_since_ns >= SECOND);
     int best = mp_curl_controller_best(c, o->max_requests);
-    if (recovery && best != selected && c->counts[best - 1].playback_samples
+    if (recovery && best > selected &&
+        c->counts[best - 1].playback_samples
         && c->counts[best - 1].capacity > o->capacity / .9) {
         c->target_requests = best;
         c->action = MP_CURL_RESTORE;
@@ -612,7 +1080,7 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         if (doubled > selected && !rejected(&c->counts[doubled - 1], o))
             step_up = doubled;
     }
-    bool more = short_of_demand && o->network_wait_available
+    bool more = !c->line_rate && short_of_demand && o->network_wait_available
         && o->network_wait_ratio >= .5 && o->storage_ratio < .05 && o->hol_ratio < (short_of_demand ? .5 : .1)
         && (!o->worker_cpu_available || o->worker_cpu < .7) && selected < o->max_requests
         && !rejected(&c->counts[step_up - 1], o);
@@ -625,9 +1093,18 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
             || (c->buffer_seen && c->buffer_slope < -.01)
             || o->hol_ratio > .15);
     bool fewer = short_of_demand && genuinely_short && selected > 1
-        && (selected == o->max_requests || rejected(&c->counts[step_up - 1], o))
+        && (saturated || selected == o->max_requests || rejected(&c->counts[step_up - 1], o))
         && !rejected(&c->counts[selected / 2 - 1], o)
         && (!c->last_trial_ns || o->now_ns - c->last_trial_ns >= 2 * SECOND);
+    // A large packet cache can take minutes to fill. Once a reserve
+    // is safe, test a cheaper count if its share of the measured rate
+    // would still cover playback with room for a slower interval.
+    double rate = o->received_per_second > 0 ? fmin(o->capacity, o->received_per_second) : o->capacity;
+    bool cheaper = selected > 1 && !o->building_reserve && o->buffer_valid &&
+        o->buffer_seconds >= 10 && c->buffer_slope >= 0 && o->consumer_progress &&
+        !o->eof && !o->underrun && !o->cache_target_reached && o->demand_bps > 0 &&
+        rate * (selected - 1) / selected >= 1.25 * o->demand_bps / 8;
+    bool settled = c->stable_since_ns && o->now_ns - c->stable_since_ns >= 8 * SECOND;
     if (pressure && selected > 1) {
         candidate--;
         reason = hol_pressure ? MP_CURL_REASON_HOL : MP_CURL_REASON_CPU;
@@ -641,15 +1118,19 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         // any other rejected count.
         candidate = selected / 2;
         reason = MP_CURL_REASON_DEMAND;
-    } else if (o->explore && c->stable_since_ns && o->now_ns - c->stable_since_ns >= 8 * SECOND
+    } else if (o->explore && (settled || cheaper)
         && (!c->last_trial_ns || o->now_ns - c->last_trial_ns >= 30 * SECOND)) {
         if (selected > 1 && !rejected(&c->counts[selected - 2], o))
             candidate--;
-        else if (selected < o->max_requests && !rejected(&c->counts[selected], o))
+        else if (settled && selected < o->max_requests && !rejected(&c->counts[selected], o))
             candidate++;
         reason = MP_CURL_REASON_EXPLORE;
     }
-    if (candidate == selected || rejected(&c->counts[candidate - 1], o))
+    if (!saturated && candidate < selected && (o->building_reserve ||
+        (independent && (!reserve_full(o) || c->buffer_slope < 0))))
+        return selected;
+    if (o->waiting_for_cache || candidate < c->refill_floor || candidate == selected ||
+        rejected(&c->counts[candidate - 1], o))
         return selected;
     // A trial while playback runs drains with the consumer, which is what a
     // full ring of buffered ranges needs: its descriptors free as it plays.
@@ -667,7 +1148,7 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
     c->phase_start = o->next_offset;
     c->trial_buffer_seconds = o->buffer_seconds;
     c->phase_buffer_seconds = o->buffer_seconds;
-    c->candidate_buffer_gain = 0;
+    c->trial_demand = isfinite(o->demand_bps) ? fmax(0, o->demand_bps / 8) : 0;
     // Twice the expected time of three batches. A trial while playback waits
     // already has nothing buffered to protect, so a slow path gets longer.
     // The ranges already in flight ahead of the trial count as well: its

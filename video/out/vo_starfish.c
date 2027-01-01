@@ -48,6 +48,8 @@ struct priv {
     struct mp_rect last_dst;
     int last_w;
     int last_h;
+    void *osd_buffers;
+    int num_buffers;
     struct buffer *free_buffers;
     struct mp_osd_res osd;
     struct wl_shm_pool *solid_buffer_pool;
@@ -127,6 +129,8 @@ static const struct wl_buffer_listener buffer_listener = {
 static void buffer_destroy(void *ptr)
 {
     struct buffer *buf = ptr;
+    struct priv *p = buf->vo->priv;
+    p->num_buffers--;
     if (buf->buffer)
         wl_buffer_destroy(buf->buffer);
     if (buf->pool)
@@ -150,7 +154,11 @@ static struct buffer *buffer_create(struct vo *vo, int width, int height)
         return NULL;
     }
 
-    struct buffer *buf = talloc_zero(NULL, struct buffer);
+    // Outstanding buffers may never get a release event on shutdown.
+    struct priv *p = vo->priv;
+    if (!p->osd_buffers)
+        p->osd_buffers = talloc_new(p);
+    struct buffer *buf = talloc_zero(p->osd_buffers, struct buffer);
     if (!buf) {
         munmap(data, size);
         close(fd);
@@ -164,6 +172,8 @@ static struct buffer *buffer_create(struct vo *vo, int width, int height)
     buf->mpi.params.repr.alpha = PL_ALPHA_PREMULTIPLIED;
     buf->mpi.planes[0] = data;
     buf->mpi.stride[0] = stride;
+    p->num_buffers++;
+    talloc_set_destructor(buf, buffer_destroy);
     buf->pool = wl_shm_create_pool(wl->shm, fd, size);
     close(fd);
     if (!buf->pool) {
@@ -179,7 +189,6 @@ static struct buffer *buffer_create(struct vo *vo, int width, int height)
     }
 
     wl_buffer_add_listener(buf->buffer, &buffer_listener, buf);
-    talloc_set_destructor(buf, buffer_destroy);
     return buf;
 }
 
@@ -586,6 +595,10 @@ static void render_osd_surface(struct vo *vo, double pts)
     if (buf) {
         p->free_buffers = buf->next;
     } else {
+        // Keep the last overlay if the compositor has stopped releasing
+        // buffers, for example while the app is in the background.
+        if (p->num_buffers >= 3)
+            return;
         buf = buffer_create(vo, vo->dwidth, vo->dheight);
         if (!buf) {
             MP_ERR(vo, "failed to allocate Starfish OSD buffer: %s\n", strerror(errno));
@@ -655,10 +668,6 @@ static int preinit(struct vo *vo)
     if (!p->ctx)
         return -1;
     if (!starfish_ctx_set_dovi_policy(p->ctx, p->dovi_policy))
-        goto err;
-    if (p->audio_hint &&
-        !starfish_ctx_configure_audio_pcm(p->ctx, 2, 48000, 16, "S16LE",
-                                          "interleaved"))
         goto err;
 
     if (!external_window && !vo_wayland_init(vo))
@@ -794,10 +803,17 @@ static int control(struct vo *vo, uint32_t request, void *data)
         if (!clock)
             return VO_FALSE;
         return starfish_ctx_get_video_clock(p->ctx, &clock->pts,
-                                            &clock->host_time_ns)
+                                            &clock->host_time_ns, &clock->provisional,
+                                            &clock->buffering)
                    ? VO_TRUE
                    : VO_FALSE;
     }
+    case VOCTRL_SET_AUDIO_EXPECTED:
+        if (!data)
+            return VO_FALSE;
+        if (p->audio_hint)
+            starfish_ctx_set_audio_expected(p->ctx, *(bool *)data);
+        return VO_TRUE;
     case VOCTRL_SET_PLAYBACK_SPEED:
         return data && starfish_ctx_set_playback_speed(p->ctx, *(double *)data)
                    ? VO_TRUE : VO_FALSE;
@@ -845,7 +861,7 @@ static void uninit(struct vo *vo)
     struct priv *p = vo->priv;
 
     mp_image_unrefp(&p->next_image);
-    clear_free_buffers(vo);
+    talloc_free(p->osd_buffers);
     if (p->solid_buffer)
         wl_buffer_destroy(p->solid_buffer);
     if (p->solid_buffer_pool)

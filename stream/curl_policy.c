@@ -5,6 +5,72 @@
 #define MIB UINT64_C(1048576)
 #define SECOND INT64_C(1000000000)
 
+int64_t mp_curl_linux_window(int64_t advertised, int64_t buffer, int64_t scale,
+                             int64_t cap, int64_t active_bytes)
+{
+    if (advertised >= 0)
+        return advertised;
+    // Linux 5.4 include/net/tcp.h, tcp_win_from_space(). SO_RCVBUF
+    // includes protocol overhead. rcv_ssthresh can constrain it further.
+    // This estimates an empty socket, not the current space in the queue.
+    if (buffer > 0 && scale >= -31 && scale <= 31) {
+        int64_t payload = scale <= 0 ? buffer >> -scale : buffer - (buffer >> scale);
+        if (cap <= 0 || payload < cap)
+            cap = payload;
+    }
+    // A newly opened or idle spare has not exercised its window.
+    return cap > 0 && active_bytes >= cap ? cap : -1;
+}
+
+bool mp_curl_window_exercised(int64_t window, int64_t carried)
+{
+    // A growing window stays at about twice what the last round trip brought,
+    // which is no more than all that the connection has carried so far.
+    return window > 0 && carried >= 256 << 10 && carried / 4 >= window;
+}
+
+int64_t mp_curl_path_window(int64_t largest, int64_t window, bool exercised)
+{
+    return exercised && window > largest ? window : largest;
+}
+
+uint64_t mp_curl_linux_initial_window(int64_t autotune, uint64_t observed,
+                                      enum mp_curl_linux_platform platform)
+{
+    // When the webOS sandbox hides tcp_rmem, prefer socket evidence to
+    // platform defaults. AOSP Wi-Fi config_wifi_tcp_buffers has a 2 MiB
+    // ceiling. One TV on webOS 9.2.1 had 6 MiB. Allow half for payload.
+    if (autotune <= 0) {
+        if (platform == MP_CURL_WEBOS && !observed)
+            autotune = 6 * MIB;
+        if (platform == MP_CURL_ANDROID)
+            autotune = 2 * MIB;
+    }
+    uint64_t estimate = autotune > 0 ? (uint64_t)autotune / 2 : 0;
+    if (observed > estimate)
+        estimate = observed;
+    return estimate ? estimate : 256 << 10;
+}
+
+int64_t mp_curl_read_deadline(int64_t now, double buffer_seconds, bool paused_for_cache)
+{
+    // While refilling, even several seconds of media cannot play.
+    return paused_for_cache || buffer_seconds <= 1 ? now + 15 * SECOND : 0;
+}
+
+int64_t mp_curl_seek_deadline(int64_t now, int64_t deadline, bool pending)
+{
+    return pending && deadline > now ? deadline : 0;
+}
+
+int64_t mp_curl_probe_wait(int64_t wait, bool refused, bool changed)
+{
+    if (changed || wait < 60 * SECOND)
+        return 60 * SECOND;
+    wait *= refused ? 2 : 1;
+    return wait < 600 * SECOND ? wait : 600 * SECOND;
+}
+
 static bool positive(double value)
 {
     return isfinite(value) && value > 0;
@@ -63,6 +129,16 @@ bool mp_curl_single_request_too_slow(uint64_t bytes, double seconds, double rtt_
     return seconds > ramp + bytes / target_bytes_per_second;
 }
 
+int mp_curl_accepted_buffer(int bytes, int least, bool (*ask)(void *opaque, int bytes), void *opaque)
+{
+    while (bytes > 0 && !ask(opaque, bytes)) {
+        if (bytes <= least)
+            return 0;
+        bytes = bytes / 2 > least ? bytes / 2 : least;
+    }
+    return bytes > 0 ? bytes : 0;
+}
+
 uint64_t mp_curl_udp_receive_bytes(double demand_bps, double scheduling_lateness_p99_ms)
 {
     double stall = positive(scheduling_lateness_p99_ms) ? 2 * scheduling_lateness_p99_ms / 1000 : 0;
@@ -76,7 +152,7 @@ struct mp_curl_policy_decision mp_curl_h3_eligible(const struct mp_curl_h3_input
         .requested_bytes = mp_curl_udp_receive_bytes(i->demand_bps, i->scheduling_lateness_p99_ms),
         .projected_cpu = -1,
     };
-    result.reserved_bytes = result.requested_bytes * 2;
+    result.reserved_bytes = result.requested_bytes * MP_CURL_RMEM_FACTOR;
     if (!i->https || !i->http3_supported)
         return denied(result, MP_CURL_REASON_UNSUPPORTED);
     if (i->cooldown_until_ns > i->now_ns)
@@ -113,51 +189,6 @@ struct mp_curl_policy_decision mp_curl_h3_eligible(const struct mp_curl_h3_input
     if (!i->quic_batching)
         return denied(result, MP_CURL_REASON_BATCHING);
     result.eligible = true;
-    return result;
-}
-
-struct mp_curl_policy_decision mp_curl_window_candidate(const struct mp_curl_window_input *i)
-{
-    struct mp_curl_policy_decision result = { 0 };
-    if (!i->rtt_available || !positive(i->rtt_ms) || i->rtt_ms < 100 || i->physical_connections < 1
-        || i->physical_connections > 64 || !i->consumer_draining || !isfinite(i->producer_backpressure)
-        || i->producer_backpressure < 0 || i->producer_backpressure >= .05)
-        return denied(result, MP_CURL_REASON_INVALID);
-    double average = fmax(positive(i->file_average_bps) ? i->file_average_bps : 0,
-        positive(i->delivery_average_bps) ? i->delivery_average_bps : 0);
-    double burst = fmax(2 * average, positive(i->observed_peak_bps) ? i->observed_peak_bps : 0);
-    if (!positive(burst) && positive(i->observed_steady_bps))
-        burst = 2 * i->observed_steady_bps;
-    // A lone instantaneous peak is not an average-demand prior.
-    if (!positive(average) && !positive(i->observed_steady_bps))
-        return denied(result, MP_CURL_REASON_INVALID);
-    if (!positive(burst))
-        return denied(result, MP_CURL_REASON_INVALID);
-    double speed = positive(i->playback_speed) ? i->playback_speed : 1;
-    double bdp = burst * speed / 8 * i->rtt_ms / 1000 / i->physical_connections;
-    if (!positive(bdp))
-        return denied(result, MP_CURL_REASON_INVALID);
-    double target = 1.5 * bdp;
-    result.requested_bytes = rounded_mib(target, MIB, 16 * MIB);
-    result.policy_limited = target > 16 * MIB;
-    result.reserved_bytes = result.requested_bytes * 2 * i->physical_connections;
-    bool suspicion
-        = (i->receive_window_available && (double)i->receive_window_bytes < bdp) || i->receive_ceiling_suspected;
-    if (!suspicion)
-        return denied(result, MP_CURL_REASON_AUTOTUNE);
-    if (!i->manual_ceiling_available || !i->autotune_ceiling_available)
-        return denied(result, MP_CURL_REASON_UNSUPPORTED);
-    if (result.requested_bytes > i->manual_ceiling_bytes)
-        return denied(result, MP_CURL_REASON_RECEIVE_CLAMP);
-    bool short_range = i->range_bytes > 0 && (double)i->range_bytes < 8 * bdp;
-    if (i->windows && !i->slow_connection_ramp)
-        return denied(result, MP_CURL_REASON_AUTOTUNE);
-    if (i->autotune_ceiling_bytes >= result.requested_bytes && !short_range && !i->slow_connection_ramp)
-        return denied(result, MP_CURL_REASON_AUTOTUNE);
-    if (!i->socket_budget_available || result.reserved_bytes > i->available_socket_bytes)
-        return denied(result, MP_CURL_REASON_SOCKET_BUDGET);
-    result.eligible = true;
-    result.reason = MP_CURL_REASON_WINDOW;
     return result;
 }
 

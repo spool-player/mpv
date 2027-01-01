@@ -62,10 +62,6 @@ enum {
     MAC_MAT_CONTENT_BACKGROUND,
     MAC_MAT_UNDER_WINDOW_BACKGROUND,
     MAC_MAT_UNDER_PAGE_BACKGROUND,
-    MAC_MAT_DARK,
-    MAC_MAT_LIGHT,
-    MAC_MAT_MEDIUM_LIGHT,
-    MAC_MAT_ULTRA_DARK,
 };
 
 enum {
@@ -86,6 +82,11 @@ enum {
     MAC_CSP_ADOBE,
 };
 
+enum {
+    MAC_RENDERER_GPU = 0,
+    MAC_RENDERER_GPU_NEXT,
+};
+
 struct macos_opts {
     int macos_title_bar_appearance;
     int macos_title_bar_material;
@@ -100,6 +101,7 @@ struct macos_opts {
     int cocoa_cb_sw_renderer;
     bool cocoa_cb_10bit_context;
     int cocoa_cb_output_csp;
+    int cocoa_cb_renderer;
 };
 
 void cocoa_init_media_keys(void);

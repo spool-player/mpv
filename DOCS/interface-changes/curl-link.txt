@@ -1,0 +1,3 @@
+add `curl-link-readings` property
+add `curl-link-trace` command
+add `curl-link-probe` command

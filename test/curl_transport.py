@@ -8,26 +8,34 @@ The fixture is the real HTTP boundary. It does not mock scheduling or metrics.
 
 import argparse
 import array
+import base64
 import contextlib
 import ctypes
+import gzip
 import hashlib
 import http.server
+import itertools
 import json
 import math
 import os
 import pathlib
 import platform
+import random
 import re
 import shutil
+import signal
 import socket
 import ssl
+import statistics
 import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.parse
 from typing import Any
 
@@ -111,11 +119,18 @@ def encode(value, keep):
 
 
 class Player:
+    folders = []
+
     def __init__(self, library, **options):
         self.initial_requests = int(options.pop("initial_requests", 0))
         self.delivery_bitrate = float(options.pop("delivery_bitrate", 0))
         self.prior_ttfb_ms = float(options.pop("prior_ttfb_ms", 0))
         self.maximum_requests = int(options.get("curl-parallel-requests", 4))
+        if sys.platform == "win32" and not self.folders:
+            # Python does not look along PATH for what the library itself needs.
+            for folder in os.environ["PATH"].split(os.pathsep):
+                if os.path.isdir(folder):
+                    self.folders.append(os.add_dll_directory(os.path.abspath(folder)))
         self.lib = ctypes.CDLL(library)
         self.lib.mpv_create.restype = ctypes.c_void_p
         signatures = {
@@ -125,6 +140,9 @@ class Player:
             ),
             "mpv_initialize": ([ctypes.c_void_p], ctypes.c_int),
             "mpv_command": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p)], ctypes.c_int),
+            "mpv_command_node_async": (
+                [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(Node)], ctypes.c_int,
+            ),
             "mpv_get_property": (
                 [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p],
                 ctypes.c_int,
@@ -148,6 +166,7 @@ class Player:
         if not self.handle:
             raise RuntimeError("mpv_create failed")
         defaults = {"config": "no", "terminal": "no", "vid": "no", "ao": "null",
+                    "ytdl": "no",
                     "ao-null-untimed": "yes", "idle": "yes", "cache": "yes",
                     "demuxer-max-bytes": "64KiB", "demuxer-readahead-secs": "0.1",
                     "curl-enabled": "yes", "curl-max-request-size": "256KiB",
@@ -155,10 +174,12 @@ class Player:
         defaults.update(options)
         try:
             for key, value in defaults.items():
-                self.check(
-                    self.lib.mpv_set_option_string(self.handle, key.encode(), str(value).encode()),
-                    key,
-                )
+                result = self.lib.mpv_set_option_string(self.handle, key.encode(), str(value).encode())
+                # Refused loads must not launch an external downloader. Builds
+                # without Lua have no ytdl option (MPV_ERROR_OPTION_NOT_FOUND).
+                if key == "ytdl" and result == -5:
+                    continue
+                self.check(result, key)
             self.check(self.lib.mpv_initialize(self.handle), "initialize")
         except BaseException:
             self.close()
@@ -177,6 +198,49 @@ class Player:
     def command(self, *args):
         encoded = (ctypes.c_char_p * (len(args) + 1))(*(str(arg).encode() for arg in args), None)
         self.check(self.lib.mpv_command(self.handle, encoded), args[0])
+
+    def command_async(self, ident, *args):
+        keep: list[object] = []
+        self.check(self.lib.mpv_command_node_async(
+            self.handle, ident, ctypes.byref(encode(list(args), keep))), args[0])
+
+    def reply(self, ident, timeout=10):
+        """The error (0: none) and the result of the command sent as ident."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            event = self.lib.mpv_wait_event(self.handle, 0.025).contents
+            if event.id == 5 and event.userdata == ident:
+                return event.error, decode(ctypes.cast(event.data, ctypes.POINTER(Node)).contents)
+        raise AssertionError(f"no reply to command {ident}")
+
+    def readings(self):
+        """The newest connection of curl-link-readings, or None before there is one."""
+        links = (self.get("curl-link-readings") or {}).get("connections")
+        return max(links, key=lambda link: link["socket-generation"]) if links else None
+
+    def wait_for_connection(self, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.lib.mpv_wait_event(self.handle, 0.01)
+            # Opening a file reads its header on a connection of its own.
+            link = self.readings() if self.get("time-pos") else None
+            # Windows counts no segments.
+            last = link["readings"][-1] if link else {}
+            if link and "path" in link and last.get("segments", last.get("bytes", 0)) > 0 and \
+                    last["idle-reason"] != "closed":
+                return link["socket-generation"]
+        raise AssertionError("no connection carried anything")
+
+    def probe(self, connection, within):
+        """The first probe that may go out within so many seconds, or None."""
+        deadline = time.monotonic() + within
+        while time.monotonic() < deadline:
+            self.command_async(100, "curl-link-probe", connection)
+            error, probe = self.reply(100)
+            if error == 0:
+                return probe
+            time.sleep(.05)
+        return None
 
     def get(self, name):
         node = Node()
@@ -213,7 +277,7 @@ class Player:
             "configure",
         )
 
-    def play(self, url, loaded=None, timeout=90):
+    def play(self, url, loaded=None, timeout=90, file_options="", progress=None, until=None):
         if self.initial_requests or self.delivery_bitrate:
             current = self.get("curl-transport-metrics") or {}
             epoch = current.get("playback-epoch", 0) + 1
@@ -222,14 +286,17 @@ class Player:
             priors = []
             if self.initial_requests:
                 priors.append({"requests": self.initial_requests, "http-version": 0,
-                    "receive-profile": 0, "receive-bytes": 0, "range-bytes": 0,
+                    "range-bytes": 0,
                     "ordered-bytes-per-second": 1 << 20, "ttfb-ms": self.prior_ttfb_ms,
                     "updated-at-ms": int(time.time() * 1000), "source": 1, "samples": 1})
             self.configure(epoch, max_requests=self.maximum_requests,
                 primary_origin=authority, delivery_bitrate=self.delivery_bitrate,
                 transport_samples=priors)
         started = time.monotonic()
-        self.command("loadfile", url)
+        if file_options:
+            self.command("loadfile", url, "replace", "-1", file_options)
+        else:
+            self.command("loadfile", url)
         samples = []
         positions = []
         first_progress = None
@@ -243,15 +310,19 @@ class Player:
                 was_loaded = True
                 if loaded:
                     loaded(self)
+            if until and metrics and until(metrics):
+                return {"metrics": metrics}
             position = self.get("time-pos")
             if position is not None:
                 positions.append((time.monotonic(), position))
+                if progress:
+                    progress(self, position)
             if first_progress is None and position is not None and position > 0:
                 first_progress = time.monotonic() - started
             if event.id == 7:
-                if not was_loaded:
-                    raise AssertionError("transport failed before file-loaded")
                 end = ctypes.cast(event.data, ctypes.POINTER(EndFile)).contents
+                if not was_loaded:
+                    raise AssertionError(f"transport failed before file-loaded: error={end.error}")
                 if end.reason != 0:
                     raise AssertionError(
                         f"playback did not reach EOF: reason={end.reason}, error={end.error}",
@@ -260,7 +331,11 @@ class Player:
                         "first-progress-seconds": first_progress,
                         "samples": samples, "positions": positions,
                         "metrics": self.get("curl-transport-metrics")}
-        raise AssertionError("transport did not reach EOF")
+        state = {name: self.get(name) for name in
+                 ("time-pos", "paused-for-cache", "core-idle", "eof-reached", "demuxer-cache-state")}
+        raise AssertionError(f"transport did not reach EOF: {state}, "
+                             f"metrics {samples[-1:]}, ten seconds before "
+                             f"{[s for s in samples if s[0] < samples[-1][0] - 10][-1:] if samples else []}")
 
 
 # Eight channels of 192 kHz 32-bit PCM: about 49 Mbit/s, so the observed
@@ -273,7 +348,8 @@ class Origin:
                  shared=0, serialized=False, reorder=False, fault=None,
                  cap=0, unknown_size=False, contention=False, etag=None,
                  changed=False, pause=None, fault_after=1, fault_start=None, tls=None,
-                 wav=(2, 48000, 16), handshake_delay=0, head_delay=0):
+                 wav=(2, 48000, 16), handshake_delay=0, head_delay=0, nagle=True,
+                 connection_limit=0, excess=503):
         # A frame counter, never periodic: a duplicated, dropped or reordered
         # range of any alignment changes the PCM, not only its length.
         frames = array.array("I", range(size // 4))
@@ -315,18 +391,36 @@ class Origin:
         self.peers: list[tuple[str, int]] = []  # per GET: the client end of its connection
         self.heads: list[tuple[str, int]] = []  # the same, per HEAD
         self.authorizations: list[tuple[str, str | None]] = []  # per request: method, credentials
+        self.cookie_seen = False
         self.redirects: dict[str, str] = {}  # request path: the Location a GET of it answers
         self.redirect_status = 302
         self.redirect_ranges = None
         self.referrers = []
         self.tokens: list[tuple[str, str | None]] = []  # per GET: redirect or media, X-Fixture-Token
         self.fault_range = None
+        self.last_modified = None
+        self.range_response = None  # optional reply for a particular range
+        self.slow_peers = set()
         self.pause_started = threading.Event()
         self.pause_window = None
+        self.connections = 0
+        self.sockets = set()
         self.active = 0
+        self.reject = None  # under lock, (path, offset) -> (HTTP status, Retry-After) or None
+                            # a status of 0 never answers
+        self.before_body = None
+        self.silent = None  # hold selected connections open without a reply
+        self.single_use = False  # close each connection after its reply
         self.lock = threading.Lock()
+        self.admitted = set()
+        self.open_connections = 0
+        self.admission = threading.Condition(self.lock)
+        self.excess_connections = 0
+        self.limited = threading.Event()
         self.disk = threading.Lock()
         self.next_shared = 0
+        self.allow_headers = None
+        self.playlists = {}
         self.requests: list[tuple[int, int]] = []
         self.if_ranges: list[str | None] = []
         self.faulted = False
@@ -334,8 +428,14 @@ class Origin:
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = not nagle
 
             def setup(self):
+                with origin.lock:
+                    origin.connections += 1
+                    origin.sockets.add(self.request)
+                    if connection_limit:
+                        origin.open_connections += 1
                 if origin.handshake_delay:
                     time.sleep(origin.handshake_delay)
                     self.request.do_handshake()
@@ -346,6 +446,14 @@ class Origin:
                     super().handle()
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+                finally:
+                    with origin.lock:
+                        origin.sockets.discard(self.request)
+                    if connection_limit:
+                        with origin.admission:
+                            origin.admitted.discard(self)
+                            origin.open_connections -= 1
+                            origin.admission.notify_all()
 
             def log_message(self, *_args):
                 pass
@@ -367,8 +475,27 @@ class Origin:
                 self.end_headers()
 
             def do_GET(self):
+                # The server counts live sockets, even between GETs. A
+                # queued socket waits for one to close before it can serve.
+                if connection_limit:
+                    with origin.admission:
+                        if self not in origin.admitted and len(origin.admitted) >= connection_limit:
+                            origin.excess_connections += 1
+                            origin.limited.set()
+                            if excess:
+                                self.close_connection = True
+                                if excess > 0:
+                                    self.send_error(excess)
+                                return
+                            if not origin.admission.wait_for(
+                                    lambda: len(origin.admitted) < connection_limit, timeout=10):
+                                self.close_connection = True
+                                return
+                        origin.admitted.add(self)
                 location = origin.redirects.get(self.path)
                 with origin.lock:
+                    origin.authorizations.append(("GET", self.headers.get("Authorization")))
+                    origin.cookie_seen |= bool(self.headers.get("Cookie"))
                     if origin.requests and origin.redirect_ranges:
                         location = origin.redirect_ranges
                     origin.referrers.append(self.headers.get("Referer"))
@@ -379,6 +506,19 @@ class Origin:
                     self.send_header("Location", location)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
+                    return
+                if origin.allow_headers and not origin.allow_headers(self.path, self.headers):
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path in origin.playlists:
+                    data = origin.playlists[self.path]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
                     return
                 match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
                 start = int(match[1]) if match else 0
@@ -396,8 +536,16 @@ class Origin:
                 if origin.cap and match:
                     end = min(end, start + origin.cap)
                 with origin.lock:
+                    rejection = origin.reject and origin.reject(self.path, start)
+                    if rejection and rejection[0]:
+                        status, delay = rejection
+                        self.send_response(status)
+                        if delay is not None:
+                            self.send_header("Retry-After", str(delay))
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     origin.peers.append(self.client_address)
-                    origin.authorizations.append(("GET", self.headers.get("Authorization")))
                     if origin.tls:
                         origin.resumed.append(self.connection.session_reused)
                     inject = bool(
@@ -409,19 +557,30 @@ class Origin:
                     origin.faulted |= inject
                     if inject:
                         origin.fault_range = (start, end)
+                        if origin.fault == "slow-peer":
+                            origin.slow_peers.add(self.client_address)
                     payload, etag = origin.representation()
                     origin.requests.append((start, end))
                     origin.if_ranges.append(self.headers.get("If-Range"))
                     origin.active += 1
                 guard = origin.disk if origin.serialized else contextlib.nullcontext()
                 try:
+                    if rejection or (origin.silent and origin.silent(self, start)):
+                        self.close_connection = True
+                        while self.connection.recv(65536):
+                            pass
+                        return
                     with guard:
                         time.sleep(origin.latency + (0.1 if origin.reorder and start == 0 else 0))
+                        if inject and origin.fault == "late-headers":
+                            time.sleep(1.9)
                         if inject and origin.fault == "unavailable":
                             # A transient error document has no media validator.
                             self.send_response(503)
                             self.send_header("Content-Length", "0")
                             self.end_headers()
+                            return
+                        if origin.range_response and origin.range_response(self, start, end):
                             return
                         # The whole range is sent chunked, then the connection
                         # drops before the terminating chunk; or a chunked reply
@@ -430,6 +589,8 @@ class Origin:
                         overlong = inject and origin.fault == "overlong"
                         self.send_response(206 if match else 200)
                         self.send_header("Accept-Ranges", "bytes")
+                        if origin.single_use:
+                            self.send_header("Connection", "close")
                         self.send_header("Content-Type", "audio/wav")
                         if unterminated or overlong:
                             self.send_header("Transfer-Encoding", "chunked")
@@ -437,24 +598,32 @@ class Origin:
                             self.send_header("Content-Length", str(end - start))
                         if etag:
                             self.send_header("ETag", etag)
+                        if origin.last_modified:
+                            self.send_header("Last-Modified", origin.last_modified)
                         if match:
                             first = start + 1 if inject and origin.fault == "range" else start
                             total = "*" if origin.unknown_size else len(origin.payload)
                             self.send_header("Content-Range", f"bytes {first}-{end - 1}/{total}")
                         self.end_headers()
+                        if origin.before_body:
+                            origin.before_body(start)
                         cut = inject and origin.fault in ("truncate", "stall")
                         stop = start + (end - start) // 2 if cut else end
                         if overlong:
                             stop = min(end + 4096, len(payload))
                         deadline = time.monotonic()
-                        for offset in range(start, stop, 16384):
+                        rate = 100000 if self.client_address in origin.slow_peers else origin.per_lane
+                        chunk = 2048 if origin.slow_peers or origin.fault == "slow-peer" else 16384
+                        for offset in range(start, stop, chunk):
+                            if inject and origin.fault == "trickle":
+                                time.sleep(.2)
                             if origin.pause and origin.pause_window is None and \
                                     offset <= origin.pause[0] < offset + 16384:
                                 paused = time.monotonic()
                                 origin.pause_started.set()
                                 time.sleep(origin.pause[1])
                                 origin.pause_window = (paused, time.monotonic())
-                            block = payload[offset:min(offset + 16384, stop)]
+                            block = payload[offset:min(offset + chunk, stop)]
                             if origin.shared:
                                 with origin.lock:
                                     deadline_shared = max(time.monotonic(), origin.next_shared)
@@ -462,12 +631,12 @@ class Origin:
                                         deadline_shared + len(block) / origin.shared
                                     )
                                 time.sleep(max(0, deadline_shared - time.monotonic()))
-                            if origin.per_lane:
+                            if rate:
                                 with origin.lock:
                                     # Model an origin/client whose aggregate
                                     # capacity falls with concurrent requests.
                                     penalty = origin.active ** 2 if origin.contention else 1
-                                deadline += len(block) * penalty / origin.per_lane
+                                deadline += len(block) * penalty / rate
                                 time.sleep(max(0, deadline - time.monotonic()))
                             chunked = unterminated or overlong
                             self.wfile.write(
@@ -492,8 +661,9 @@ class Origin:
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 finally:
-                    with origin.lock:
+                    with origin.admission:
                         origin.active -= 1
+                        origin.admission.notify_all()
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
@@ -522,15 +692,56 @@ class Origin:
         self.server.server_close()
         self.thread.join()
 
+    @contextlib.contextmanager
+    def offline(self):
+        # Every connection is lost and new ones are refused.
+        address, handler = self.server.server_address, self.server.RequestHandlerClass
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+        with self.lock:
+            for connection in self.sockets:
+                with contextlib.suppress(OSError):
+                    connection.shutdown(socket.SHUT_RDWR)
+        try:
+            yield
+        finally:
+            self.server = http.server.ThreadingHTTPServer(address, handler)
+            self.server.daemon_threads = True
+            self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+            self.thread.start()
+
+    @contextlib.contextmanager
+    def full_queue(self):
+        # Nobody is let in, and one already waits.
+        go_on, accept = threading.Event(), self.server.get_request
+        self.server.get_request = lambda: go_on.wait() and accept()
+        self.server.socket.listen(0)
+        try:
+            with socket.create_connection(self.server.server_address):
+                yield
+        finally:
+            self.server.socket.listen(5)
+            self.server.get_request = accept
+            go_on.set()
+
     @property
     def url(self):
         scheme = "https" if self.tls else "http"
         return f"{scheme}://127.0.0.1:{self.server.server_port}/fixture.wav"
 
+    @property
+    def authenticated_url(self):
+        return self.url.replace("://", "://user:pass@")
+
 
 LIBRARY = None
+# One request for the whole file and room for all of it: data is always on its way.
+ALWAYS_HUNGRY = {"ao-null-untimed": "no", "curl-parallel-requests": "1", "curl-max-request-size": "128MiB",
+                 "curl-buffer-size": "128MiB", "demuxer-max-bytes": "128MiB", "demuxer-readahead-secs": "1000"}
 LAN_REPORT = None
 STALL_SECONDS = 30
+BASIC_AUTH = "Basic " + base64.b64encode(b"user:pass").decode()
 
 
 def make_certificate(directory):
@@ -558,6 +769,33 @@ def make_certificate(directory):
         check=True,
         capture_output=True,
     )
+
+
+@contextlib.contextmanager
+def http2_proxy(directory, origin, *extra):
+    """Offer an origin over TLS, as HTTP/2 and as HTTP/1.1."""
+    make_certificate(directory)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    proxy = subprocess.Popen(["nghttpx", "--conf=/dev/null", "--log-level=ERROR", "--workers=1", *(text.format(port=port) for text in extra),
+                              f"--frontend=127.0.0.1,{port}", f"--backend=127.0.0.1,{origin.server.server_port}",
+                              str(directory / "key.pem"), str(directory / "cert.pem")],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                if time.monotonic() > deadline or proxy.poll() is not None:
+                    raise
+                time.sleep(.02)
+        yield f"https://127.0.0.1:{port}/fixture.wav"
+    finally:
+        proxy.terminate()
+        proxy.wait()
 
 
 def slow_lan_playback(library):
@@ -633,7 +871,9 @@ class CurlTransport(unittest.TestCase):
                 self.assertGreaterEqual(
                     metrics["received-bytes"], metrics["ordered-available-bytes"],
                 )
-                self.assertEqual(metrics["copy-in-bytes"], metrics["ordered-available-bytes"])
+                # What has just been written is published a moment later.
+                self.assertGreaterEqual(metrics["copy-in-bytes"], metrics["ordered-available-bytes"])
+                self.assertLessEqual(metrics["copy-in-bytes"], metrics["received-bytes"])
                 self.assertEqual(metrics["reorder-copy-bytes"], 0)
                 self.assertGreater(metrics["body-callbacks"], 0)
                 self.assertGreater(metrics["worker-iterations"], 0)
@@ -725,6 +965,27 @@ class CurlTransport(unittest.TestCase):
             finally:
                 player.close()
 
+    def test_a_film_closed_as_its_reply_arrives(self):
+        # The reply asks for parallel ranges just as the reader, whose load was
+        # given up, closes the stream. Nothing may run for it after that.
+        with Origin(size=3 << 20, latency=0.004, per_lane=0) as origin:
+            player = Player(LIBRARY)
+            try:
+                for n in range(150):
+                    before = len(origin.requests)
+                    player.command("loadfile", origin.url)
+                    deadline = time.monotonic() + 5
+                    while len(origin.requests) == before and time.monotonic() < deadline:
+                        time.sleep(0.0002)
+                    # Spread around the moment the reply leaves the server.
+                    time.sleep(0.003 + n % 15 * 0.0002)
+                    player.command("stop")
+                    while (event := player.lib.mpv_wait_event(player.handle, 5).contents.id) != 7:
+                        self.assertNotEqual(event, 0, "the closed film never ended")
+                player.play(origin.url)
+            finally:
+                player.close()
+
     def test_invalid_and_truncated_ranges_preserve_pcm(self):
         for fault in ("range", "truncate", "unavailable"):
             with (
@@ -744,6 +1005,1581 @@ class CurlTransport(unittest.TestCase):
                 finally:
                     player.close()
                 self.assertEqual(output.read_bytes(), origin.pcm)
+
+    def test_transient_server_errors_preserve_pcm(self):
+        for case in ("probe", "outage", "backoff"):
+            with self.subTest(case=case), Origin(size=4 << 20, latency=.005,
+                    per_lane=8 << 20, etag='"v1"') as origin, tempfile.TemporaryDirectory() as directory:
+                attempts = []
+
+                def reject(path, start):
+                    # Let the WAV probe seek back to the audio payload first.
+                    if case != "probe" and start < 2 << 20:
+                        return
+                    # A late first retry may already outlast a 300 ms outage.
+                    # Force two rejections of the same range to time both waits.
+                    if case == "backoff" and attempts and start != attempts[0][0]:
+                        return
+                    attempts.append((start, time.monotonic()))
+                    if case == "backoff":
+                        if len(attempts) <= 2:
+                            return 503, None
+                    elif attempts[-1][1] - attempts[0][1] < .3:
+                        return 503, 1 if case == "probe" else None
+
+                origin.reject = reject
+                output = pathlib.Path(directory) / "actual.pcm"
+                with contextlib.closing(Player(LIBRARY, **{
+                        "ao": "pcm", "ao-pcm-file": output, "ao-pcm-waveheader": "no",
+                        "audio-format": "s16", "curl-fixed-requests": "4"})) as player:
+                    player.play(origin.url, timeout=10)
+                self.assertTrue(output.read_bytes() == origin.pcm)
+                times = [t for start, t in attempts if start == attempts[0][0]]
+                if case == "backoff":
+                    self.assertGreaterEqual(times[1] - times[0], .24)
+                    self.assertGreaterEqual(times[2] - times[1], .48)
+                    self.assertGreaterEqual(times[2] - times[0], .7)
+                elif case == "probe":
+                    self.assertGreaterEqual(times[1] - times[0], .95)
+                else:
+                    self.assertGreaterEqual(times[-1] - times[0], .3)
+
+    def test_a_delayed_reply_on_a_serving_connection_keeps_the_count(self):
+        # All sockets have served earlier ranges. Delay one response
+        # as when a segment carrying its headers is retransmitted.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "curl-max-request-size": "256KiB", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=8 << 20, latency=.01, per_lane=4 << 20,
+                    fault="late-headers", fault_after=3 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            result = player.play(origin.url, timeout=12)
+            self.assertTrue(origin.faulted)
+            self.assertEqual(result["metrics"]["selected-requests"], 4)
+            self.assertEqual(result["metrics"]["retry-attempts"], 0)
+
+    def test_silence_on_a_used_connection_is_not_waited_out(self):
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "curl-max-request-size": "256KiB", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=8 << 20, latency=.01, per_lane=4 << 20, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            silent = []
+
+            def reject(path, start):
+                if start >= 4 << 20 and not silent:
+                    silent.append(start)
+                    return 0, None
+
+            origin.reject = reject
+            result = player.play(origin.url, timeout=12)
+            self.assertTrue(silent)
+            self.assertLess(result["seconds"], 9)
+            self.assertEqual(result["metrics"]["selected-requests"], 4)
+
+    def test_refusal_keeps_serving_connections_and_remembers_the_origin(self):
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "curl-spare-connections": "2", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "48000"}
+        for status in (503, 429, 403, -1, 0):
+            for limit in (1, 2):
+                with self.subTest(status=status, limit=limit), \
+                        Origin(size=4 << 20, latency=.02, per_lane=4 << 20, etag='"file"',
+                               connection_limit=limit, excess=status) as origin:
+                    origin.payload = origin.pcm
+                    with contextlib.closing(Player(LIBRARY, **options)) as player:
+                        result = player.play(origin.url, timeout=9)
+                    self.assertTrue(origin.limited.is_set())
+                    self.assertLessEqual(origin.excess_connections, 4)
+                    self.assertEqual(result["metrics"]["selected-requests"], limit)
+                    # Closing the core must not immediately repeat the burst.
+                    with origin.admission:
+                        self.assertTrue(origin.admission.wait_for(lambda: not origin.open_connections,
+                                                                  timeout=3))
+                    refused = origin.excess_connections
+                    with contextlib.closing(Player(LIBRARY, **options)) as player:
+                        result = player.play(origin.url, timeout=9)
+                    self.assertEqual(result["metrics"]["selected-requests"], limit)
+                    self.assertEqual(origin.excess_connections, refused)
+
+    def test_a_queueing_server_does_not_hold_up_the_first_picture(self):
+        # One connection is served. Playback needs more than the first
+        # request brings, and that arrives after the batch has been opened.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1", "ao-null-untimed": "no",
+                   "cache-pause-initial": "yes", "cache-pause-wait": ".2"}
+        with Origin(size=12 << 20, latency=.02, per_lane=8 << 20, etag='"file"', wav=HEAVY_WAV,
+                    connection_limit=1, excess=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            result = player.play(origin.url, timeout=14)
+            self.assertTrue(origin.limited.is_set())
+            self.assertLess(result["first-progress-seconds"], 5)
+
+    def test_one_lost_handshake_is_no_lesson_for_the_next_film(self):
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "curl-max-request-size": "256KiB", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=8 << 20, latency=.01, per_lane=2 << 20, etag='"file"') as origin:
+            origin.payload = origin.pcm
+            silent = []
+
+            def reject(path, start):
+                # The third connection opens with the first parallel batch.
+                if origin.connections >= 3 and not silent:
+                    silent.append(start)
+                    return 0, None
+
+            origin.reject = reject
+            counts = []
+            for _ in range(2):
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    result = player.play(origin.url, timeout=12)
+                    counts.append(result["metrics"]["selected-requests"])
+            self.assertTrue(silent)
+            self.assertEqual(counts, [3, 4])
+
+    def run_with_network_hook(self):
+        if not sys.platform.startswith("linux") or not shutil.which("cc"):
+            self.skipTest("needs Linux and a C compiler")
+        if hasattr(ctypes.CDLL(None), "switch_after"):
+            return False
+        with tempfile.TemporaryDirectory() as directory:
+            hook = pathlib.Path(directory) / "network.so"
+            source = pathlib.Path(__file__).with_name("curl_network.c")
+            subprocess.run(["cc", "-shared", "-fPIC", source, "-ldl", "-o", hook],
+                           check=True, timeout=15)
+            subprocess.run([sys.executable, "-B", __file__, "--libmpv", LIBRARY,
+                            f"CurlTransport.{self._testMethodName}"],
+                           env={**os.environ, "LD_PRELOAD": str(hook)}, check=True, timeout=40)
+        return True
+
+    def test_old_path_closes_while_the_new_one_serves(self):
+        if self.run_with_network_hook():
+            return
+        for before in (False, True):
+            with self.subTest(before_first_byte=before):
+                self.handoff(before)
+
+    def handoff(self, before):
+        options = {"curl-fixed-requests": 4, "curl-http-mode": "http1",
+                   "curl-max-request-size": "1MiB", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": 48000}
+        with Origin(size=6 << 20, latency=.02, per_lane=1 << 20, etag='"file"') as origin:
+            origin.payload = origin.pcm
+            # The opening request and two parallel ranges use the first
+            # address. The fourth connection already uses the next one.
+            origin.single_use = True
+            ctypes.CDLL(None).switch_after(3)
+            old = []
+            new = threading.Event()
+            deliver = threading.Event()
+
+            def wait_on_old(handler, start):
+                if handler.client_address[0] == "127.0.0.2":
+                    new.set()
+                    if before:
+                        deliver.wait(5)
+                elif start:
+                    old.append(handler.connection)
+                    return True
+                return False
+
+            def handoff(player):
+                self.assertTrue(new.wait(4))
+                deadline = time.monotonic() + 4
+                # The primary range has finished. The other two have
+                # sent no headers. Only the new path can supply more.
+                for n in range(2):
+                    target = (256 if before else 640 + n * 128) << 10
+                    while len(old) < 2 or player.get("curl-transport-metrics")["received-bytes"] < target:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+                    old[n].shutdown(socket.SHUT_RDWR)
+                    while player.get("curl-transport-metrics")["retry-attempts"] <= n:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+                deliver.set()
+
+            origin.silent = wait_on_old
+            counts = []
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                result = player.play(origin.url, loaded=handoff, timeout=12)
+                self.assertGreaterEqual(result["metrics"]["retry-attempts"], 2)
+                counts.append(result["metrics"]["selected-requests"])
+            origin.silent = None
+            origin.single_use = False
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                counts.append(player.play(origin.url, timeout=12)["metrics"]["selected-requests"])
+            self.assertEqual(counts, [4, 4])
+
+    def test_an_outage_is_no_connection_limit(self):
+        # Every connection fails at once, and so do the first retries.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+        # A jump can come before the first retry, or after it has failed.
+        for jump in (None, .1, .6):
+            with self.subTest(jump=jump), Origin(size=8 << 20, latency=.02, per_lane=1 << 20,
+                                                 etag='"file"') as origin:
+                origin.payload = origin.pcm
+                started = threading.Event()
+
+                def record(path, start):
+                    if start >= 2 << 20:
+                        started.set()
+
+                def lose_network(player):
+                    self.assertTrue(started.wait(5))
+                    with origin.offline():
+                        time.sleep(jump or .6)
+                        if jump:
+                            player.command("seek", 25, "absolute+exact")
+                        time.sleep(.9 - (jump or .6))
+
+                origin.reject = record
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    result = player.play(origin.url, loaded=lose_network, timeout=15)
+                self.assertGreater(result["metrics"]["retry-attempts"], 0)
+                self.assertEqual(result["metrics"]["selected-requests"], 4)
+                # Four before, one that retries, four after. Spare ones
+                # for the jump, but never one for each of the 30 ranges.
+                self.assertLessEqual(origin.connections, 14)
+                # Nor does it teach the next film anything.
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    result = player.play(origin.url, timeout=9)
+                self.assertEqual(result["metrics"]["selected-requests"], 4)
+
+    def test_surviving_connection_gets_the_full_ring(self):
+        with Origin(size=4 << 20, latency=.02, per_lane=4 << 20,
+                    connection_limit=1, excess=503) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                    "demuxer-rawaudio-rate": "48000"})) as player:
+            origin.payload = origin.pcm
+            player.configure(1, max_requests=4, fixed_requests=4)
+            player.play(origin.url, timeout=12)
+            self.assertTrue(origin.limited.is_set())
+            self.assertTrue(any(end - start >= 256 << 10 for start, end in origin.requests
+                                if start >= 1 << 20))
+
+    def test_one_connection_ceiling_survives_a_jump(self):
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "curl-spare-connections": "2", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=8 << 20, latency=.02, per_lane=2 << 20, etag='"file"',
+                    connection_limit=1) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+
+            def jump(current):
+                self.assertTrue(origin.limited.wait(3))
+                deadline = time.monotonic() + 3
+                while current.get("curl-transport-metrics")["selected-requests"] != 1:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                current.command("seek", 30, "absolute+exact")
+
+            result = player.play(origin.url, loaded=jump, timeout=12)
+            self.assertTrue(any(start >= 5 << 20 for start, _ in origin.requests))
+            self.assertLessEqual(origin.excess_connections, 4)
+            self.assertEqual(result["metrics"]["selected-requests"], 1)
+
+    def test_rate_limit_keeps_two_lanes(self):
+        for status in (429, 509):
+            with self.subTest(status=status), \
+                    Origin(size=4 << 20, latency=.02, per_lane=4 << 20) as origin:
+                refused = []
+
+                def reject(path, start):
+                    # A reply counts until its handler has returned.
+                    if not origin.admission.wait_for(lambda: origin.active < 2, timeout=.005):
+                        refused.append(start)
+                        return status, None
+
+                origin.reject = reject
+                with contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4"})) as player:
+                    metrics = player.play(origin.url, timeout=12)["metrics"]
+                self.assertTrue(refused)
+                self.assertEqual(metrics["selected-requests"], 2)
+                self.assertGreaterEqual(metrics["consumer-delivered-bytes"], len(origin.payload))
+
+    def test_used_up_traffic_ends_the_film(self):
+        for requests in (1, 4):
+            with self.subTest(requests=requests), \
+                    Origin(size=16 << 20, latency=.02, per_lane=4 << 20) as origin, \
+                    contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": str(requests),
+                        "ao-null-untimed": "no", "demuxer": "rawaudio",
+                        "demuxer-rawaudio-rate": "48000"})) as player:
+                origin.payload = origin.pcm
+                refused = []
+
+                def reject(path, start):
+                    if start >= 4 << 20:
+                        refused.append(time.monotonic())
+                        return 509, None
+
+                origin.reject = reject
+                # No more tries although there are seconds left to play.
+                with self.assertRaisesRegex(AssertionError, "error=-13"):
+                    player.play(origin.url, timeout=45)
+                self.assertLess(refused[-1] - refused[0], 18)
+
+    def test_a_long_outage_does_not_end_parallel_requests(self):
+        self.outlast_outage(4)
+
+    def test_a_long_outage_does_not_end_a_jump(self):
+        self.outlast_outage(4, jump=True)
+
+    def test_a_long_outage_does_not_end_a_single_request(self):
+        self.outlast_outage(1)
+        self.outlast_outage(1, **{"curl-max-request-size": "0"})
+
+    def outlast_outage(self, requests, jump=False, **options):
+        # Longer than the five retries of a single transfer.
+        options |= {"curl-fixed-requests": str(requests), "curl-http-mode": "http1",
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=8 << 20, latency=.02, per_lane=1 << 20, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+
+            def lose_network(player):
+                with origin.offline():
+                    if jump:
+                        player.command("seek", 25, "absolute+exact")
+                    time.sleep(9)
+
+            result = player.play(origin.url, loaded=lose_network, timeout=30)
+            self.assertEqual(result["metrics"]["selected-requests"], requests)
+
+    def test_an_outage_during_the_opening_does_not_end_the_film(self):
+        # Two requests lose the line in the middle of their first ranges.
+        # While they fail together the other one never counts as gone.
+        with Origin(size=4 << 20, latency=.02, per_lane=0, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **{
+                    "curl-fixed-requests": "2", "curl-http-mode": "http1",
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+            origin.payload = origin.pcm
+            halfway, lost = threading.Semaphore(0), threading.Event()
+
+            def stop_halfway(handler, start, end):
+                if lost.is_set():
+                    return False
+                handler.send_response(206)
+                handler.send_header("ETag", origin.etag)
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                handler.send_header("Content-Length", str(end - start))
+                handler.end_headers()
+                handler.wfile.write(origin.payload[start:(start + end) // 2])
+                halfway.release()
+                handler.close_connection = lost.wait(10)
+                return True
+
+            def lose_network(player):
+                for _ in range(2):
+                    self.assertTrue(halfway.acquire(timeout=5))
+                with origin.offline():
+                    lost.set()
+                    time.sleep(9)
+
+            origin.range_response = stop_halfway
+            result = player.play(origin.url, loaded=lose_network, timeout=30)
+            self.assertEqual(result["metrics"]["selected-requests"], 2)
+
+    def test_a_range_that_gets_further_keeps_the_others(self):
+        # One range loses its connection twice. In between it gets further,
+        # or it does not. Each time only one retry is allowed.
+        for length, requests in ((4096, 4), (0, 1)):
+            with self.subTest(length=length), Origin(size=4 << 20, per_lane=0, etag='"file"') as origin:
+                broken = []
+
+                def lose(handler, start, end):
+                    if start < 1 << 20 or len(broken) == 2 or (broken and not broken[0] <= start < broken[0] + 8192):
+                        return False
+                    broken.append(start)
+                    handler.send_response(206)
+                    handler.send_header("ETag", origin.etag)
+                    handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                    handler.send_header("Content-Length", str(end - start))
+                    handler.end_headers()
+                    handler.wfile.write(origin.payload[start:start + length])
+                    handler.close_connection = True
+                    return True
+
+                origin.range_response = lose
+                with contextlib.closing(Player(LIBRARY, **{
+                        "curl-fixed-requests": "4", "curl-max-retries": "1",
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+                    result = player.play(origin.url, timeout=20)
+                self.assertEqual(broken, [broken[0], broken[0] + length])
+                self.assertEqual(result["metrics"]["selected-requests"], requests)
+
+    def test_two_outages_in_a_row_are_no_connection_limit(self):
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=12 << 20, latency=.02, per_lane=1 << 20, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+
+            def flap(player):
+                for position in (2 << 20, 5 << 20):
+                    deadline = time.monotonic() + 6
+                    while max(end for _, end in origin.requests) < position:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.02)
+                    with origin.offline():
+                        time.sleep(.9)
+
+            result = player.play(origin.url, loaded=flap, timeout=20)
+            self.assertEqual(result["metrics"]["selected-requests"], 4)
+
+    def test_retry_after_leaves_the_admitted_connections_alone(self):
+        with Origin(size=4 << 20, latency=.02, per_lane=2 << 20, etag='"file"') as origin:
+            refused = []
+
+            def reject(path, start):
+                # A reply counts until its handler has returned.
+                if not origin.admission.wait_for(lambda: origin.active < 2, timeout=.05):
+                    refused.append(start)
+                    return 429, 10
+
+            origin.reject = reject
+            origin.payload = origin.pcm
+            options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                       "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                result = player.play(origin.url, timeout=20)
+            self.assertTrue(refused)
+            self.assertLessEqual(len(refused), 3)
+            self.assertLess(result["seconds"], 9)
+            self.assertEqual(result["metrics"]["selected-requests"], 2)
+
+    def test_a_late_refusal_belongs_to_the_same_batch(self):
+        # One connection is admitted. It has finished its range when the
+        # last of the three others, slow to connect, is refused.
+        with Origin(size=4 << 20, latency=.02, per_lane=16 << 20, etag='"file"') as origin:
+            refused = []
+            connections = []
+            late = threading.local()
+
+            def delay(path, headers):
+                # A thread serves one connection. The first one is admitted.
+                if not hasattr(late, "turn"):
+                    late.turn = len(connections)
+                    connections.append(path)
+                    if 1 <= late.turn <= 3:
+                        time.sleep(.06 * late.turn)
+                return True
+
+            def reject(path, start):
+                if 1 <= late.turn <= 3:
+                    refused.append(start)
+                    return 429, 10
+
+            origin.allow_headers = delay
+            origin.reject = reject
+            origin.payload = origin.pcm
+            options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                       "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                result = player.play(origin.url, timeout=20)
+            self.assertEqual(len(refused), 3)
+            self.assertLess(result["seconds"], 9)
+
+    def test_refused_parallel_range_falls_back_before_refresh(self):
+        # WAV probing also seeks while a request is active. A strict server
+        # can still count the cancelled request when that seek reaches it.
+        for redirect, wav in ((False, False), (True, False), (False, True), (True, True)):
+            options = {} if wav else {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+            with self.subTest(redirect=redirect, wav=wav), Origin(size=4096) as entry, \
+                    Origin(size=24 * 192000, latency=.01, per_lane=4 << 20) as media, \
+                    contextlib.closing(Player(LIBRARY, **options, **{"curl-fixed-requests": "2",
+                        "http-header-fields": "X-Fixture-Token: secret"})) as player:
+                if not wav:
+                    media.payload = media.pcm
+                entry.redirects["/fixture.wav"] = media.url
+                refused = []
+
+                def reject(path, start):
+                    if media.active:
+                        refused.append(start)
+                        return 403, None
+
+                media.reject = reject
+                result = player.play(entry.url if redirect else media.url, timeout=15)
+                self.assertTrue(refused)
+                self.assertEqual(len(entry.tokens), int(redirect))
+                self.assertEqual(result["metrics"]["selected-requests"], 1)
+                self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
+
+    def test_busy_lanes_do_not_probe_again_during_a_short_play(self):
+        with Origin(size=12 << 20, latency=.04, per_lane=2 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",
+                    "curl-buffer-size": "1MiB"})) as player:
+            # Both refusals belong to the same burst. No fresh probes
+            # should arrive immediately after those ranges recover.
+            burst = threading.Condition(origin.lock)
+            limited = []
+
+            def reject(path, start):
+                if start > 3 << 20 and len(limited) < 2:
+                    limited.append(start)
+                    burst.notify_all()
+                    burst.wait_for(lambda: len(limited) == 2, timeout=1)
+                    return 503, None
+
+            origin.reject = reject
+            result = player.play(origin.url, timeout=12)
+            self.assertEqual(len(limited), 2)
+            lanes = [m["selected-requests"] for _, m in result["samples"]]
+            # Two stay, or one if another was between two ranges just then.
+            after = lanes[lanes.index(4):]
+            first = next(n for n, count in enumerate(after) if count < 4)
+            self.assertLessEqual(max(after[first:]), 2)
+
+    def test_pause_does_not_consume_the_outage_limit(self):
+        with Origin(size=5 << 20, latency=.005, per_lane=8 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "1",
+                    "curl-buffer-size": "512KiB"})) as player:
+            online = threading.Event()
+            refused = threading.Event()
+
+            def reject(path, start):
+                if start >= 3 << 20 and not online.is_set():
+                    refused.set()
+                    return 503, 1
+
+            def pause(p):
+                self.assertTrue(refused.wait(3))
+                p.set("pause", "yes")
+                epoch = p.get("curl-transport-metrics")["playback-epoch"]
+                update = {"format": 2, "op": 1, "playback-epoch": epoch}
+                self.assertGreaterEqual(p.transport_control(dict(update, **{"suspend-retries": True})), 0)
+                refused.clear()
+                self.assertFalse(refused.wait(16), "retried during background suspension")
+                online.set()
+                self.assertGreaterEqual(p.transport_control(dict(update, **{"suspend-retries": False})), 0)
+                p.set("pause", "no")
+
+            origin.reject = reject
+            player.configure(1)
+            player.play(origin.url, loaded=pause, timeout=26)
+
+    def opening_requests_during_pause(self, offset, fixed=False):
+        options = {"initial_requests": 4, "delivery_bitrate": 6144000,
+                   "cache-pause-initial": "yes", "cache-pause-wait": "1",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "5"}
+        if fixed:
+            del options["initial_requests"], options["delivery_bitrate"]
+        with Origin(size=4 << 20, latency=.01, per_lane=4 << 20,
+                    pause=(offset, .6)) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            early = []
+
+            def record(path, start):
+                if origin.pause_window is None:
+                    early.append(start)
+
+            origin.reject = record
+            if fixed:
+                player.configure(1, max_requests=4, fixed_requests=4, delivery_bitrate=6144000)
+            player.play(origin.url, timeout=12)
+            self.assertIsNotNone(origin.pause_window)
+            self.assertIn(256 << 10, early)
+            self.assertTrue(any(offset > 256 << 10 for offset in early))
+            return set(early)
+
+    def test_opening_batch_waits_for_the_missing_head(self):
+        self.assertLessEqual(len(self.opening_requests_during_pause(256 << 10)), 4)
+
+    def test_fixed_count_protects_the_opening_batch_too(self):
+        self.assertLessEqual(len(self.opening_requests_during_pause(256 << 10, fixed=True)), 4)
+
+    def test_one_late_range_does_not_idle_every_other_lane(self):
+        # Once playback is running, one lane can help the delayed head.
+        # The other lanes must be able to start the following batch.
+        offset = 3 << 20
+        options = {"initial_requests": 4, "delivery_bitrate": 6144000,
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "demuxer-max-bytes": "256KiB", "demuxer-readahead-secs": "0.2"}
+        with Origin(size=8 << 20, latency=.01, per_lane=2 << 20, etag='"v1"',
+                    pause=(offset, .8)) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            ahead = []
+
+            def record(path, start):
+                if start > offset and not origin.pause_window:
+                    ahead.append(start)
+
+            origin.reject = record
+            player.play(origin.url, timeout=12)
+            self.assertIsNotNone(origin.pause_window)
+            self.assertGreater(len(set(ahead)), 4)
+
+    def test_a_late_reply_on_a_used_connection_has_a_second_way(self):
+        modified = "Sun, 06 Nov 1994 08:49:37 GMT"
+        for tag, date, condition in (('"v1"', None, '"v1"'), (None, modified, modified),
+                                     ('W/"v1"', modified, None), (None, None, None),
+                                     (None, "Sun, 06 Nov 2095 08:49:37 GMT", None)):
+            with self.subTest(tag=tag, date=date):
+                self.late_reply(tag, date, condition)
+
+    def late_reply(self, tag, date, condition):
+        # The first response after the barrier is missing its headers.
+        # Other connections have already served the same representation.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "curl-max-request-size": "64KiB", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "192000"}
+        with Origin(size=8 << 20, latency=.01, per_lane=4 << 20, etag=tag) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            origin.last_modified = date
+            missing = None
+            rescued = []
+
+            def hold(path, start):
+                nonlocal missing
+                if start >= 3 << 20 and missing is None:
+                    missing = start
+                    origin.admission.wait_for(lambda: rescued, timeout=4)
+                elif start == missing:
+                    rescued.append(start)
+                    origin.admission.notify_all()
+
+            origin.reject = hold
+            player.configure(1, max_requests=4, fixed_requests=4, http_mode=2,
+                             delivery_bitrate=6144000)
+            metrics = player.play(origin.url, timeout=12)["metrics"]
+            self.assertEqual(rescued, [missing])
+            self.assertEqual([h for (pos, _), h in zip(origin.requests, origin.if_ranges)
+                              if pos == missing], [condition, condition])
+            self.assertEqual(metrics["retry-attempts"], 0)
+            self.assertEqual(metrics["competing-requests"], 1)
+
+    def test_a_changed_racing_reply_cannot_be_hidden_by_its_peer(self):
+        for validator in ("etag", "date", "length", "overlap"):
+            for valid_first in (True, False):
+                with self.subTest(validator=validator, valid_first=valid_first):
+                    self.changed_racing_reply(validator, valid_first)
+
+    def changed_racing_reply(self, validator, valid_first):
+        # Send the mismatch first. Either let the valid peer finish
+        # while its body waits, or finish the failed transfer first.
+        tag = '"v1"' if validator in ("etag", "overlap") else None
+        with Origin(size=6 << 20, latency=.01, per_lane=4 << 20, etag=tag) as origin, \
+                tempfile.TemporaryDirectory() as directory:
+            origin.payload = origin.pcm
+            if validator == "date":
+                origin.last_modified = "Sun, 06 Nov 1994 08:49:37 GMT"
+            missing = None
+            ready = threading.Event()
+            read = threading.Event()
+            sent = threading.Event()
+            release = threading.Event()
+            peer = threading.local()
+
+            def identify(path, start):
+                nonlocal missing
+                peer.first = False
+                if start >= 3 << 20 and missing is None:
+                    missing = start
+                    peer.first = True
+
+            def respond(handler, start, end):
+                if start != missing:
+                    return False
+                if peer.first:
+                    if validator == "overlap":
+                        # Both responses claim the same bytes. Let the
+                        # reader consume the first half before the copy
+                        # contradicts it, with neither body complete.
+                        ready.wait(4)
+                        handler.send_response(206)
+                        handler.send_header("ETag", tag)
+                        handler.send_header("Content-Length", str(end - start))
+                        handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.pcm)}")
+                        handler.end_headers()
+                        middle = (start + end) // 2
+                        handler.wfile.write(origin.pcm[start:middle])
+                        (sent if valid_first else release).wait(6)
+                        handler.wfile.write(origin.pcm[middle:end])
+                        return True
+                    (sent if valid_first else release).wait(6)
+                    return False
+                if validator == "overlap":
+                    ready.set()
+                    read.wait(4)
+                handler.send_response(206)
+                total = len(origin.payload) + (validator == "length")
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{total}")
+                handler.send_header("Content-Length", str(end - start))
+                if tag:
+                    handler.send_header("ETag", tag if validator == "overlap" else '"v2"')
+                if origin.last_modified:
+                    handler.send_header("Last-Modified", "Mon, 07 Nov 1994 08:49:37 GMT")
+                handler.end_headers()
+                corrupt = 4096 if validator == "overlap" else 0
+                if corrupt:
+                    handler.wfile.write(bytes(corrupt))
+                sent.set()
+                if valid_first:
+                    release.wait(6)
+                handler.wfile.write(bytes(end - start - corrupt))
+                return True
+
+            def progress(current, position):
+                if ready.is_set() and current.get("curl-transport-metrics")["consumer-delivered-bytes"] > missing:
+                    read.set()
+
+            origin.reject, origin.range_response = identify, respond
+            output = pathlib.Path(directory) / "actual.pcm"
+            # A raw packet is 32 KiB. Align both cut points to avoid EOF padding.
+            options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                       "curl-max-request-size": "64KiB", "demuxer": "rawaudio",
+                       "demuxer-rawaudio-rate": "65536", "ao": "pcm",
+                       "ao-pcm-file": output, "ao-pcm-waveheader": "no", "audio-format": "s16"}
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                try:
+                    player.play(origin.url, progress=progress, timeout=10)
+                except AssertionError as error:
+                    self.assertIn("playback did not reach EOF", str(error))
+                finally:
+                    release.set()
+            self.assertTrue(sent.is_set())
+            actual = output.read_bytes()
+            self.assertGreater(len(actual), 0)
+            if validator == "overlap":
+                self.assertTrue(read.is_set())
+            self.assertTrue(actual == origin.pcm[:len(actual)])
+            # The valid copy can also complete the range before the client has
+            # read the other one. Then the film goes on with only its bytes.
+            if validator != "overlap" or not valid_first or len(actual) != len(origin.pcm):
+                self.assertLessEqual(len(actual), missing + (32768 if validator == "overlap" else 0))
+
+    def test_buffered_ranges_use_memory_instead_of_request_slots(self):
+        # Hold both copies of the untouched range. Forty small
+        # replies fit comfortably inside the 8 MiB budget.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "curl-max-request-size": "64KiB", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "192000"}
+        with Origin(size=9 << 20, latency=.01, per_lane=4 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            missing = None
+            ahead = set()
+            reached = []
+
+            def hold(path, start):
+                nonlocal missing
+                if start >= 3 << 20 and missing is None:
+                    missing = start
+                if start == missing:
+                    reached.append(origin.admission.wait_for(lambda: len(ahead) >= 40, timeout=4))
+                elif missing is not None and start > missing:
+                    ahead.add(start)
+                    origin.admission.notify_all()
+
+            origin.reject = hold
+            result = player.play(origin.url, timeout=12)
+            self.assertEqual(reached, [True, True])
+            self.assertLessEqual(max(m["allocated-raw-bytes"] for _, m in result["samples"]), 8 << 20)
+            self.assertEqual(result["metrics"]["competing-requests"], 1)
+
+    def test_changing_the_grant_does_not_wait_for_a_slow_lane(self):
+        # Leave the last of four requests waiting for headers. With
+        # enough room, the other lanes can start their next requests.
+        for delta in (1, -1):
+            with self.subTest(delta=delta), Origin(size=8 << 20, latency=.01) as origin, \
+                    contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                        "demuxer-rawaudio-rate": "192000"})) as player:
+                origin.payload = origin.pcm
+                player.configure(1, max_requests=4, fixed_requests=4, delivery_bitrate=6144000)
+                waiting = set()
+                changed = done = False
+
+                def grant(amount):
+                    self.assertGreaterEqual(player.transport_control({
+                        "format": 2, "op": 1, "playback-epoch": 1,
+                        "joint-extra-grant-bytes": amount,
+                    }), 0)
+
+                def hold(path, start):
+                    if start >= 3 << 20 and not done:
+                        waiting.add(start)
+                        origin.admission.notify_all()
+                        origin.admission.wait_for(
+                            lambda: done or (changed and start != max(waiting)), timeout=10)
+
+                def resize(current):
+                    nonlocal changed, done
+                    with origin.admission:
+                        try:
+                            self.assertTrue(origin.admission.wait_for(lambda: len(waiting) == 4, timeout=5))
+                            grant((8 << 20) + delta)
+                            changed = True
+                            origin.admission.notify_all()
+                            self.assertTrue(origin.admission.wait_for(lambda: len(waiting) > 4, timeout=4))
+                        finally:
+                            done = True
+                            origin.admission.notify_all()
+
+                grant(8 << 20)
+                origin.reject = hold
+                player.play(origin.url, loaded=resize, timeout=15)
+
+    def test_opening_refills_after_the_first_range(self):
+        # A late tail must not idle the lanes that delivered the head.
+        self.assertGreater(len(self.opening_requests_during_pause(384 << 10)), 4)
+
+    def test_ten_uncached_jumps_share_the_open_connections(self):
+        # Paced raw audio gives exact offsets. The cache cannot
+        # satisfy the next seek, even if all eight lanes ran for .5 s.
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "ao-null-untimed": "no", "curl-http-mode": "http1",
+                   "demuxer-max-bytes": "12MiB", "demuxer-max-back-bytes": "0",
+                   "curl-max-request-size": "1MiB", "curl-buffer-size": "4MiB",
+                   "curl-parallel-requests": "8"}
+        with Origin(size=72 << 20, latency=.04, per_lane=1 << 20,
+                    etag='"v1"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            player.configure(1, max_requests=8, delivery_bitrate=6144000)
+            player.command("loadfile", origin.url)
+
+            def metrics():
+                return player.get("curl-transport-metrics")
+
+            deadline = time.monotonic() + 6
+            while not metrics()["playback-state-updates"] or (player.get("time-pos") or 0) <= 0:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+            asked = []
+            opened = origin.connections
+            start = time.monotonic()
+            for n in range(1, 11):
+                index = len(origin.requests)
+                player.command("seek", 9 * n, "absolute+exact")
+                time.sleep(max(0, start + .5 * n - time.monotonic()))
+                asked.append(sum(end - pos for pos, end in origin.requests[index:]))
+                offset = 9 * n * 192000 * 4
+                self.assertTrue(any(abs(pos - offset) < 256 << 10
+                                    for pos, _ in origin.requests[index:]))
+            new = origin.connections - opened
+            # The release opened 38 connections.
+            self.assertLessEqual(new, 30)
+            # The first jump fills the ring. Each later one asks for its
+            # first pictures only, however long the decoder took for them.
+            self.assertLess(statistics.median(asked[1:]), 3 << 19)
+
+    def film_with_its_index_at_the_end(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg is required for the film")
+        with tempfile.TemporaryDirectory() as directory:
+            # Sound makes up the size. Without a picture mpv would seek, and
+            # read the index, when it selects the track.
+            film = pathlib.Path(directory) / "film.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1",
+                            "-f", "lavfi", "-i", "testsrc=size=160x90:rate=10:duration=100",
+                            "-f", "lavfi", "-i", "sine=sample_rate=192000:duration=100", "-c:v", "mpeg4",
+                            "-threads", "1", "-g", "10", "-ac", "2", "-c:a", "pcm_s16le", str(film)],
+                           check=True, timeout=60)
+            return film.read_bytes()
+
+    def jump_through(self, origin, jumps, pause):
+        # As on the television. No jump finds its place in the cache.
+        options = {"vid": "1", "vo": "null", "ao-null-untimed": "no", "curl-http-mode": "http1",
+                   "demuxer-max-bytes": "12MiB", "demuxer-max-back-bytes": "0",
+                   "curl-max-request-size": "1MiB", "curl-buffer-size": "4MiB",
+                   "curl-parallel-requests": "8"}
+        with contextlib.closing(Player(LIBRARY, **options)) as player:
+            player.configure(1, max_requests=8, delivery_bitrate=6144000)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 8
+            while (player.get("time-pos") or 0) < 1:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+            before, opened, active = len(origin.requests), origin.connections, 0
+
+            def at_the_place():
+                # The first jump read the index, and only then went there.
+                starts = [start for start, _ in origin.requests[before:]]
+                index = next((n for n, start in enumerate(starts) if start > len(origin.payload) * .98), None)
+                return index is not None and len(starts) > index + 1
+
+            for n in range(1, jumps + 1):
+                player.command("seek", 30 + 6 * n, "absolute+exact")
+                until = time.monotonic() + pause
+                while time.monotonic() < until:
+                    if at_the_place():
+                        active = max(active, player.get("curl-transport-metrics")["active-requests"])
+                    time.sleep(.005)
+            self.assertTrue(at_the_place())
+            return active, origin.connections - opened
+
+    def test_one_jump_uses_all_connections_after_reading_the_index(self):
+        # The line is slow enough that the jump comes before the reserve is full.
+        with Origin(size=4, latency=.05, per_lane=256 << 10, etag='"v1"') as origin:
+            origin.payload = self.film_with_its_index_at_the_end()
+            active, _ = self.jump_through(origin, 1, .7)
+            self.assertGreater(active, 4)
+
+    def test_ten_quick_jumps_in_such_a_film_save_connections(self):
+        with Origin(size=4, latency=.05, per_lane=1 << 20, etag='"v1"') as origin:
+            origin.payload = self.film_with_its_index_at_the_end()
+            _, opened = self.jump_through(origin, 10, .5)
+            self.assertLessEqual(opened, 24)
+
+    def test_missing_seek_tail_gets_the_next_free_lane(self):
+        # After the probe the first three ranges are 64 KiB each. Hold
+        # the last 16 KiB of the third while the earlier lanes finish.
+        tail = None
+        options = {"initial_requests": 4, "delivery_bitrate": 6144000,
+                   "cache-pause-initial": "yes", "cache-pause-wait": "1",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "5"}
+        with Origin(size=12 << 20, latency=.01, per_lane=4 << 20,
+                    etag='"v1"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            attempts = []
+
+            def record(path, start):
+                nonlocal tail
+                if start >= 8 << 20 and tail is None:
+                    tail = start + (432 << 10)
+                    origin.pause = (tail, .8)
+                if start == tail and origin.pause_started.is_set() and not origin.pause_window:
+                    attempts.append(len(origin.requests))
+                    origin.pause = None  # only the original request is slow
+
+            def jump(current):
+                deadline = time.monotonic() + 3
+                while not current.get("curl-transport-metrics")["playback-state-updates"]:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                current.command("seek", 13, "absolute+exact")
+
+            origin.reject = record
+            metrics = player.play(origin.url, loaded=jump, timeout=12)["metrics"]
+            self.assertTrue(origin.pause_started.is_set())
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(metrics["retry-attempts"], 0)
+            self.assertEqual(metrics["competing-requests"], 1)
+            self.assertEqual(origin.requests[attempts[0]], (tail, tail + (16 << 10)))
+            self.assertEqual(origin.if_ranges[attempts[0]], '"v1"')
+
+    def test_probe_gets_a_short_first_refill(self):
+        with Origin(size=6 << 20, latency=.025, per_lane=4 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-max-request-size": "1MiB",
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+            origin.payload = origin.pcm
+            sample = {"requests": 4, "http-version": 11, "range-bytes": 512 << 10,
+                      "ordered-bytes-per-second": 4000000, "ttfb-ms": 25.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3,
+                      "demand-bps": 2000000, "winner": 1}
+            player.configure(1, max_requests=4, delivery_bitrate=2000000.,
+                             primary_origin=origin.url.rsplit("/", 1)[0], transport_samples=[sample])
+            player.play(origin.url)
+            ranges = sorted(set(origin.requests))
+            self.assertEqual(ranges[1][1] - ranges[1][0], 512 << 10, ranges[:9])
+            self.assertLessEqual(ranges[4][1] - ranges[4][0], 256 << 10)
+
+    def test_ready_cache_wakes_the_player(self):
+        # A burst takes the queue across the wait threshold. Observe the
+        # pause edges without issuing periodic commands that wake the core.
+        delays = []
+        options = {"cache-pause-initial": "yes", "cache-pause-wait": "1.2",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                   "demuxer-max-bytes": "2MiB", "demuxer-readahead-secs": "8",
+                   "curl-max-request-size": "0", "ao-null-untimed": "no"}
+        for hold in (.27, .3, .32, .34, .36, .42, .46):
+            with Origin(size=4 << 20, pause=(128 << 10, hold), per_lane=2 << 20) as origin, \
+                    contextlib.closing(Player(LIBRARY, **options)) as player:
+                origin.payload = origin.pcm
+                observe = player.lib.mpv_observe_property
+                observe.argtypes = (ctypes.c_void_p, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_int)
+                player.check(observe(player.handle, 1, b"paused-for-cache", 3), "observe")
+                player.command("loadfile", origin.url)
+                paused = False
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    event = player.lib.mpv_wait_event(player.handle, .5).contents
+                    if event.id != 22 or event.userdata != 1:
+                        continue
+                    if player.get("paused-for-cache"):
+                        paused = True
+                    elif paused:
+                        self.assertIsNotNone(origin.pause_window)
+                        delays.append(time.monotonic() - origin.pause_window[1])
+                        break
+                else:
+                    self.fail("missing cache pause or resume")
+        # Allow sporadic scheduling delays. A core waiting for its regular
+        # 200 ms tick misses this margin across multiple staggered bursts.
+        self.assertLess(sorted(delays)[-2], .1, delays)
+
+    def test_cache_pause_bounds_busy_server_with_media_in_hand(self):
+        # At 192000 bytes/s the first two ranges leave about two seconds
+        # after priming audio. Neither a film nor a live body with no known
+        # end can consume that reserve while waiting for four seconds.
+        for live in (False, True):
+            with self.subTest(live=live), Origin(size=4 << 20, unknown_size=live,
+                    latency=.01, per_lane=1 << 20) as origin, contextlib.closing(Player(LIBRARY, **{
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                        "cache-pause": "yes", "cache-pause-initial": "yes", "cache-pause-wait": "4",
+                        "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "8",
+                        "ao-null-untimed": "no", "curl-fixed-requests": "1"})) as player:
+                busy = threading.Event()
+
+                def reject(path, start):
+                    if start >= 512 << 10:
+                        busy.set()
+                        return 503, None
+
+                def check_wait(p):
+                    self.assertTrue(busy.wait(5))
+                    self.assertTrue(p.get("paused-for-cache"))
+                    self.assertTrue(1 < p.get("demuxer-cache-duration") < 4)
+
+                origin.reject = reject
+                with self.assertRaisesRegex(AssertionError, "reason=4, error=-21"):
+                    player.play(origin.url, loaded=check_wait, timeout=23)
+
+    def test_exhausted_server_errors_are_not_eof(self):
+        with Origin(size=8 << 20, latency=.004, per_lane=8 << 20) as origin:
+            origin.reject = lambda path, start: (503, None) if start >= 6 << 20 else None
+            with contextlib.closing(Player(LIBRARY, **{"curl-max-retries": "1",
+                    "curl-fixed-requests": "4"})) as player:
+                started = time.monotonic()
+                with self.assertRaisesRegex(AssertionError, "reason=4, error=-21"):
+                    player.play(origin.url, timeout=22)
+                self.assertGreaterEqual(time.monotonic() - started, 14.9)
+
+    def test_corrective_seeks_do_not_restart_an_outage(self):
+        with Origin(size=32 << 20, latency=.005, per_lane=16 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "1",
+                    "curl-buffer-size": "512KiB"})) as player:
+            dry = threading.Event()
+
+            def reject(path, start):
+                if start >= 6 << 20:
+                    dry.set()
+                    return 503, None
+
+            def chase_clock(p):
+                self.assertTrue(dry.wait(3))
+                for second in range(40, 53, 3):
+                    time.sleep(2)
+                    p.command("seek", second, "absolute+exact")
+
+            origin.reject = reject
+            with self.assertRaisesRegex(AssertionError, "reason=4, error=-21"):
+                player.play(origin.url, loaded=chase_clock, timeout=20)
+
+    def test_external_audio_read_error_reaches_player(self):
+        with Origin(size=8 << 20, latency=.005, per_lane=8 << 20) as origin, \
+                tempfile.TemporaryDirectory() as directory:
+            main = pathlib.Path(directory) / "local.wav"
+            main.write_bytes(origin.payload)
+            origin.reject = lambda path, start: (403, None) if start >= 6 << 20 else None
+            with contextlib.closing(Player(LIBRARY, aid="2")) as player:
+                keep = []
+                tracks = encode([origin.url], keep)
+                player.check(player.lib.mpv_set_property(
+                    player.handle, b"audio-files", 6, ctypes.byref(tracks)), "audio-files")
+                with self.assertRaisesRegex(AssertionError, "reason=4, error=-"):
+                    player.play(str(main), timeout=8)
+                self.assertGreater(len(origin.tokens), len(origin.requests))
+
+    def test_prefetched_episode_takes_over_the_main_stream(self):
+        options = {"prefetch-playlist": "yes", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "192000", "ao-null-untimed": "no",
+                   "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "6",
+                   "curl-parallel-requests": "8"}
+        with Origin(size=2 << 20, latency=.01) as first, \
+                Origin(size=24 << 20, latency=.02, per_lane=2 << 20) as second, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            first.payload, second.payload = first.pcm, second.pcm
+            player.configure(1, max_requests=8, delivery_bitrate=6144000)
+            player.command("loadfile", first.url)
+            player.command("loadfile", second.url, "append")
+
+            def wait_for(condition):
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    metrics = player.get("curl-transport-metrics")
+                    if metrics and condition(metrics):
+                        return metrics
+                    player.lib.mpv_wait_event(player.handle, .025)
+                self.fail("playlist did not advance with the prefetched stream")
+
+            before = wait_for(lambda m: len(m["streams"]) == 2 and len(second.requests) > 1)
+            self.assertEqual(player.get("playlist-pos"), 0)
+            playing = before["stream-id"]
+            prepared, = [s["stream-id"] for s in before["streams"] if s["stream-id"] != playing]
+            after = wait_for(lambda m: player.get("playlist-pos") == 1 and
+                             len(m["streams"]) == 1 and (player.get("time-pos") or 0) > 0)
+            self.assertEqual(after["streams"][0]["stream-id"], prepared)
+            self.assertEqual(after["stream-id"], prepared)
+            # An uncached jump must use the main file's demand.
+            player.command("seek", 24, "absolute+exact")
+            wait_for(lambda m: (player.get("time-pos") or 0) > 24 and m["selected-requests"] == 8)
+
+    def test_prefetched_episode_takes_the_settings_made_for_it(self):
+        # The host describes the next film after it was prepared and before it
+        # plays. Its learned count belongs to this film.
+        options = {"prefetch-playlist": "yes", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "192000", "ao-null-untimed": "no",
+                   "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "6",
+                   "curl-parallel-requests": "8", "curl-http-mode": "http1"}
+        with Origin(size=3 << 20, latency=.01) as first, \
+                Origin(size=24 << 20, latency=.02, per_lane=2 << 20) as second, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            first.payload, second.payload = first.pcm, second.pcm
+            player.configure(1, max_requests=8, delivery_bitrate=6144000)
+            player.command("loadfile", first.url)
+            player.command("loadfile", second.url, "append")
+            sample = {"requests": 7, "http-version": 11, "range-bytes": 64 << 10,
+                      "ordered-bytes-per-second": 5000000, "ttfb-ms": 20.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3,
+                      "demand-bps": 6144000, "winner": 1}
+            deadline = time.monotonic() + 12
+            described = False
+            counts = set()
+            while time.monotonic() < deadline and not (counts and (player.get("time-pos") or 0) > 2):
+                metrics = player.get("curl-transport-metrics")
+                if metrics and not described and len(metrics["streams"]) == 2 and len(second.requests) > 1:
+                    player.configure(2, max_requests=8, delivery_bitrate=6144000, explore=False,
+                                     primary_origin=second.url.rsplit("/", 1)[0], transport_samples=[sample])
+                    described = True
+                elif metrics and described and player.get("playlist-pos") == 1:
+                    counts.add(metrics["selected-requests"])
+                player.lib.mpv_wait_event(player.handle, .01)
+            self.assertTrue(described)
+            self.assertIn(7, counts)
+
+    def test_sound_alone_still_needs_the_whole_film_file(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg is required for the film")
+        with tempfile.TemporaryDirectory() as directory:
+            film = pathlib.Path(directory) / "film.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1",
+                            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=40",
+                            "-f", "lavfi", "-i", "sine=duration=40", "-c:v", "mpeg4", "-threads", "1",
+                            "-b:v", "3M", "-minrate", "3M", "-maxrate", "3M", "-bufsize", "1M", "-g", "25",
+                            "-c:a", "aac", "-b:a", "64k", str(film)], check=True, timeout=60)
+            content = film.read_bytes()
+        rate = len(content) * 8 / 40
+        # The app takes the picture away behind another one, or never had it.
+        for declared, hidden in ((0, True), (rate, False)):
+            with self.subTest(hidden=hidden), Origin(size=4, latency=.01) as origin, \
+                    contextlib.closing(Player(LIBRARY, vid="1" if hidden else "no", vo="null", **{
+                        "ao-null-untimed": "no", "demuxer-max-bytes": "2MiB",
+                        "demuxer-readahead-secs": "4"})) as player:
+                origin.payload = content
+                if declared:
+                    player.configure(1, max_requests=8, delivery_bitrate=int(declared))
+                player.command("loadfile", origin.url)
+                deadline = time.monotonic() + 25
+                while (player.get("time-pos") or 0) < 5 and time.monotonic() < deadline:
+                    player.lib.mpv_wait_event(player.handle, .05)
+                if hidden:
+                    player.check(player.lib.mpv_set_property_string(player.handle, b"vid", b"no"), "vid")
+                while (player.get("time-pos") or 0) < 15 and time.monotonic() < deadline:
+                    player.lib.mpv_wait_event(player.handle, .05)
+                self.assertGreaterEqual(player.get("time-pos") or 0, 15)
+                metrics = player.get("curl-transport-metrics")
+                self.assertGreater(metrics["playback-demand-bits-per-second"], rate / 2)
+
+    def test_the_next_file_starts_without_the_rate_of_the_last(self):
+        with Origin(size=12 << 20, latency=.01) as first, Origin(size=4 << 20, latency=.5) as second, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio", "ao-null-untimed": "no",
+                    "demuxer-rawaudio-rate": "192000", "demuxer-readahead-secs": "6",
+                    "curl-parallel-requests": "8"})) as player:
+            first.payload, second.payload = first.pcm, second.pcm
+            player.configure(1, max_requests=8, delivery_bitrate=6144000)
+            player.command("loadfile", first.url)
+            deadline = time.monotonic() + 15
+            while (player.get("time-pos") or 0) < 4 and time.monotonic() < deadline:
+                player.lib.mpv_wait_event(player.handle, .05)
+            self.assertGreater(player.get("curl-transport-metrics")["playback-demand-bits-per-second"], 5000000)
+            player.configure(2, max_requests=8, delivery_bitrate=1536000)
+            player.command("loadfile", second.url, "replace", "-1", "demuxer-rawaudio-rate=48000")
+            seen = []
+            while time.monotonic() < deadline and not (seen and (player.get("time-pos") or 0) > 1):
+                metrics = player.get("curl-transport-metrics")
+                if metrics and second.requests and player.get("path") == second.url:
+                    seen.append((metrics["playback-demand-bits-per-second"], metrics["playback-state-updates"],
+                                 metrics["playback-buffer-seconds"]))
+                player.lib.mpv_wait_event(player.handle, .01)
+            self.assertTrue(seen)
+            self.assertEqual(seen[0], (1536000, 0, 0))
+            self.assertLess(max(demand for demand, _, _ in seen), 3000000)
+
+    def test_an_episode_prepared_long_before_takes_its_settings(self):
+        # Its start was over before the film before it ended.
+        sample = {"requests": 7, "http-version": 11, "range-bytes": 64 << 10,
+                  "ordered-bytes-per-second": 5000000, "ttfb-ms": 20.0,
+                  "source": 2, "samples": 3, "demand-bps": 6144000, "winner": 1}
+        for fixed in (0, 3):
+            with self.subTest(fixed=fixed), Origin(size=7 << 20, latency=.01) as first, \
+                    Origin(size=24 << 20, latency=.02, per_lane=256 << 10) as second, \
+                    contextlib.closing(Player(LIBRARY, **{
+                        "prefetch-playlist": "yes", "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                        "ao-null-untimed": "no", "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "6",
+                        "curl-parallel-requests": "8", "curl-http-mode": "http1"})) as player:
+                first.payload, second.payload = first.pcm, second.pcm
+                player.configure(1, max_requests=8, delivery_bitrate=6144000)
+                player.command("loadfile", first.url)
+                player.command("loadfile", second.url, "append")
+                deadline = time.monotonic() + 25
+                prepared = described = None
+                counts, reasons = set(), set()
+                while time.monotonic() < deadline and not (
+                        player.get("playlist-pos") == 1 and (player.get("time-pos") or 0) > 9):
+                    if prepared is None and len(second.requests) > 1:
+                        prepared = time.monotonic()
+                    if prepared and not described and time.monotonic() - prepared > 3:
+                        self.assertEqual(player.get("playlist-pos"), 0)
+                        player.configure(2, max_requests=8, delivery_bitrate=6144000, explore=False,
+                                         fixed_requests=fixed,
+                                         primary_origin=second.url.rsplit("/", 1)[0],
+                                         transport_samples=[{**sample, "updated-at-ms": int(time.time() * 1000)}])
+                        described = True
+                    metrics = player.get("curl-transport-metrics")
+                    if player.get("playlist-pos") == 1:
+                        counts.add(metrics["selected-requests"])
+                        reasons.update(s["last-reason"] for s in metrics["streams"])
+                    player.lib.mpv_wait_event(player.handle, .02)
+                self.assertTrue(described)
+                self.assertIn(fixed or 7, counts)
+                if fixed:
+                    self.assertEqual(metrics["selected-requests"], fixed)
+                # A busy machine may need another count, but never out of curiosity.
+                self.assertNotIn(5, reasons)  # MP_CURL_REASON_EXPLORE
+
+    def test_a_learned_single_connection_does_not_wait_out_a_stall(self):
+        # The count and the waiting time come from another evening.
+        sample = {"requests": 1, "http-version": 11, "range-bytes": 256 << 10,
+                  "ordered-bytes-per-second": 5000000, "ttfb-ms": 800.0, "source": 2, "samples": 3,
+                  "demand-bps": 6144000, "winner": 1, "updated-at-ms": int(time.time() * 1000)}
+        with Origin(size=6 << 20, latency=.002, per_lane=4 << 20, pause=(100 << 10, 3)) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                    "curl-parallel-requests": "8", "curl-http-mode": "http1"})) as player:
+            origin.payload = origin.pcm
+            asked = []
+            origin.reject = lambda path, start: asked.append(time.monotonic())
+            player.configure(1, max_requests=8, delivery_bitrate=6144000,
+                             primary_origin=origin.url.rsplit("/", 1)[0], transport_samples=[sample])
+            result = player.play(origin.url, timeout=20)
+            self.assertTrue(origin.pause_started.is_set())
+            self.assertLess(asked[1] - asked[0], .8)
+            self.assertLess(max(metrics["ttfb-ms"] for _, metrics in result["samples"]), 300)
+
+    def test_full_main_cache_does_not_hide_busy_external_audio(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg is required for the local video track")
+        with Origin(size=16 << 20, latency=.005, per_lane=16 << 20) as origin, \
+                tempfile.TemporaryDirectory() as directory:
+            main = pathlib.Path(directory) / "local.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i",
+                            "testsrc=size=160x90:rate=10:duration=85", "-c:v", "mpeg4",
+                            "-threads", "1", "-g", "10", str(main)], check=True, timeout=15)
+            busy = threading.Event()
+            origin.reject = lambda path, start: (503, None) if busy.is_set() else None
+
+            def jump(player):
+                deadline = time.monotonic() + 5
+                while (player.get("time-pos") or 0) < 1:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.025)
+                busy.set()
+                player.command("seek", 50, "absolute+exact")
+
+            with contextlib.closing(Player(LIBRARY, vid="1", vo="null", **{"ao-null-untimed": "no",
+                    "demuxer-max-bytes": "3MiB", "curl-buffer-size": "512KiB",
+                    "cache": "yes", "demuxer-readahead-secs": "20"})) as player:
+                keep = []
+                tracks = encode([origin.url], keep)
+                player.check(player.lib.mpv_set_property(
+                    player.handle, b"audio-files", 6, ctypes.byref(tracks)), "audio-files")
+                with self.assertRaisesRegex(AssertionError, "reason=4, error=-21"):
+                    player.play(str(main), loaded=jump, timeout=26)
+
+    def test_retry_after_cannot_extend_the_outage_deadline(self):
+        with Origin(size=4096) as origin, contextlib.closing(Player(LIBRARY)) as player:
+            origin.reject = lambda path, start: (503, 60)
+            started = time.monotonic()
+            with self.assertRaisesRegex(AssertionError, "before file-loaded: error=-21"):
+                player.play(origin.url, timeout=20)
+            self.assertGreaterEqual(time.monotonic() - started, 4.9)
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertEqual(len(origin.tokens), 2)
+
+    def test_an_old_outage_does_not_end_the_film_later(self):
+        # The reader waits out a first outage. Long after it, a connection
+        # that gets no answer makes its range pending again.
+        options = {"curl-fixed-requests": "2", "curl-http-mode": "http1",
+                   "curl-max-request-size": "64KiB", "curl-buffer-size": "512KiB",
+                   "ao-null-untimed": "no", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=7 << 19, latency=.005, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            outage = []
+            silent = []
+
+            def reject(path, start):
+                now = time.monotonic()
+                if start >= 256 << 10 and (not outage or now - outage[0] < 3):
+                    outage.append(now)
+                    return 500, None
+                # From here on no connection is used twice, so that a new one
+                # stays silent. A used one would be replaced instead.
+                origin.single_use = bool(outage) and now - outage[0] > 14
+                if outage and now - outage[0] > 17 and not silent:
+                    silent.append(start)
+                    return 0, None
+
+            origin.reject = reject
+            result = player.play(origin.url, timeout=40)
+            self.assertEqual(len(silent), 1)
+            # It was taken for a queue, which makes its range pending.
+            self.assertEqual(result["metrics"]["selected-requests"], 1)
+
+    def test_seek_stop_and_quit_interrupt_retry_after(self):
+        for command in ("seek", "stop", "quit"):
+            with self.subTest(command=command), Origin(size=12 << 20, latency=.002,
+                    per_lane=16 << 20) as origin, contextlib.closing(Player(LIBRARY, **{
+                        "curl-fixed-requests": "1", "curl-buffer-size": "512KiB"})) as player:
+                waiting = threading.Event()
+
+                def reject(path, start):
+                    if 6 << 20 <= start < 9 << 20:
+                        waiting.set()
+                        return 503, 12
+
+                origin.reject = reject
+                player.command("loadfile", origin.url)
+                self.assertTrue(waiting.wait(6))
+                time.sleep(.1)
+                t = time.monotonic()
+                if command == "quit":
+                    player.close()
+                else:
+                    if command == "seek":
+                        player.command("seek", 55, "absolute+exact")
+                    else:
+                        player.command("stop")
+                    while time.monotonic() - t < 2:
+                        if player.lib.mpv_wait_event(player.handle, .02).contents.id == 7:
+                            break
+                    else:
+                        self.fail("playback did not finish")
+                    if command == "seek":
+                        self.assertTrue(any(start >= 9 << 20 for start, _ in origin.requests))
+                self.assertLess(time.monotonic() - t, 2)
+
+    def test_a_refused_second_copy_does_not_delay_another_range(self):
+        # The second copy of a slow range is refused for ten seconds, while
+        # another range waits a quarter of a second after a failure.
+        with Origin(size=16 << 20, latency=.005, per_lane=16 << 20, etag='"v1"',
+                    fault="trickle", fault_after=6 << 20) as origin:
+            racing = []
+            failed = []
+            again = []
+
+            def reject(path, start):
+                slow = origin.fault_range
+                if not slow:
+                    return
+                if slow[0] <= start < slow[1] and not racing:
+                    racing.append(start)
+                    origin.admission.wait_for(lambda: failed, timeout=3)
+                    # Let the client read the failure first.
+                    origin.admission.wait_for(lambda: again, timeout=.1)
+                    return 429, 10
+                if start >= slow[1] and racing and not failed:
+                    failed.append((start, time.monotonic()))
+                    origin.admission.notify_all()
+                    return 500, None
+                if failed and start == failed[0][0]:
+                    again.append(time.monotonic())
+
+            origin.reject = reject
+            options = {"ao-null-untimed": "yes", "curl-max-request-size": "256KiB"}
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.configure(1, max_requests=4, delivery_bitrate=1536000.)
+                player.play(origin.url, timeout=20)
+            self.assertTrue(racing)
+            self.assertTrue(failed)
+            self.assertTrue(again)
+            # One connection is left, and the slow range needs it for 3 s.
+            self.assertLess(again[0] - failed[0][1], 6)
+
+    def test_slow_front_with_an_idle_connection_below_the_server_limit(self):
+        # A third socket is refused. Once the other admitted socket has
+        # finished later ranges, it can take the missing suffix as well.
+        for where in ("start", "middle", "jump", "uniform"):
+            jump = where == "jump"
+            uniform = where == "uniform"
+            options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                       "curl-max-request-size": "512KiB"}
+            target = 12 * 768000 if jump else 0
+            after = 5 << 20 if where == "middle" else target + (256 << 10)
+            with self.subTest(where=where), \
+                    Origin(size=after + (2 << 20), latency=.015, etag='"film"',
+                           per_lane=100000 if uniform else 5 << 20, nagle=False,
+                           fault="slow-peer", fault_after=after, connection_limit=2) as origin, \
+                    contextlib.closing(Player(LIBRARY, **options)) as player:
+                origin.payload = origin.pcm
+                player.configure(1, max_requests=3, fixed_requests=3, http_mode=2,
+                                 delivery_bitrate=6144000)
+
+                def loaded(current):
+                    if jump:
+                        self.assertTrue(origin.limited.wait(5))
+                        deadline = time.monotonic() + 5
+                        while current.get("curl-transport-metrics")["selected-requests"] != 2:
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(.02)
+                        current.command("seek", 12, "absolute+exact")
+
+                result = player.play(origin.url, timeout=45, loaded=loaded)
+                self.assertTrue(origin.limited.is_set())
+                self.assertIsNotNone(origin.fault_range)
+                start, end = origin.fault_range
+                copies = [(n, a, b) for n, (a, b) in enumerate(origin.requests) if start < a < end]
+                metrics = result["metrics"]
+                if uniform:
+                    self.assertLessEqual(metrics["competing-requests"], 1)
+                    continue
+                self.assertEqual(len(copies), 1, (origin.fault_range, copies, metrics["competing-requests"]))
+                n, a, b = copies[0]
+                self.assertEqual(b, end)
+                self.assertNotIn(origin.peers[n], origin.slow_peers)
+                self.assertEqual(origin.if_ranges[n], '"film"')
+                self.assertIn(origin.peers[n], origin.peers[:n])
+                self.assertEqual(metrics["competing-requests"], 1)
+                # Both bodies count as traffic. Only new bytes reach the ring.
+                self.assertLessEqual(metrics["received-bytes"] - metrics["copy-in-bytes"], b - a)
+
+    def test_a_slow_spare_rules_out_a_second_copy(self):
+        # The last three ranges use the three admitted connections. Finish
+        # the short tail at 100 kB/s, then the middle at full speed. curl
+        # could give the missing suffix to either now idle connection.
+        piece = 256 << 10
+        size = (4 << 20) + (32 << 10)
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "curl-max-request-size": "256KiB"}
+        with Origin(size=size, latency=.015, etag='"film"', per_lane=5 << 20,
+                    nagle=False, connection_limit=3) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            last = set()
+            order = []
+
+            def arrange(handler, start, end):
+                if start < size - 3 * piece:
+                    return
+                with origin.admission:
+                    last.add(start)
+                    origin.admission.notify_all()
+                    if len(last) > 3 or not origin.admission.wait_for(lambda: len(last) == 3, 3):
+                        return
+                    if start == min(last) or end == size:
+                        origin.slow_peers.add(handler.client_address)
+                    if end < size:
+                        active = 1 if start == min(last) else 2
+                        origin.admission.wait_for(lambda: origin.active <= active, 3)
+                    order.append(start)
+
+            origin.range_response = arrange
+            player.configure(1, max_requests=4, fixed_requests=4, http_mode=2, delivery_bitrate=12288000)
+            result = player.play(origin.url, timeout=20)
+            self.assertTrue(origin.limited.is_set())
+            self.assertEqual(len(origin.slow_peers), 2)
+            self.assertEqual(len(order), 3, origin.requests[-5:])
+            self.assertEqual(order, sorted(order, reverse=True))
+            self.assertEqual(result["metrics"]["competing-requests"], 0, origin.requests[-5:])
+
+    def test_an_idle_connection_finishing_during_a_trial(self):
+        # Hold the reply behind the slow piece until an adaptive trial
+        # starts. Its rate belongs to the connection, not to the new phase.
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "curl-max-request-size": "384KiB", "cache-pause": "no",
+                   "initial_requests": 3, "curl-parallel-requests": 3, "delivery_bitrate": 48000000}
+        with Origin(size=12 << 20, latency=.015, etag='"film"', per_lane=1536 << 10,
+                    nagle=False, fault="slow-peer", fault_after=6 << 20, connection_limit=2) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            trial = threading.Event()
+            waiting = threading.Event()
+
+            def hold(start):
+                if origin.fault_range and start >= origin.fault_range[1] and not waiting.is_set():
+                    waiting.set()
+                    trial.wait(4)
+
+            def observe(metrics):
+                if waiting.is_set() and any(s["state"] == 1 for s in metrics["streams"]):
+                    trial.set()
+
+            origin.before_body = hold
+            result = player.play(origin.url, timeout=30, until=observe)
+            self.assertTrue(origin.limited.is_set())
+            self.assertTrue(trial.is_set())
+            start, end = origin.fault_range
+            self.assertEqual(sum(start < a < b == end for a, b in origin.requests), 1)
+            self.assertEqual(result["metrics"]["competing-requests"], 1)
+
+    def test_a_trickling_head_resumes_only_its_validated_suffix(self):
+        # An occasional block resets an inactivity timeout. Playback needs
+        # the rest of this range while later requests are already complete.
+        for refuse, after in (None, None), (429, None), (503, None), (429, 10):
+            with self.subTest(refuse=refuse, after=after), tempfile.TemporaryDirectory() as directory, \
+                    Origin(size=(16 if refuse else 4) << 20, latency=.005, per_lane=16 << 20, etag='"v1"',
+                           fault="trickle", fault_after=6 << 20 if refuse else 1,
+                           fault_start=None if refuse else 256 << 10) as origin:
+                attempts = []
+
+                def reject(path, start):
+                    # A WAV rewind near the start can ask for the same range again.
+                    # Further on any second request is the other way, whether the
+                    # first has brought a whole block by then or nothing at all.
+                    resumed = 0 if refuse else 16384
+                    if origin.fault_range and origin.fault_range[0] + resumed <= start < origin.fault_range[1]:
+                        attempts.append(len(origin.requests))
+                        if refuse:
+                            return refuse, after
+
+                origin.reject = reject
+                output = pathlib.Path(directory) / "actual.pcm"
+                options = {"ao": "pcm", "ao-pcm-file": output, "ao-pcm-waveheader": "no",
+                           "audio-format": "s16", "curl-max-request-size": "256KiB"}
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    player.configure(1, max_requests=4, delivery_bitrate=1536000.)
+                    result = player.play(origin.url, timeout=12)
+                self.assertTrue(output.read_bytes() == origin.pcm)
+                self.assertEqual(len(attempts), 1)
+                if after:
+                    self.assertLess(result["seconds"], after - 1)
+                if not refuse:
+                    self.assertEqual(result["metrics"]["retry-attempts"], 0)
+                    self.assertEqual(result["metrics"]["competing-requests"], 1)
+                first, end = origin.fault_range
+                self.assertGreater(result["metrics"]["peak-reorder-bytes"], 0)
+                if refuse:
+                    # The WAV probe rewind clears backoff. Refuse well past
+                    # it and require new requests after the survivor finishes.
+                    self.assertGreaterEqual(first, 6 << 20)
+                    self.assertGreater(len(origin.requests), attempts[0])
+                else:
+                    # At most one batch should collect behind the slow probe.
+                    ahead = sum(b - a for a, b in origin.requests[:attempts[0]] if a >= end)
+                    self.assertLessEqual(ahead, 4 * (256 << 10))
+                    self.assertEqual(origin.requests[attempts[0]][1], end)
+                    self.assertEqual(origin.if_ranges[attempts[0]], '"v1"')
 
     def test_published_prefix_is_read_before_its_range_completes(self):
         # The first parallel range goes quiet halfway while later ranges are
@@ -783,6 +2619,7 @@ class CurlTransport(unittest.TestCase):
             self.assertGreaterEqual(len(gaps), 2)
             self.assertGreater(gaps[-1]["oldest-gap-seconds"], gaps[0]["oldest-gap-seconds"])
             self.assertGreater(gaps[-1]["reorder-wait-seconds"], gaps[0]["reorder-wait-seconds"])
+            known = set()
             for sample in gaps:
                 self.assertGreaterEqual(
                     sample["retained-bytes"], sample["readable-bytes"] + sample["reorder-bytes"],
@@ -793,7 +2630,13 @@ class CurlTransport(unittest.TestCase):
                                      sample["active-requests"])
                 for row in sample["connections"]:
                     self.assertGreater(row["connection-id"], 0)
-                    self.assertEqual(row["http-version"], 11)
+                    # A new socket can be sampled before its first reply.
+                    if row["http-version-available"]:
+                        self.assertEqual(row["http-version"], 11)
+                        known.add(row["connection-id"])
+                    else:
+                        self.assertNotIn(row["connection-id"], known)
+                        self.assertEqual(row["idle-reason"], 1)  # MP_CURL_AWAITING_HEADERS
                     if SOCKET_PROBES:
                         self.assertGreater(row["socket-generation"], 0)
                         self.assertEqual(row["transport"], 1)
@@ -803,6 +2646,31 @@ class CurlTransport(unittest.TestCase):
             connections = [sample["physical-connections"] for _, sample in result["samples"]]
             self.assertGreaterEqual(max(connections), 2)
             self.assertLessEqual(max(connections), 4)
+
+    def test_a_connection_keeps_its_protocol_between_requests(self):
+        # Read without a break, so that some readings come after a request is
+        # queued and before curl has given it a connection.
+        with Origin(size=8 << 20, latency=.01, per_lane=8 << 20, etag='"v1"') as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4"})) as player:
+            known, forgotten, ended = set(), set(), threading.Event()
+
+            def read():
+                while not ended.is_set():
+                    for row in (player.get("curl-transport-metrics") or {}).get("connections", ()):
+                        if row["http-version"]:
+                            known.add(row["connection-id"])
+                        elif row["connection-id"] in known:
+                            forgotten.add(row["connection-id"])
+
+            reader = threading.Thread(target=read)
+            reader.start()
+            try:
+                player.play(origin.url, timeout=20)
+            finally:
+                ended.set()
+                reader.join()
+            self.assertTrue(known)
+            self.assertFalse(forgotten)
 
     def test_no_validator_withholds_incomplete_range(self):
         # An exact 206 alone cannot authorize exposing a retriable prefix.
@@ -964,6 +2832,183 @@ class CurlTransport(unittest.TestCase):
                 self.assertEqual(metrics["selected-requests"], 1)
                 self.assertEqual(output.read_bytes(), origin.pcm)
 
+    def assert_stream_bytes(self, url, expected, **options):
+        # Written out before any demuxer could pad, skip or seek.
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / "stream"
+            player = Player(LIBRARY, **{"stream-dump": output, **options})
+            player.command("loadfile", url)
+            deadline = time.monotonic() + 15
+            while (event := player.lib.mpv_wait_event(player.handle, .1).contents).id != 7:
+                # A player stuck in a dump cannot be closed either.
+                self.assertLess(time.monotonic(), deadline, "the stream does not end")
+            error = ctypes.cast(event.data, ctypes.POINTER(EndFile)).contents.error
+            player.close()
+            self.assertEqual(error, 0)
+            actual = output.read_bytes()
+            self.assertEqual(len(actual), len(expected))
+            self.assertTrue(actual == expected)
+
+    def test_a_compressed_range_does_not_end_the_file(self):
+        # An object store serves ranges of the file as it was uploaded.
+        # Subtitles grow when unpacked, other files are long when packed.
+        for name, data in (("unpacked", b"0:00:01.00 a line of subtitles\n" * 20000),
+                           ("packed", random.Random(0).randbytes(1 << 20))):
+            with self.subTest(long=name), Origin() as origin:
+                origin.payload = gzip.compress(data)
+
+                def packed(handler, start, end):
+                    ranged = "Range" in handler.headers
+                    handler.send_response(206 if ranged else 200)
+                    if ranged:
+                        handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                    handler.send_header("Content-Encoding", "gzip")
+                    handler.send_header("Content-Length", str(end - start))
+                    handler.end_headers()
+                    handler.wfile.write(origin.payload[start:end])
+                    return True
+
+                origin.range_response = packed
+                self.assert_stream_bytes(origin.url, data)
+
+    @staticmethod
+    def send_part(handler, payload, start, end, length):
+        # The header promises start to end, the body has only this length.
+        handler.send_response(206)
+        handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(payload)}")
+        handler.send_header("Content-Length", str(length))
+        handler.end_headers()
+        handler.wfile.write(payload[start:start + length])
+        return True
+
+    def test_a_link_expires_for_two_requests_at_once(self):
+        # The first reply leaves a gap before the queue. The request for it
+        # and a later range are refused together, the earlier request first.
+        gap, late = 100000, 1 << 20
+        with Origin(size=4096) as entry, Origin(size=2 << 20, per_lane=0) as media:
+            entry.redirects["/fixture.wav"] = media.url + "?old"
+            waiting, both = {}, threading.Condition()
+
+            def expire(handler, start, end):
+                if handler.path.endswith("?new") or gap < start < late:
+                    return False
+                if not start:
+                    return self.send_part(handler, media.payload, start, end, gap)
+                with both:
+                    waiting[start] = handler.connection
+                    if len(waiting) == 2:
+                        entry.redirects["/fixture.wav"] = media.url + "?new"
+                        for offset in sorted(waiting):
+                            waiting[offset].sendall(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n")
+                        both.notify_all()
+                    else:
+                        both.wait_for(lambda: len(waiting) == 2, 5)
+                return True
+
+            media.range_response = expire
+            self.assert_stream_bytes(entry.url, media.payload, **{
+                "curl-fixed-requests": "2", "referrer": entry.url})
+            self.assertEqual(len(waiting), 2)
+
+    def test_an_expired_link_costs_no_requests(self):
+        # The rest of the opening and the ranges are refused together. curl
+        # reports them in the order they were started. The ranges are either
+        # the first ones, or the next ones, started after the rest. Of those
+        # the last one gets no answer, or a 509 that allows no retry.
+        gap = 100000
+        for first in ("ranges", "opening"):
+            for status in (403, 509):
+                with self.subTest(first=first, status=status), Origin(size=4096) as entry, \
+                        Origin(size=8 << 20, per_lane=0) as media:
+                    media.payload = media.pcm
+                    entry.redirects["/fixture.wav"] = media.url + "?old"
+                    served, waiting, refused, change = set(), {}, [], threading.Condition()
+
+                    def expire(handler, start, end):
+                        if handler.path.endswith("?new"):
+                            return False
+                        if not start:
+                            return self.send_part(handler, media.payload, start, end, gap)
+                        with change:
+                            if first == "opening" and start != gap and len(served) < 4:
+                                served.add(start)
+                                change.wait_for(lambda: gap in waiting, 5)
+                                return False
+                            waiting[start] = handler.connection
+                            change.notify_all()
+                            if start != gap:
+                                change.wait_for(lambda: not waiting, 5)
+                                return True
+                            # Without the opening there are three or four.
+                            change.wait_for(lambda: len(waiting) == 5, .5)
+                            refused.append(len(waiting))
+                            entry.redirects["/fixture.wav"] = media.url + "?new"
+                            order = sorted(waiting, key=lambda n: (n == gap) == (first == "ranges"))
+                            for offset in order[:-1] if (first, status) == ("opening", 403) else order:
+                                if offset == gap and first == "ranges":
+                                    time.sleep(.05)
+                                waiting[offset].sendall(b"HTTP/1.1 %d Refused\r\nContent-Length: 0\r\n\r\n"
+                                                        % (403 if offset == gap else status))
+                            waiting.clear()
+                            change.notify_all()
+                        return True
+
+                    media.range_response = expire
+                    with contextlib.closing(Player(LIBRARY, **{
+                            "curl-fixed-requests": "4",
+                            "curl-max-retries": "0" if first == "opening" else "1",
+                            "http-header-fields": "X-Fixture-Token: secret",
+                            "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+                        result = player.play(entry.url, timeout=15)
+                    self.assertGreaterEqual(refused[0], 4)
+                    self.assertEqual(len(entry.tokens), 2)
+                    self.assertEqual(result["metrics"]["selected-requests"], 4)
+                    self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
+
+    def test_a_long_first_reply_leaves_no_gap_before_the_queue(self):
+        # The server sends twice the range asked for and loses the connection.
+        # The queue starts after all of it, further than the next request goes.
+        with Origin(size=2 << 20, per_lane=0) as origin:
+            def twice(handler, start, end):
+                if start:
+                    return False
+                handler.send_response(206)
+                handler.send_header("Content-Range", f"bytes 0-{2 * end - 1}/{len(origin.payload)}")
+                handler.send_header("Content-Length", str(2 * end))
+                handler.end_headers()
+                handler.wfile.write(origin.payload[:100000])
+                handler.close_connection = True
+                return True
+
+            origin.range_response = twice
+            self.assert_stream_bytes(origin.url, origin.payload, **{"curl-fixed-requests": "2"})
+
+    def test_an_empty_range_is_asked_for_again(self):
+        for name, empty in (("opening", 0), ("rest of the opening", 100000)):
+            with self.subTest(request=name), Origin(size=1 << 20, per_lane=0) as origin:
+                replies = []
+
+                def part(handler, start, end):
+                    if start == empty and start not in replies:
+                        replies.append(start)
+                        return self.send_part(handler, origin.payload, start, end, 0)
+                    if not start and empty:
+                        return self.send_part(handler, origin.payload, start, end, empty)
+                    return False
+
+                origin.range_response = part
+                self.assert_stream_bytes(origin.url, origin.payload, **{"curl-fixed-requests": "2"})
+                self.assertEqual(replies, [empty])
+
+    def test_an_empty_hls_byte_range_is_skipped(self):
+        with Origin(size=4096) as origin, contextlib.closing(Player(LIBRARY)) as player:
+            origin.playlists["/list.m3u8"] = (b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
+                b"#EXTINF:1,\n#EXT-X-BYTERANGE:0@100\nempty.aac\n"
+                b"#EXTINF:1,\npart.aac\n#EXT-X-ENDLIST\n")
+            # One second of silent AAC-LC in ADTS frames.
+            origin.payload = bytes.fromhex("fff14c8001bffc211004608c1c") * 47
+            player.play(origin.url.replace("/fixture.wav", "/list.m3u8"), timeout=8)
+
     def test_range_reply_longer_than_its_range_is_rejected(self):
         # A chunked 206 has no Content-Length to stop it. Bytes past the end
         # of the range belong to later offsets and must never be played here.
@@ -1031,72 +3076,44 @@ class CurlTransport(unittest.TestCase):
                 player.close()
             before, after = observed["paused"]
             self.assertTrue(after["playback-user-paused"])
-            self.assertGreaterEqual(
-                after["playback-state-updates"] - before["playback-state-updates"], 4,
-            )
+            self.assertTrue(before["playback-user-paused"])
+            self.assertEqual(after["playback-state-updates"], before["playback-state-updates"])
             playing = [metrics for at, metrics in result["samples"]
                        if result["started"] + at >= observed["resumed-at"] + 2]
             self.assertTrue(playing)
             self.assertFalse(playing[-1]["playback-user-paused"])
+            # Even a full cache must report consumption every quarter second.
+            self.assertGreaterEqual(
+                playing[0]["playback-state-updates"] - after["playback-state-updates"], 7,
+            )
             demand = playing[-1]["playback-demand-bits-per-second"]
             self.assertGreater(demand, 1536000 * 0.75)
             self.assertLess(demand, 1536000 * 1.25)
 
     @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
-    def test_fixed_receive_windows_are_applied_before_connect_and_clamps_are_reported(self):
-        # This owns the real socket contract, including Linux's doubled
-        # accounting. User-space curl buffer settings cannot make it pass.
-        for mode in ("os-auto", "measured", "fixed"):
-            with (
-                self.subTest(mode=mode),
-                Origin(size=4 << 20, latency=0.04) as origin,
-                tempfile.TemporaryDirectory() as directory,
-            ):
-                output = pathlib.Path(directory) / "receive-window.pcm"
-                player = Player(LIBRARY, **{"curl-fixed-requests": "4",
-                    "curl-receive-mode": mode, "curl-receive-bytes": "4MiB",
-                    "ao": "pcm", "ao-pcm-file": output,
-                    "ao-pcm-waveheader": "no", "audio-format": "s16"})
-                try:
-                    receive_mode = 2 if mode == "fixed" else 1 if mode == "measured" else 0
-                    player.configure(1, max_requests=4, fixed_requests=4,
-                        receive_mode=receive_mode, receive_bytes=4 << 20)
-                    player.check(player.transport_control({"format": 2, "op": 1,
-                        "playback-epoch": 1, "joint-extra-grant-bytes": 64 << 20,
-                        "background-network": False}), "grant")
-                    result = player.play(origin.url)
-                finally:
-                    player.close()
-                connections = [row for _, metrics in result["samples"]
-                    for row in metrics["connections"] if row["socket-generation"]]
-                self.assertTrue(connections)
-                for row in connections:
-                    requested = row["receive-requested-bytes"]
-                    self.assertEqual(requested, 4 << 20 if mode == "fixed" else 0)
-                    effective = row["receive-effective-bytes"]
-                    self.assertGreater(effective, 0)
-                    if mode == "fixed":
-                        accounted = (
-                            effective // 2 if sys.platform.startswith("linux") else effective
-                        )
-                        self.assertEqual(row["receive-status"], 1 if accounted >= requested else 2)
-                    else:
-                        self.assertEqual(row["receive-status"], 0)
-                self.assertEqual(output.read_bytes(), origin.pcm)
+    def test_tcp_leaves_receive_buffers_to_the_kernel(self):
+        with Origin(size=4 << 20) as origin, contextlib.closing(Player(LIBRARY)) as player:
+            result = player.play(origin.url)
+            connections = [row for _, metrics in result["samples"]
+                           for row in metrics["connections"] if row["socket-generation"]]
+            self.assertTrue(connections)
+            for row in connections:
+                self.assertEqual(row["receive-requested-bytes"], 0)
+                self.assertGreater(row["receive-effective-bytes"], 0)
+                self.assertEqual(row["receive-status"], 0)
 
     def test_transport_restrictions_are_validated_atomically(self):
         player = Player(LIBRARY)
         try:
             player.configure(1, max_requests=3, fixed_requests=2,
-                explore=False, http_mode=2, receive_mode=2, receive_bytes=4 << 20,
+                explore=False, http_mode=2,
                 primary_origin="https://example.invalid:443", transport_samples=[])
             invalid_controls: tuple[dict[str, object], ...] = (
                 {"max-requests": 0},
                 {"max-requests": 17},
                 {"max-requests": 2, "fixed-requests": 3},
-                {"receive-mode": 3},
-                {"receive-bytes": 1024},
-                {"receive-bytes": 17 << 20},
+                {"receive-mode": 2},
+                {"receive-bytes": 4 << 20},
                 {"http-mode": 4},
                 {"explore": 1},
                 {"primary-origin": "https://example.invalid/media"},
@@ -1104,14 +3121,15 @@ class CurlTransport(unittest.TestCase):
                 {"transport-samples": [{}]},
                 {"transport-samples": [0]},
                 {"joint-extra-grant-bytes": 1},
+                {"delivery-size-bytes": 1 << 60, "delivery-duration-seconds": 1e-300},
+                {"direct-file": True, "source-size-bytes": 1 << 60, "source-duration-seconds": 1e-300},
             )
             for bad in invalid_controls:
                 with self.subTest(fields=tuple(bad)):
                     self.assertLess(player.transport_control(
                         {"format": 2, "op": 0, "playback-epoch": 2, **bad}), 0)
                     self.assertEqual(player.get("curl-transport-metrics")["playback-epoch"], 1)
-            sample = {"requests": 2, "http-version": 20, "receive-profile": 0,
-                      "receive-bytes": 0, "range-bytes": 524288,
+            sample = {"requests": 2, "http-version": 20, "range-bytes": 524288,
                       "ordered-bytes-per-second": 8000000, "ttfb-ms": 70.0,
                       "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3}
             player.configure(2, transport_samples=[sample])
@@ -1120,6 +3138,933 @@ class CurlTransport(unittest.TestCase):
                 "playback-epoch": 2, "joint-extra-grant-bytes": 129 << 20}), 0)
         finally:
             player.close()
+
+    LINK_NUMBERS = {"bytes", "unread", "segments", "mss", "window", "window-cap", "adv-mss",
+                    "rcvbuf", "delay-us", "base-delay-us", "out-of-order", "idle-ms"}
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads Linux's TCP state")
+    def test_link_readings_follow_a_connection(self):
+        # Ten readings a second for as long as data is on its way, kept long
+        # enough that a host asking once a second misses none.
+        with Origin(size=3 << 20, latency=.4, per_lane=512 << 10) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-parallel-requests": "1",
+                                                      "curl-max-request-size": "8MiB"})) as player:
+            seen = {}
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                player.lib.mpv_wait_event(player.handle, 1)
+                for link in (player.get("curl-link-readings") or {}).get("connections", []):
+                    seen.setdefault(link["socket-generation"], {}).update(
+                        {row["t-us"]: row for row in link["readings"]})
+            rows = [row for _, row in sorted(max(seen.values(), key=len).items())]
+        self.assertGreater(len(rows), 25)
+        steps = [b["t-us"] - a["t-us"] for a, b in zip(rows, rows[1:])]
+        self.assertAlmostEqual(statistics.mean(steps), 100_000, delta=15_000)
+        # Requests may follow one another every 100 ms. At an even pace every
+        # reading would catch them at the same point.
+        self.assertGreater(sum(abs(step - 100_000) > 10_000 for step in steps), len(steps) / 3)
+        self.assertLess(max(steps), 300_000)
+        moving = [(b["t-us"] - a["t-us"], b["bytes"] - a["bytes"]) for a, b in zip(rows, rows[1:])
+                  if a["idle-reason"] == b["idle-reason"] == "reading" and a.get("bytes")]
+        self.assertGreater(len(moving), 8)
+        for field in ("bytes", "segments", "out-of-order"):
+            values = [row[field] for row in rows if field in row]
+            self.assertEqual(values, sorted(values), field)
+        rate = sum(size for _, size in moving) / sum(step for step, _ in moving) * 1e6
+        self.assertAlmostEqual(rate / (512 << 10), 1, delta=.2)
+        self.assertIn("waiting-for-headers", [row["idle-reason"] for row in rows[:6]])
+        for row in rows:
+            self.assertLessEqual(row.keys() - {"t-us", "idle-reason"}, self.LINK_NUMBERS)
+        # Only what cannot be zero: these are absent until the kernel knows.
+        for field in ("mss", "window-cap", "adv-mss", "rcvbuf", "delay-us", "base-delay-us"):
+            self.assertTrue(all(row[field] > 0 for row in rows if field in row), field)
+        self.assertLess(rows[-1]["base-delay-us"], 20_000)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads Linux's TCP state")
+    def test_link_readings_name_a_full_cache(self):
+        with Origin(size=8 << 20, latency=0, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"ao-null-untimed": "no",
+                                                      "curl-buffer-size": "1MiB",
+                                                      "curl-parallel-requests": "1"})) as player:
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                player.lib.mpv_wait_event(player.handle, .1)
+            # One reading may fall into a refill.
+            reasons = [row["idle-reason"] for row in player.readings()["readings"][-5:]]
+            self.assertEqual(statistics.mode(reasons), "paused-cache-full")
+            player.command("stop")
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                player.lib.mpv_wait_event(player.handle, .1)
+            last = player.readings()["readings"][-1]["idle-reason"]
+            self.assertIn(last, ("closed", "between-requests"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads Linux's TCP state")
+    def test_link_trace_sees_each_arrival(self):
+        # 16 KiB every 8 ms.
+        with Origin(size=48 << 20, latency=0, per_lane=2 << 20, nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **ALWAYS_HUNGRY)) as player:
+            player.command("loadfile", origin.url)
+            connection = player.wait_for_connection()
+            for attempt in range(5):
+                start = time.monotonic()
+                player.command_async(1, "curl-link-trace", connection)
+                error, trace = player.reply(1)
+                self.assertEqual(error, 0)
+                # The limit runs from the start of the first trace. Check it
+                # only when both calls fit inside the same second.
+                player.command_async(2, "curl-link-trace", connection)
+                again, _ = player.reply(2)
+                if time.monotonic() - start < 1:
+                    self.assertLess(again, 0)
+                    if trace["looks"] > 100 or attempt == 4:
+                        break
+                time.sleep(1.1)  # a busy machine let it look too rarely
+            else:
+                self.fail("could not issue two trace requests within a second")
+            offsets, segments = trace["arrivals"][::2], trace["arrivals"][1::2]
+            self.assertEqual((offsets[0], segments[0]), (0, 0))
+            self.assertEqual(offsets, sorted(offsets))
+            self.assertEqual(segments, sorted(set(segments)))
+            self.assertAlmostEqual(trace["duration-us"], 50_000, delta=10_000)
+            self.assertGreater(trace["looks"], 2 * len(offsets))  # it does not wait for data
+            self.assertGreaterEqual(len(offsets), 4)
+            self.assertAlmostEqual(statistics.median(
+                b - a for a, b in zip(offsets, offsets[1:]) if b - a > 1000), 7800, delta=2500)
+            player.command_async(3, "curl-link-trace", 1 << 40)
+            self.assertLess(player.reply(3)[0], 0)
+            time.sleep(1)
+            player.command_async(4, "curl-link-trace", connection)
+            self.assertEqual(player.reply(4)[0], 0)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux drops a SYN to a full listener")
+    def test_link_probe_times_a_connect_or_says_it_never_returned(self):
+        with Origin(size=48 << 20, latency=0, per_lane=2 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **ALWAYS_HUNGRY)) as player:
+            player.command("loadfile", origin.url)
+            connection = player.wait_for_connection()
+            probe = player.probe(connection, within=5)
+            self.assertIsNotNone(probe)
+            self.assertGreater(probe["delay-us"], 0)
+            self.assertLess(probe["delay-us"], 100_000)
+            # Nobody accepts, and the queue is full.
+            origin.server.shutdown()
+            origin.server.socket.listen(0)
+            address = origin.server.server_address
+            waiting = []
+            try:
+                for _ in range(4):
+                    client = socket.socket()
+                    client.setblocking(False)
+                    waiting.append(client)
+                    client.connect_ex(address)
+                probe = player.probe(connection, within=5)
+                self.assertIsNotNone(probe)
+                self.assertNotIn("delay-us", probe)
+                # Such a server is left alone for ten seconds.
+                self.assertIsNone(player.probe(connection, within=1))
+            finally:
+                for client in waiting:
+                    client.close()
+
+    @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
+    def test_link_probe_keeps_to_its_budget(self):
+        # Each probe is one more connection to somebody's server.
+        with Origin(size=96 << 20, latency=0, per_lane=2 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **ALWAYS_HUNGRY)) as player:
+            player.command("loadfile", origin.url)
+            connection = player.wait_for_connection()
+            self.assertIsNotNone(player.probe(connection, within=5))
+            time.sleep(.8)
+            player.command("set", "pause", "yes")
+            self.assertIsNone(player.probe(connection, within=1), "nobody needs to know while paused")
+            player.command("set", "pause", "no")
+            sent = [time.monotonic()]
+            for _ in range(14):
+                self.assertIsNotNone(player.probe(connection, within=5))
+                sent.append(time.monotonic())
+            self.assertGreater(sent[-1] - sent[1], 12 * .7, "never one upon the other")
+            before = player.readings()["readings"][-1]["bytes"]
+            self.assertIsNone(player.probe(connection, within=1), "fifteen a minute")
+            self.assertGreater(player.readings()["readings"][-1]["bytes"], before, "though data still came")
+            # Another quality or the next film is another player. The server is the same.
+            with contextlib.closing(Player(LIBRARY, **ALWAYS_HUNGRY)) as other:
+                other.command("loadfile", origin.url)
+                self.assertIsNone(other.probe(other.wait_for_connection(), within=1), "whoever asks")
+
+    @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
+    def test_link_probe_remembers_who_refused(self):
+        with Origin(size=96 << 20, latency=0, per_lane=2 << 20) as origin, \
+                Origin(size=96 << 20, latency=0, per_lane=2 << 20) as other, \
+                contextlib.closing(Player(LIBRARY, **ALWAYS_HUNGRY)) as player:
+            player.command("loadfile", origin.url)
+            film = player.wait_for_connection()
+            player.command("audio-add", other.url, "auto")
+            beside = player.wait_for_connection()
+            self.assertNotEqual(film, beside)
+            origin.server.shutdown()
+            origin.server.socket.close()
+            self.assertNotIn("delay-us", player.probe(film, within=5))
+            player.probe(beside, within=.2)
+            self.assertIsNone(player.probe(film, within=1), "asking for another server changes nothing here")
+
+    @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
+    def test_link_probe_keeps_off_a_full_cache(self):
+        with Origin(size=96 << 20, latency=0, per_lane=2 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **ALWAYS_HUNGRY)) as player:
+            player.command("loadfile", origin.url)
+            film = player.wait_for_connection()
+            self.assertIsNotNone(player.probe(film, within=5))
+            # Nobody plays this one, so its buffer fills while the film goes on.
+            player.command("audio-add", origin.url, "auto")
+            deadline = time.monotonic() + 30
+            while True:
+                last = {c["socket-generation"]: c["readings"][-1]["idle-reason"]
+                        for c in player.get("curl-link-readings")["connections"]}
+                if "paused-cache-full" in last.values() and last.get(film) == "reading":
+                    break
+                self.assertLess(time.monotonic(), deadline, last)
+                time.sleep(.1)
+            self.assertIsNone(player.probe(film, within=1), "there is no room for more")
+
+    @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
+    def test_link_probe_needs_data_on_the_way(self):
+        with Origin(size=8 << 20, latency=0, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"ao-null-untimed": "no",
+                                                      "curl-buffer-size": "1MiB",
+                                                      "curl-parallel-requests": "1"})) as player:
+            player.command("loadfile", origin.url)
+            connection = player.wait_for_connection()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                player.lib.mpv_wait_event(player.handle, .05)
+                if player.readings()["readings"][-1]["idle-reason"] == "paused-cache-full":
+                    break
+            refused = 0
+            for _ in range(5):
+                player.command_async(1, "curl-link-probe", connection)
+                refused += player.reply(1)[0] < 0
+                time.sleep(.75)
+            self.assertGreaterEqual(refused, 4, "a full cache needs no probe, a refill may allow one")
+            player.command("stop")
+            player.command_async(2, "curl-link-probe", connection)
+            self.assertLess(player.reply(2)[0], 0)
+
+    @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
+    def test_link_paths_tell_servers_apart(self):
+        with Origin(size=8 << 20, latency=0, per_lane=1 << 20) as origin, \
+                Origin(size=8 << 20, latency=0, per_lane=1 << 20) as other, \
+                contextlib.closing(Player(LIBRARY, **{"curl-parallel-requests": "3",
+                                                      "curl-max-request-size": "256KiB"})) as player:
+            player.command("loadfile", origin.url)
+            film = player.wait_for_connection()
+            time.sleep(1)
+            before = {link["socket-generation"]: link.get("path")
+                      for link in player.get("curl-link-readings")["connections"]}
+            self.assertGreater(len(before), 1)
+            self.assertEqual({path for path in before.values() if path}, {before[film]})
+            if sys.platform != "win32":  # counts no segments
+                player.command_async(1, "curl-link-trace", film)
+                self.assertEqual(player.reply(1)[1]["path"], before[film])
+            self.assertEqual(player.probe(film, within=5)["path"], before[film])
+            player.command_async(2, "audio-add", other.url)
+            player.reply(2)
+            time.sleep(1)
+            paths = {link["path"] for link in player.get("curl-link-readings")["connections"]
+                     if link["socket-generation"] not in before and "path" in link}
+            self.assertTrue(paths - {before[film]}, "another server is another path")
+
+    @unittest.skipUnless(SOCKET_PROBES, "requires native socket probes")
+    def test_link_trace_and_probe_do_not_outlive_the_stream(self):
+        # Under AddressSanitizer this also finds a trace that reads a socket
+        # or a context that is gone.
+        with Origin(size=8 << 20, latency=0, per_lane=1 << 20) as origin:
+            for delay in (0, .005, .02, .06):
+                for ending in ("stop", "quit"):
+                    with self.subTest(delay=delay, ending=ending):
+                        player = Player(LIBRARY, **{"curl-parallel-requests": "1",
+                                                    "curl-max-request-size": "16MiB"})
+                        try:
+                            player.command("loadfile", origin.url)
+                            connection = player.wait_for_connection()
+                            player.command_async(1, "curl-link-trace", connection)
+                            player.command_async(2, "curl-link-probe", connection)
+                            time.sleep(delay)
+                            started = time.monotonic()
+                            if ending == "stop":
+                                player.command("stop")
+                                player.reply(1, 2)
+                        finally:
+                            player.close()
+                        self.assertLess(time.monotonic() - started, 1)
+
+    def test_matching_playback_sample_guides_startup(self):
+        # A healthy single request already covers this stream. A saved
+        # playback measurement has a concrete HTTP version and range size,
+        # unlike the protocol-agnostic speed probe.
+        with Origin(size=1 << 20, latency=.025, per_lane=2 << 20) as origin:
+            player = Player(LIBRARY)
+            sample = {"requests": 1, "http-version": 11, "range-bytes": 64 << 10,
+                      "demand-bps": 1536000, "winner": 1,
+                      "ordered-bytes-per-second": 2000000, "ttfb-ms": 25.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3}
+            try:
+                player.configure(1, max_requests=4, delivery_bitrate=1536000.,
+                                 primary_origin=origin.url.rsplit("/", 1)[0],
+                                 transport_samples=[sample])
+                result = player.play(origin.url)
+                self.assertEqual(result["metrics"]["peak-active-requests"], 1)
+            finally:
+                player.close()
+
+    def test_one_request_uses_the_ring_regardless_of_the_ceiling(self):
+        with Origin(size=2 << 20, latency=0, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            player.configure(1, max_requests=8, fixed_requests=1)
+            player.play(origin.url)
+            self.assertEqual(origin.requests[1], (256 << 10, 512 << 10))
+
+    def test_a_subtitle_leaves_the_film_measured(self):
+        # A late piece is rescued by what the film's own lanes deliver, not by
+        # the rate of a subtitle that came beside it.
+        with Origin(size=48 << 20, latency=.02, per_lane=1 << 20, wav=HEAVY_WAV) as origin, \
+                Origin(size=1 << 20, latency=.02, per_lane=16 << 10) as subtitle, \
+                contextlib.closing(Player(LIBRARY, **{"ao-null-untimed": "no"})) as player:
+            subtitle.payload = b"".join(b"%d\n00:00:%02d,000 --> 00:00:%02d,500\n%s\n\n" % (n + 1, n, n, b"line " * 20)
+                                        for n in range(50))
+            player.configure(1, max_requests=4, fixed_requests=4, delivery_bitrate=8000000.)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 5
+            while True:
+                metrics = player.get("curl-transport-metrics")
+                before = [lane["capacity-bytes-per-second"] for lane in metrics["lane-samples"] if lane["samples"]]
+                if len(before) >= 3:
+                    break
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+            player.command_async(1, "sub-add", subtitle.url)
+            self.assertEqual(player.reply(1)[0], 0)
+            after = player.get("curl-transport-metrics")
+            self.assertTrue(subtitle.requests)
+            self.assertEqual(after["stream-id"], metrics["stream-id"])
+            rates = [lane["capacity-bytes-per-second"] for lane in after["lane-samples"] if lane["samples"]]
+            self.assertGreaterEqual(len(rates), 3, rates)
+            self.assertGreater(min(rates), 128 << 10, rates)
+            # The next film takes over.
+            player.configure(2, max_requests=4, delivery_bitrate=8000000.)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 3
+            while player.get("curl-transport-metrics")["stream-id"] <= after["stream-id"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+
+    def test_a_subtitle_does_not_outrun_a_film_that_has_just_begun(self):
+        with Origin(size=8 << 20, latency=.02, per_lane=32 << 10) as film, \
+                Origin(size=4 << 20, latency=.005) as subtitle, \
+                contextlib.closing(Player(LIBRARY, **{"ao-null-untimed": "no"})) as player:
+            subtitle.payload = b"".join(b"%d\n00:%02d:%02d,000 --> 00:%02d:%02d,500\n%s\n\n" %
+                                        (n + 1, n // 60, n % 60, n // 60, n % 60, b"line " * 400) for n in range(2000))
+            player.command("loadfile", film.url)
+            player.wait_for_connection()
+            playing = player.get("curl-transport-metrics")["stream-id"]
+            player.command_async(1, "sub-add", subtitle.url)
+            measured = set()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                measured.add(player.get("curl-transport-metrics")["stream-id"])
+                time.sleep(.01)
+            self.assertGreater(sum(end - start for start, end in subtitle.requests), 2 << 20)
+            self.assertEqual(measured, {playing})
+
+    def test_the_larger_of_separate_streams_is_the_measured_one(self):
+        # Neither of two parts of one EDL is the film's own stream.
+        with Origin(size=4 << 20, latency=.02, per_lane=32 << 10) as sound, \
+                Origin(size=24 << 20, latency=.02, per_lane=2 << 20) as film, \
+                contextlib.closing(Player(LIBRARY, **{"ao-null-untimed": "no"})) as player:
+            player.command("loadfile", "edl://" + ";!new_stream;".join(
+                f"%{len(part.url)}%{part.url}" for part in (sound, film)))
+            deadline = time.monotonic() + 10
+            while True:
+                metrics = player.get("curl-transport-metrics") or {"streams": []}
+                streams = [s["stream-id"] for s in metrics["streams"]]
+                if len(streams) == 2 and metrics["stream-id"] == max(streams):
+                    break
+                self.assertLess(time.monotonic(), deadline, streams)
+                time.sleep(.02)
+
+    def test_one_http2_timeout_does_not_ban_the_protocol(self):
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=2 << 20, latency=.01, per_lane=4 << 20, etag='"film"',
+                       pause=(64 << 10, 10)) as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url:
+            options = {"curl-fixed-requests": 1, "curl-parallel-requests": 1,
+                       "curl-http-mode": "tcp", "network-timeout": 1,
+                       "demuxer": "rawaudio", "tls-verify": "yes",
+                       "tls-ca-file": pathlib.Path(directory) / "cert.pem"}
+            versions = []
+
+            def remember(path, headers):
+                if versions:
+                    origin.pause = None
+                versions.append(headers.get("Via", "").split()[0])
+                return True
+
+            origin.allow_headers = remember
+            for play in range(2):
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    result = player.play(url, timeout=12)
+                    if play == 0:
+                        self.assertGreater(result["metrics"]["retry-attempts"], 0)
+            self.assertGreater(len(versions), 8)
+            self.assertTrue(all(v.startswith("2") for v in versions), versions)
+
+    def test_failed_http2_batch_shares_one_new_connection(self):
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=3 << 20, latency=.02, per_lane=4 << 20, etag='"film"') as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url:
+            options = {"curl-fixed-requests": 4, "curl-http-mode": "tcp",
+                       "network-timeout": 1, "demuxer": "rawaudio", "tls-verify": "yes",
+                       "tls-ca-file": pathlib.Path(directory) / "cert.pem"}
+            held = set()
+
+            def stall(start):
+                with origin.lock:
+                    if start in held or len(held) == 4:
+                        return
+                    held.add(start)
+                time.sleep(5)
+
+            origin.before_body = stall
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                result = player.play(url, timeout=12)
+            self.assertEqual(len(held), 4)
+            self.assertGreaterEqual(result["metrics"]["retry-attempts"], 4)
+            self.assertEqual(result["metrics"]["sockets-opened"], 2)
+
+    def test_repeated_http2_timeout_obeys_the_http1_limit(self):
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=5 << 20, latency=.02, per_lane=4 << 20, etag='"film"') as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url:
+            options = {"curl-fixed-requests": 4, "curl-http-mode": "http1",
+                       "demuxer": "rawaudio", "tls-verify": "yes",
+                       "tls-ca-file": pathlib.Path(directory) / "cert.pem"}
+            origin.payload = origin.pcm
+            origin.reject = lambda path, start: (429, None) if origin.active else None
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                first = player.play(url, timeout=12)
+                self.assertEqual(first["metrics"]["selected-requests"], 1)
+
+            # No more refusals. Two HTTP/2 attempts at the same hole stall.
+            # Once back on HTTP/1.1 the first film's limit still applies.
+            origin.reject = None
+            origin.pause = (320 << 10, 8)
+            versions = []
+
+            def remember(path, headers):
+                version = headers.get("Via", "").split()[0]
+                versions.append((version, headers.get("Range")))
+                if version.startswith("1.1"):
+                    origin.pause = None
+                return True
+
+            origin.allow_headers = remember
+            options.update({"curl-http-mode": "tcp", "network-timeout": 1})
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                second = player.play(url, timeout=16)
+            self.assertTrue(versions[0][0].startswith("2"), versions)
+            self.assertTrue(versions[-1][0].startswith("1.1"), versions)
+            self.assertEqual(second["metrics"]["selected-requests"], 1)
+
+    def test_http2_failure_during_a_jump_starts_http1_with_its_own_count(self):
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        for learned in (3, None):
+            with self.subTest(learned=learned):
+                self.check_http2_jump(learned)
+
+    def check_http2_jump(self, learned):
+        # The probe completes on HTTP/2. Stall its following ranges through
+        # their retry, then count the first HTTP/1.1 batch before it can reply.
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=24 << 20, latency=.02, per_lane=4 << 20, etag='"film"') as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url, \
+                contextlib.closing(Player(LIBRARY, **{
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000,
+                    "curl-http-mode": "tcp", "network-timeout": 1,
+                    "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes",
+                })) as player:
+            origin.payload = origin.pcm
+            sample = {"requests": 12, "http-version": 20, "range-bytes": 128 << 10,
+                      "ordered-bytes-per-second": 5000000, "ttfb-ms": 20.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3,
+                      "demand-bps": 1536000, "winner": 1}
+            prior = {**sample, "requests": learned, "http-version": 11,
+                     "updated-at-ms": sample["updated-at-ms"] - 1000}
+            player.configure(1, max_requests=12, delivery_bitrate=1536000.,
+                             primary_origin=url.rsplit("/", 1)[0],
+                             transport_samples=[sample, prior] if learned else [sample])
+            via = threading.local()
+            held = []
+            measured = threading.Event()
+            fallback = threading.Event()
+
+            def remember(path, headers):
+                via.version = headers.get("Via", "")
+                if via.version.startswith("1.1"):
+                    fallback.set()
+                    measured.wait(3)
+                return True
+
+            def stall(start):
+                if start < 16 << 20 or not via.version.startswith("2"):
+                    return
+                with origin.lock:
+                    held.append(start)
+                    if len(held) == 1:
+                        return
+                fallback.wait(8)
+
+            def jump(current):
+                self.assertEqual(current.get("curl-transport-metrics")["selected-requests"], 12)
+                current.command("seek", 100, "absolute+exact")
+                self.assertTrue(fallback.wait(10), held)
+                m = current.get("curl-transport-metrics")
+                measured.set()
+                self.assertEqual(m["selected-requests"], learned or 8)
+                self.assertEqual(m["active-requests"], learned or 8)
+
+            origin.allow_headers = remember
+            origin.before_body = stall
+            player.play(url, loaded=jump, timeout=16)
+            self.assertLess(len(set(held)), len(held))
+
+    def test_a_film_that_left_http2_learns_the_connection_limit(self):
+        # Two HTTP/1.1 connections are served, others wait without a word.
+        # The next film begins with HTTP/2 too and keeps to two from the start.
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=12 << 20, latency=.15, per_lane=1 << 20, etag='"file"') as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url:
+            via = threading.local()
+            silent = []
+
+            def remember(path, headers):
+                via.version = headers.get("Via", "")
+                return True
+
+            def reject(path, start):
+                if via.version.startswith("1.1") and origin.active - len(silent) >= 2:
+                    silent.append(start)
+                    return 0, None
+
+            origin.payload = origin.pcm
+            origin.allow_headers = remember
+            origin.reject = reject
+            counts = []
+            for _ in range(2):
+                # A WAV file would seek back to its start, over HTTP/1.1.
+                with contextlib.closing(Player(LIBRARY, **{
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                        "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes"})) as player:
+                    player.configure(1, max_requests=4, delivery_bitrate=20000000.)
+                    counts.append(player.play(url, timeout=30)["metrics"]["selected-requests"])
+            self.assertTrue(silent)
+            self.assertEqual(counts, [2, 2])
+
+    def test_a_shared_connections_count_opens_no_connections(self):
+        with Origin(size=2 << 20, latency=.06, per_lane=1 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            sample = {"requests": 16, "http-version": 20, "range-bytes": 64 << 10,
+                      "ordered-bytes-per-second": 5000000, "ttfb-ms": 60.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3,
+                      "demand-bps": 2000000, "winner": 1}
+            player.configure(1, max_requests=16, delivery_bitrate=2000000.,
+                             primary_origin=origin.url.rsplit("/", 1)[0], transport_samples=[sample])
+            counts = [m["selected-requests"] for _, m in player.play(origin.url)["samples"]]
+            self.assertLess(next((n for n in counts if n > 1), 1), 16)
+
+    def test_an_http2_answer_keeps_the_count_http1_learned(self):
+        # Automatic begins with HTTP/2. The server answers late and its first
+        # piece is too slow for the film, so it goes on with HTTP/1.1.
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=24 << 20, latency=.15, per_lane=1 << 20) as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url, \
+                contextlib.closing(Player(LIBRARY, **{
+                    "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes",
+                })) as player:
+            sample = {"requests": 6, "http-version": 11, "range-bytes": 256 << 10,
+                      "ordered-bytes-per-second": 5000000, "ttfb-ms": 60.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3,
+                      "demand-bps": 20000000, "winner": 1}
+            player.configure(1, max_requests=8, delivery_bitrate=20000000.,
+                             primary_origin=url.rsplit("/", 1)[0], transport_samples=[sample])
+            samples = player.play(url)["samples"]
+            self.assertIn(20, [c["http-version"] for _, m in samples for c in m["connections"]])
+            counts = [m["selected-requests"] for _, m in samples]
+            self.assertEqual(next((n for n in counts if n > 1), 1), 6, counts[:40])
+            parallel = [m["selected-requests"] for _, m in samples
+                        if sum(c["http-version"] == 11 for c in m["connections"]) > 1]
+            self.assertTrue(parallel, "did not leave HTTP/2")
+            self.assertEqual(parallel[0], 6, parallel[:40])
+
+    def test_only_a_recent_winner_for_this_demand_can_seed_the_count(self):
+        day = 86400000
+        for age, demand, winner, use in [(6, 2000000, 1, True), (8, 2000000, 1, False),
+                                         (0, 96000000, 1, False), (0, 2000000, 0, False)]:
+            with self.subTest(age=age, demand=demand, winner=winner), \
+                    Origin(size=1 << 20, latency=.025, per_lane=2 << 20) as origin, \
+                    contextlib.closing(Player(LIBRARY)) as player:
+                sample = {"requests": 1, "http-version": 11, "range-bytes": 256 << 10,
+                          "ordered-bytes-per-second": 400000, "ttfb-ms": 25.0,
+                          "updated-at-ms": int(time.time() * 1000) - age * day,
+                          "source": 2, "samples": 3, "demand-bps": demand, "winner": winner}
+                player.configure(1, max_requests=4, delivery_bitrate=2000000.,
+                                 primary_origin=origin.url.rsplit("/", 1)[0],
+                                 transport_samples=[sample])
+                result = player.play(origin.url)
+                self.assertEqual(result["metrics"]["peak-active-requests"] == 1, use)
+
+    def test_warm_wait_costs_more_bytes_for_a_higher_bitrate(self):
+        for bitrate, grow in [(2000000, False), (96000000, True)]:
+            with self.subTest(bitrate=bitrate), \
+                    Origin(size=4 << 20, latency=.027, per_lane=0) as origin, \
+                    contextlib.closing(Player(LIBRARY, **{"curl-max-request-size": "1MiB"})) as player:
+                player.configure(1, max_requests=1, fixed_requests=1, delivery_bitrate=bitrate)
+                player.play(origin.url)
+                sizes = [end - start for start, end in origin.requests]
+                self.assertEqual(sizes[0], 256 << 10)
+                self.assertEqual(max(sizes) > 256 << 10, grow)
+                self.assertLessEqual(max(sizes), 1 << 20)
+
+    def test_saved_larger_range_guides_growth(self):
+        with Origin(size=1 << 20, latency=.11, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            sample = {"requests": 1, "http-version": 11, "range-bytes": 256 << 10,
+                      "ordered-bytes-per-second": 2000000, "ttfb-ms": 110.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3}
+            player.configure(1, max_requests=4, fixed_requests=1,
+                             primary_origin=origin.url.rsplit("/", 1)[0], transport_samples=[sample])
+            player.play(origin.url)
+            start, end = origin.requests[1]
+            self.assertEqual(end - start, 256 << 10)
+
+    def test_a_full_link_is_not_a_long_path(self):
+        # Eight requests share 600 KiB/s, so each answer waits for the others.
+        # Larger ranges would only make that wait longer, and the piece that
+        # playback needs next would come with an eighth of the link.
+        with Origin(size=6 << 20, latency=.01, per_lane=0, shared=600 << 10) as origin, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            player.configure(1, max_requests=8, fixed_requests=8,
+                             primary_origin=origin.url.rsplit("/", 1)[0])
+            result = player.play(origin.url)
+            self.assertGreater(result["metrics"]["ttfb-ms"], 200)
+            # Opening and seeking ask for 256 KiB, which here is at the start.
+            self.assertEqual({end - start for start, end in origin.requests if start > 256 << 10}
+                             - {len(origin.payload) % (64 << 10)}, {64 << 10})
+
+    def test_one_late_seek_reply_does_not_turn_off_parallel_requests(self):
+        # A burst on a shared connection can delay the next headers
+        # and then deliver the entire primary body at once. That says
+        # nothing about how fast the rest of the file can arrive.
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "demuxer-max-bytes": "256KiB", "ao-null-untimed": "no"}
+        with Origin(size=12 << 20, latency=.01, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            player.configure(1, max_requests=8, delivery_bitrate=6144000)
+            late = []
+
+            def delay(path, offset):
+                if offset >= 10 << 20 and not late:
+                    late.append(offset)
+                    time.sleep(.25)
+
+            def jump(current):
+                deadline = time.monotonic() + 5
+                while (current.get("time-pos") or 0) <= 0:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                current.command("seek", 14, "absolute+exact")
+
+            origin.reject = delay
+            player.play(origin.url, loaded=jump, timeout=12)
+            self.assertTrue(late)
+            following = [end - start for start, end in origin.requests if start > late[0]]
+            self.assertGreater(len(following), 1)
+            self.assertLessEqual(max(following), 256 << 10)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux drops who finds the queue full")
+    def test_a_lost_handshake_is_not_a_long_path(self):
+        # The film starts in its middle, so the first answer is cut off. The next
+        # connection loses its first packet, which is sent again after a second.
+        with Origin(size=8 << 20, latency=1.5, per_lane=1 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, demuxer="rawaudio")) as player:
+            player.configure(1, max_requests=8, fixed_requests=8, delivery_bitrate=8000000,
+                             primary_origin=origin.url.rsplit("/", 1)[0])
+            player.command("loadfile", origin.url, "replace", "0", "start=30")
+            time.sleep(1.2)
+            origin.latency = .01
+            with origin.full_queue():
+                time.sleep(.8)
+                self.assertEqual(len(origin.requests), 1)
+            time.sleep(2)
+            # Opening and seeking ask for 256 KiB.
+            after = [end - start for start, end in origin.requests[2:]]
+            self.assertGreater(len(after), 8)
+            self.assertEqual(max(after), 64 << 10)
+
+    def test_a_new_address_brings_its_own_distance(self):
+        # The address of the film expires, and the next one is much further away.
+        with Origin(size=4096) as entry, \
+                Origin(size=16 << 20, latency=.01, per_lane=2 << 20, etag='"v1"') as near, \
+                Origin(size=16 << 20, latency=.15, per_lane=2 << 20, etag='"v1"') as far, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            entry.redirects["/fixture.wav"] = near.url
+
+            def expire(path, start):
+                if start >= 8 << 20:
+                    entry.redirects["/fixture.wav"] = far.url
+                    return 403, None
+
+            near.reject = expire
+            player.configure(1, max_requests=4, fixed_requests=4)
+            player.play(entry.url)
+            # Opening an address asks for 256 KiB.
+            self.assertEqual({end - start for start, end in near.requests if start > 256 << 10}, {64 << 10})
+            self.assertGreater(max(end - start for start, end in far.requests[1:]), 64 << 10)
+
+    def test_an_early_quick_answer_does_not_count_forever(self):
+        # A proxy nearby holds the start of the film and fetches the rest from far
+        # away. Ranges of 64 KiB would carry 10 Mbit/s of what it could send.
+        with Origin(size=20 << 20, latency=.01) as origin, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            def fetch(path, start):
+                if start >= 4 << 20:
+                    origin.latency = .2
+
+            origin.reject = fetch
+            player.configure(1, max_requests=4, fixed_requests=4,
+                             primary_origin=origin.url.rsplit("/", 1)[0])
+            player.play(origin.url)
+            sizes = [end - start for start, end in origin.requests if start > 256 << 10]
+            self.assertEqual(set(sizes[:48]), {64 << 10})
+            self.assertGreaterEqual(max(sizes[-16:]), 256 << 10)
+
+    def repeated_far_away(self, milliseconds):
+        # Run this test again in a network where the server is that far away.
+        if "CURL_TRANSPORT_FAR" in os.environ:
+            return False
+        shell = f'ip link set lo up && tc qdisc add dev lo root netem delay {milliseconds / 2}ms || exit 77; exec "$@"'
+        inside = subprocess.run(
+            ["unshare", "--user", "--map-root-user", "--net", "sh", "-c", shell, "sh", sys.executable,
+             __file__, "--libmpv", LIBRARY, self.id().split(".", 1)[1]],
+            env=os.environ | {"CURL_TRANSPORT_FAR": "1"}, capture_output=True, text=True, timeout=120)
+        if inside.returncode == 77 or "unshare" in inside.stderr:
+            self.skipTest("no private network here")
+        self.assertEqual(inside.returncode, 0, inside.stderr)
+        return True
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_the_first_http1_requests_keep_the_learned_limit(self):
+        # Automatic leaves HTTP/2 here before its first parallel request. The
+        # first film is refused all but two connections, the second knows it.
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        if self.repeated_far_away(120):
+            return
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=8 << 20, latency=.02, per_lane=4 << 20, etag='"file"') as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url:
+            via = threading.local()
+            refused = []
+
+            def remember(path, headers):
+                via.version = headers.get("Via", "")
+                return True
+
+            def reject(path, start):
+                if via.version.startswith("1.1") and origin.active >= 2:
+                    refused.append(start)
+                    return 429, None
+
+            origin.payload = origin.pcm
+            origin.allow_headers = remember
+            origin.reject = reject
+            counts = []
+            learned = []
+            for _ in range(2):
+                counts.append(len(refused))
+                # A WAV file would seek back to its start, over HTTP/1.1.
+                with contextlib.closing(Player(LIBRARY, **{
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                        "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes"})) as player:
+                    player.configure(1, max_requests=8, delivery_bitrate=20000000.)
+                    learned.append(player.play(url, timeout=40)["metrics"]["selected-requests"])
+            self.assertGreater(counts[1], 0)
+            # A range that ends just then can let a third request in, and
+            # the first film learns three.
+            self.assertLessEqual(len(refused) - counts[1], learned[0] - 2)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_known_rate_opens_all_connections_at_once(self):
+        # Automatic leaves HTTP/2 with the first answer. The count for separate
+        # connections follows in the next pass, not a quarter of a second later.
+        # This far away the first answer comes just after a tick of that timer.
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        if self.repeated_far_away(65):
+            return
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=8 << 20, latency=0, per_lane=4 << 20) as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url, \
+                contextlib.closing(Player(LIBRARY, **{
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                    "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes"})) as player:
+            origin.payload = origin.pcm
+            player.configure(1, max_requests=8, delivery_bitrate=23000000.)
+            counts = [m["selected-requests"] for _, m in player.play(url, timeout=40)["samples"]]
+            self.assertIn(8, counts)
+            # One look can fall between the two passes.
+            between = [n for n in counts[:counts.index(8)] if n > 1]
+            self.assertLessEqual(len(between), 1, counts[:40])
+
+    def batching(self):
+        with contextlib.closing(Player(LIBRARY)) as player:
+            facts = player.get("curl-transport-capabilities")
+        return facts["http3"] and facts["quic-batching"] and facts["hw-aes"] == 1
+
+    def test_http3_needs_a_kernel_that_batches(self):
+        if self.run_with_network_hook():
+            return
+        ctypes.CDLL(None).limit_udp(0, 1)
+        self.assertFalse(self.batching())
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_no_buffer_for_http3_leaves_the_other_ways_open(self):
+        # The server offers HTTP/3, but the system gives its socket no room.
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        if "CURL_TRANSPORT_FAR" not in os.environ and not self.batching():
+            self.skipTest("this build never chooses HTTP/3 by itself")
+        if self.repeated_far_away(100) or self.run_with_network_hook():
+            return
+        ctypes.CDLL(None).limit_udp(4096, 0)
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=96 << 20, latency=0, per_lane=2 << 20) as origin, \
+                http2_proxy(pathlib.Path(directory), origin, "--http2-altsvc=h3,{port}") as url, \
+                contextlib.closing(Player(LIBRARY, **{
+                    "curl-buffer-size": "32MiB", "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                    "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes"})) as player:
+            origin.payload = origin.pcm
+            # One connection was enough last time. Today it is too slow.
+            player.configure(1, max_requests=8, delivery_bitrate=60000000.,
+                             primary_origin=url.rsplit("/", 1)[0], transport_samples=[{
+                                 "requests": 1, "http-version": 20, "range-bytes": 256 << 10,
+                                 "ordered-bytes-per-second": 9000000, "ttfb-ms": 105.0, "source": 2,
+                                 "samples": 3, "winner": 1, "demand-bps": 60000000,
+                                 "updated-at-ms": int(time.time() * 1000)}])
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 32 << 20}), 0)
+            refused = ctypes.CDLL(None).udp_sockets_limited
+            looks = []
+
+            def look(metrics):
+                if refused():
+                    looks.append((time.monotonic(), refused(),
+                                  sum(c["http-version"] == 11 for c in metrics["connections"])))
+                return looks and looks[-1][0] - looks[0][0] > 5
+
+            player.play(url, timeout=60, until=look)
+            self.assertTrue(looks, "HTTP/3 was never tried")
+            self.assertGreaterEqual(looks[-1][2], 4)
+            halfway = next(count for when, count, _ in looks if when - looks[0][0] > 2.5)
+            self.assertEqual(refused(), halfway, "tried again and again")
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_the_front_is_asked_for_before_what_lies_behind(self):
+        # Far away, the first reply over HTTP/2 ends while the separate
+        # connections are still busy with their short first pieces.
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        if self.repeated_far_away(300):
+            return
+        # One more connection is open only until that reply is through, and
+        # none where eight are all the viewer or the server allows.
+        for limits, most in (({"max_requests": 16}, 9), ({"max_requests": 8}, 8),
+                             ({"max_requests": 16, "fixed_requests": 8}, 8)):
+            with self.subTest(limits=limits):
+                self.check_front_order(limits, most)
+
+    def check_front_order(self, limits, most):
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=12 << 20, latency=0) as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url, \
+                contextlib.closing(Player(LIBRARY, **{
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                    "cache-pause-initial": "yes", "cache-pause-wait": "8",
+                    "demuxer-max-bytes": "16MiB", "demuxer-readahead-secs": "30",
+                    "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes"})) as player:
+            origin.payload = origin.pcm
+            others = threading.Semaphore(0)
+            replied = threading.Event()
+            place = itertools.count()
+            active = []
+            front = 704 << 10
+
+            def in_turn(handler, start, end):
+                active.append((replied.is_set(), origin.active))
+                if start > front:
+                    return False
+                handler.send_response(206)
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                handler.send_header("Content-Length", str(end - start))
+                handler.end_headers()
+                last = end - 1024
+                handler.wfile.write(origin.payload[start:last])
+                if start:
+                    others.release()
+                    replied.wait(5)
+                    # One after the other, all before a new connection can ask.
+                    time.sleep(.25 + next(place) * .03)
+                else:
+                    for _ in range(7):
+                        others.acquire(timeout=5)
+                    time.sleep(.3)
+                    replied.set()
+                handler.wfile.write(origin.payload[last:end])
+                return True
+
+            origin.range_response = in_turn
+            player.configure(1, delivery_bitrate=23000000., **limits)
+            player.play(url, timeout=40)
+            # Two sent together can change places on the way.
+            self.assertLess([start for start, _ in origin.requests].index(front), 10, origin.requests[:20])
+            self.assertEqual(max(count for _, count in active[:8 if most == 8 else 9]), most, active[:16])
+            self.assertLessEqual(max(count for after, count in active[:16] if after), 8, active[:16])
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_slow_server_counts_behind_a_long_way(self):
+        # A proxy 90 ms away takes 95 ms more for what it has to fetch. None of
+        # that is our own queue, and four ranges of 64 KiB carry 11 Mbit/s at most.
+        if self.repeated_far_away(90):
+            return
+        with Origin(size=16 << 20, latency=.095, per_lane=8 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            player.configure(1, max_requests=4, fixed_requests=4,
+                             primary_origin=origin.url.rsplit("/", 1)[0])
+            player.play(origin.url)
+            self.assertGreater(max(end - start for start, end in origin.requests[-16:]), 64 << 10)
 
     def test_socket_and_host_probes_match_the_kernel(self):
         # RTT comes from the kernel's TCP state, not request timing, and host
@@ -1139,6 +4084,21 @@ class CurlTransport(unittest.TestCase):
         # Loopback RTT is far below the origin's 50 ms response delay.
         self.assertLess(max(rtts), 20)
         self.assertTrue(any(metrics["max-socket-receive-buffer-bytes"] > 0 for metrics in live))
+        connections = [row for sample in live for row in sample["connections"]
+                       if row["transport"] == 1 and row["socket-generation"]]
+        self.assertTrue(any(row["unread-bytes"] >= 0 for row in connections))
+        self.assertTrue(any(row["idle-reason"] == 1 for row in connections))
+        # Linux 4.6 added the receive byte counter. Older kernels must report
+        # unavailable, not a fabricated zero or a different TCP statistic.
+        totals = {}
+        for row in connections:
+            key = row["socket-generation"]
+            received = row["tcp-bytes-received"]
+            self.assertGreaterEqual(received, totals.get(key, -1))
+            totals[key] = received
+            self.assertGreaterEqual(row["tcp-out-of-order-packets"], -1)
+        if any(total >= 0 for total in totals.values()):
+            self.assertGreater(sum(totals.values()), 0)
         metrics = result["metrics"]
         self.assertGreater(metrics["sockets-opened"], 0)
         rmem_max = int(pathlib.Path("/proc/sys/net/core/rmem_max").read_text())
@@ -1155,7 +4115,7 @@ class CurlTransport(unittest.TestCase):
         # Configure installs one playback's facts under a newer epoch; stale
         # or malformed controls change nothing. Background host traffic makes
         # capacity evidence invalid while it lasts.
-        with Origin(size=8 << 20, latency=0.02, per_lane=256 << 10) as origin:
+        with Origin(size=3 << 20, latency=0.02, per_lane=256 << 10) as origin:
             player = Player(LIBRARY, **{"ao-null-untimed": "no", "initial_requests": "4"})
             checks = {}
 
@@ -1199,6 +4159,40 @@ class CurlTransport(unittest.TestCase):
             # Throughout background traffic no capacity sample is accepted.
             self.assertEqual(metrics["capacity-samples"], after["capacity-samples"])
 
+    def test_paused_core_does_not_stop_another_core_learning(self):
+        # The first player's ring is full. Its open request uses no bandwidth.
+        with Origin(size=2 << 20) as idle, Origin(size=5 << 20, per_lane=1 << 20) as active:
+            parked = Player(LIBRARY, **{"pause": "yes", "curl-buffer-size": "64KiB",
+                                        "curl-max-request-size": "0"})
+            playing = Player(LIBRARY, **{"curl-fixed-requests": "1"})
+            try:
+                parked.command("loadfile", idle.url)
+                deadline = time.monotonic() + 5
+                while parked.get("curl-transport-metrics")["ring-wait-seconds"] <= 0:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.025)
+                result = playing.play(active.url)
+                self.assertEqual(parked.get("curl-transport-metrics")["active-requests"], 1)
+                self.assertGreater(result["metrics"]["capacity-samples"], 0)
+            finally:
+                playing.close()
+                parked.close()
+
+    def test_broken_handshake_is_network_but_bad_certificate_is_not(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            make_certificate(tls)
+            # Plain HTTP on a TLS port fails the handshake before a certificate.
+            for certificate in (False, True):
+                with self.subTest(certificate=certificate), \
+                        Origin(size=4096, tls=tls if certificate else None) as origin, \
+                        contextlib.closing(Player(LIBRARY, **{"tls-verify": "yes"})) as player:
+                    error = -13 if certificate else -21
+                    with self.assertRaisesRegex(AssertionError, f"before file-loaded: error={error}"):
+                        player.play(origin.url.replace("http:", "https:"), timeout=8)
+
     def test_cores_share_tls_sessions(self):
         # Every playback starts a new core. A second core must resume the
         # first core's TLS session instead of a full handshake, while each
@@ -1226,6 +4220,483 @@ class CurlTransport(unittest.TestCase):
             self.assertFalse(origin.resumed[0])
             self.assertGreater(len(origin.resumed), handshakes)
             self.assertTrue(origin.resumed[handshakes])
+
+    def test_first_request_after_a_jump_uses_the_spare(self):
+        # Four busy lanes have not started their replies. A single
+        # spare is fast enough for sixteen 48 KiB packets of audio.
+        options = {"curl-spare-connections": "1", "cache-pause-initial": "yes",
+                   "cache-pause-wait": "4", "ao-null-untimed": "no",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                   "demuxer-max-bytes": "8MiB", "demuxer-readahead-secs": "35"}
+        with Origin(size=12 << 20, latency=.02, per_lane=768 << 10) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            player.configure(1, max_requests=8, fixed_requests=4, http_mode=2,
+                             delivery_bitrate=1536000)
+            busy = set()
+            target = 10 << 20
+            jumped = False
+
+            def hold(path, start):
+                nonlocal jumped
+                if start >= target:
+                    jumped = True
+                    origin.admission.notify_all()
+                elif start >= 3 << 20:
+                    busy.add(start)
+                    origin.admission.notify_all()
+                    origin.admission.wait_for(lambda: jumped, timeout=8)
+
+            def jump(current):
+                with origin.admission:
+                    self.assertTrue(origin.admission.wait_for(lambda: len(busy) >= 4, timeout=6))
+                    self.assertEqual(origin.connections, 5)
+                # A snapshot while all four requests await headers must
+                # remember the protocol of the previously used sockets.
+                # Only the extra connection can be on its first request.
+                if SOCKET_PROBES:
+                    links = current.get("curl-transport-metrics")["connections"]
+                    self.assertGreaterEqual(sum(c["http-version"] == 11 for c in links), 3)
+                current.command("seek", 60, "absolute+exact")
+
+            origin.reject = hold
+            player.play(origin.url, loaded=jump, timeout=15)
+            first = next(i for i, (start, _) in enumerate(origin.requests) if start >= target)
+            begin = origin.requests[first][0]
+            prefix = [i for i, (start, _) in enumerate(origin.requests)
+                      if begin <= start < begin + 16 * (48 << 10)]
+            self.assertGreater(len(prefix), 1)
+            self.assertTrue(all(origin.peers[i] in origin.peers[:first] for i in prefix))
+            self.assertFalse(origin.heads)
+
+    def test_background_audio_opens_no_spare(self):
+        with Origin(size=4 << 20, latency=.02, per_lane=2 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-spare-connections": "1",
+                    "curl-fixed-requests": "2", "curl-parallel-requests": "4",
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+            origin.payload = origin.pcm
+            player.configure(1, fixed_requests=2, max_requests=4)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "app-hidden": True}), 0)
+            player.play(origin.url, timeout=10)
+            self.assertEqual(origin.connections, 2)
+
+    @unittest.skipUnless(hasattr(signal, "SIGSTOP"), "needs a process that can be stopped")
+    def test_a_frozen_player_goes_on_with_new_connections(self):
+        # A phone stops an app it has put away, while every clock goes on. The
+        # player runs in a process of its own, the server stays awake.
+        def player(name, options, body):
+            code = (f"import sys, time; sys.path.insert(0, {str(pathlib.Path(__file__).parent)!r})\n"
+                    f"import curl_transport as t; player = t.Player({LIBRARY!r}, **{options!r})\n"
+                    f"def loaded(player):\n{textwrap.indent(textwrap.dedent(body), '    ')}\n"
+                    f"player.play(sys.argv[1], loaded=loaded, timeout=60); player.close()")
+            return subprocess.Popen([sys.executable, "-B", "-c", code, name], text=True,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        paused = """
+            player.set("pause", "yes")
+            while player.get("curl-transport-metrics")["active-requests"]:
+                time.sleep(.05)
+            time.sleep(1)
+            print("ready", flush=True)
+            sys.stdin.readline()
+            player.set("pause", "no")
+        """
+        playing = """
+            while (player.get("time-pos") or 0) < 1:
+                time.sleep(.05)
+            print("ready", flush=True)
+        """
+        raw = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+        film = {"ao-null-untimed": "no", "curl-fixed-requests": "2"}
+        with Origin(size=24 << 20, latency=.01, per_lane=16 << 20) as pause, \
+                Origin(size=48 << 20, latency=.01, per_lane=8 << 20, wav=HEAVY_WAV) as play, \
+                Origin(size=32 << 20, latency=.01, per_lane=8 << 20, wav=HEAVY_WAV) as outage:
+            pause.payload = pause.pcm
+            origins = {"pause": pause, "play": play, "outage": outage}
+            players = {"pause": player(pause.url, raw, paused), "play": player(play.url, film, playing),
+                       "outage": player(outage.url, film, playing)}
+            try:
+                for process in players.values():
+                    self.assertEqual(process.stdout.readline(), "ready\n")
+                # This film has run dry when the time stops.
+                outage.reject = lambda path, start: (503, None)
+                time.sleep(4)
+                for process in players.values():
+                    self.assertIsNone(process.poll())
+                    process.send_signal(signal.SIGSTOP)
+                time.sleep(20)
+                before = {name: len(origin.peers) for name, origin in origins.items()}
+                for process in players.values():
+                    process.send_signal(signal.SIGCONT)
+                time.sleep(2)
+                outage.reject = None
+                for name, process in players.items():
+                    with self.subTest(frozen=name):
+                        _, error = process.communicate("go\n", timeout=40)
+                        self.assertEqual(process.returncode, 0, error)
+                        peers = origins[name].peers
+                        self.assertGreater(len(peers), before[name])
+                        self.assertFalse(set(peers[:before[name]]) & set(peers[before[name]:]))
+            finally:
+                for process in players.values():
+                    process.kill()
+                    process.wait()
+
+    def test_a_slow_machine_opens_a_film(self):
+        # Each connection holds up the network thread for so long that it looks
+        # like a freeze, and the server takes more than a second to answer.
+        if self.run_with_network_hook():
+            return
+        ctypes.CDLL(None).hold_each_connect(6)
+        with Origin(size=128 << 10, latency=1.5, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio"})) as player:
+            player.play(origin.url, timeout=22)
+            self.assertLessEqual(origin.connections, 2)
+
+    def test_a_slow_machine_asks_for_nothing_twice(self):
+        if self.run_with_network_hook():
+            return
+        options = {"curl-fixed-requests": 2, "curl-http-mode": "http1",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000}
+        with Origin(size=8 << 20, latency=.02, per_lane=0, etag='"film"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            under_way = threading.Semaphore(0)
+            slow = []
+
+            def slowly(handler, start, end):
+                with origin.lock:
+                    if start < 1 << 20 or len(slow) == 2:
+                        return False
+                    slow.append(start)
+                handler.send_response(206)
+                handler.send_header("ETag", origin.etag)
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                handler.send_header("Content-Length", str(end - start))
+                handler.end_headers()
+                under_way.release()
+                # Nine seconds, without a gap that calls for a second copy.
+                began, step = time.monotonic(), (end - start) // 900 + 1
+                for n, offset in enumerate(range(start, end, step)):
+                    handler.wfile.write(origin.payload[offset:min(end, offset + step)])
+                    time.sleep(max(0, began + n * .01 - time.monotonic()))
+                return True
+
+            def hold(current):
+                for _ in range(2):
+                    self.assertTrue(under_way.acquire(timeout=5))
+                time.sleep(.5)
+                ctypes.CDLL(None).hold_network_thread(6)
+
+            origin.range_response = slowly
+            result = player.play(origin.url, loaded=hold, timeout=30)
+            self.assertEqual(result["metrics"]["consumer-delivered-bytes"], len(origin.payload))
+            ranges = sorted(origin.requests)
+            for (_, end), (start, _) in itertools.pairwise(ranges):
+                self.assertEqual(start, end, ranges)
+
+    def test_the_end_is_found_without_the_end_of_the_last_reply(self):
+        # All bytes are here, only the last chunk of the reply is missing when
+        # the machine sleeps or the process is held up.
+        if self.run_with_network_hook():
+            return
+        network = ctypes.CDLL(None)
+        for name, interrupt in (("sleep", network.simulate_sleep), ("held", lambda: network.hold_network_thread(6))):
+            with self.subTest(name), Origin(size=4 << 20, latency=.01, per_lane=0, etag='"film"') as origin, \
+                    contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": 2, "curl-http-mode": "http1",
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000})) as player:
+                origin.payload = origin.pcm
+                over = threading.Event()
+
+                def leave_open(handler, start, end):
+                    if end < len(origin.payload):
+                        return False
+                    handler.send_response(206)
+                    handler.send_header("ETag", origin.etag)
+                    handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{end}")
+                    handler.send_header("Transfer-Encoding", "chunked")
+                    handler.end_headers()
+                    handler.wfile.write(b"%x\r\n%s\r\n" % (end - start, origin.payload[start:end]))
+                    handler.close_connection = over.wait(30)
+                    return True
+
+                def wait(current):
+                    deadline = time.monotonic() + 5
+                    while current.get("curl-transport-metrics")["consumer-delivered-bytes"] < len(origin.payload):
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+                    time.sleep(.3)
+                    interrupt()
+
+                origin.range_response = leave_open
+                try:
+                    player.play(origin.url, loaded=wait, timeout=12)
+                finally:
+                    over.set()
+
+    def test_a_held_up_player_replaces_a_silent_full_reply(self):
+        # The server answers the first range with the whole file, and its
+        # connection dies after more than was asked for.
+        if self.run_with_network_hook():
+            return
+        with Origin(size=4 << 20, latency=.01, per_lane=0, etag='"film"') as origin, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000})) as player:
+            origin.payload = origin.pcm
+            over = threading.Event()
+            cut = 512 << 10
+
+            def whole(handler, start, end):
+                if len(origin.requests) > 1:
+                    return False
+                handler.send_response(200)
+                handler.send_header("ETag", origin.etag)
+                handler.send_header("Accept-Ranges", "bytes")
+                handler.send_header("Content-Length", str(len(origin.payload)))
+                handler.end_headers()
+                handler.wfile.write(origin.payload[:cut])
+                handler.close_connection = over.wait(30)
+                return True
+
+            def wait(current):
+                deadline = time.monotonic() + 5
+                while current.get("curl-transport-metrics")["received-bytes"] < cut:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.01)
+                ctypes.CDLL(None).hold_network_thread(6)
+
+            origin.range_response = whole
+            try:
+                result = player.play(origin.url, loaded=wait, timeout=15)
+            finally:
+                over.set()
+            self.assertEqual(result["metrics"]["consumer-delivered-bytes"], len(origin.payload))
+            self.assertEqual(origin.requests[1][0], cut)
+
+    def test_a_jump_while_held_up_keeps_the_deadline(self):
+        # The film has run dry in an outage. The jump waits for the network
+        # thread, and its request is never answered.
+        if self.run_with_network_hook():
+            return
+        with Origin(size=48 << 20, latency=.01, per_lane=0, etag='"film"') as origin, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": 2, "curl-http-mode": "http1",
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000})) as player:
+            origin.payload = origin.pcm
+            origin.reject = lambda path, start: (503, None) if start >= 4 << 20 else None
+
+            def jump(current):
+                time.sleep(3)
+                ctypes.CDLL(None).hold_network_thread(6)
+                time.sleep(.5)
+                origin.reject = lambda path, start: (0, None)
+                current.command("seek", "200", "absolute")
+
+            with self.assertRaisesRegex(AssertionError, "reason=4"):
+                player.play(origin.url, loaded=jump, timeout=32)
+
+    def test_sleep_expires_the_pool_and_restarts_a_silent_request(self):
+        if self.run_with_network_hook():
+            return
+        wake = ctypes.CDLL(None).simulate_sleep
+        options = {"curl-fixed-requests": 1, "curl-parallel-requests": 1,
+                   "network-timeout": 15, "demuxer": "rawaudio"}
+        with Origin(size=128 << 10, latency=.01, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            player.play(origin.url)
+            wake()
+            player.play(origin.url)
+            with self.subTest(idle=True):
+                self.assertEqual(len(set(origin.peers)), 2)
+            # Suspend a second time with an unanswered reused primary.
+            # No seek, competing lane or network timeout can rescue it.
+            def suspend(handler, start):
+                origin.silent = None
+                wake()
+                return True
+
+            origin.silent = suspend
+            player.play(origin.url, timeout=2)
+            self.assertEqual(origin.peers[1], origin.peers[2])
+            self.assertNotEqual(origin.peers[2], origin.peers[3])
+
+    def test_sleep_resumes_a_partly_published_range(self):
+        if self.run_with_network_hook():
+            return
+        options = {"curl-fixed-requests": 1, "curl-parallel-requests": 1,
+                   "curl-max-request-size": "1MiB", "network-timeout": 15,
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000}
+        cut = 320 << 10
+        with Origin(size=16 * 192000, latency=.01, per_lane=8 << 20, etag='"film"',
+                    pause=(cut, 10)) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+
+            def suspend(current):
+                self.assertTrue(origin.pause_started.wait(3))
+                deadline = time.monotonic() + 2
+                while current.get("curl-transport-metrics")["received-bytes"] < cut:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.01)
+                origin.pause = None
+                ctypes.CDLL(None).simulate_sleep()
+
+            result = player.play(origin.url, loaded=suspend, timeout=5)
+            retry = next(n for n, (start, _) in enumerate(origin.requests) if start == cut)
+            self.assertEqual(origin.if_ranges[retry], '"film"')
+            self.assertNotEqual(origin.peers[retry], origin.peers[retry - 1])
+            self.assertEqual(result["metrics"]["consumer-delivered-bytes"], len(origin.payload))
+
+    def test_sleep_during_a_seek_keeps_the_short_probe(self):
+        if not self.run_with_network_hook():
+            self.check_silent_seek(ctypes.CDLL(None).simulate_sleep)
+
+    def check_silent_seek(self, wake=None):
+        options = {"curl-fixed-requests": 4, "curl-http-mode": "http1",
+                   "curl-max-request-size": "16MiB",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000,
+                   "network-timeout": 15}
+        with Origin(size=24 << 20, latency=.02, per_lane=8 << 20, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            silent = []
+
+            def jump(current):
+                current.set("pause", "yes")
+                deadline = time.monotonic() + 6
+                while origin.connections < 3 or current.get("curl-transport-metrics")["active-requests"]:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.05)
+                old = set(origin.peers)
+
+                def drop(handler, start):
+                    if handler.client_address in old:
+                        silent.append(start)
+                        if wake:
+                            wake()
+                        return True
+
+                origin.silent = drop
+                current.command("seek", 100, "absolute+exact")
+                current.set("pause", "no")
+
+            player.play(origin.url, loaded=jump, timeout=5 if wake else 10)
+            self.assertEqual(len(silent), 1)
+            sizes = [end - start for start, end in origin.requests if start == silent[0]]
+            self.assertEqual(sizes, [256 << 10, 256 << 10])
+
+    def test_silent_reuse_while_another_range_waits_to_retry(self):
+        options = {"curl-fixed-requests": 2, "curl-http-mode": "http1",
+                   "demuxer": "rawaudio", "network-timeout": 15, "curl-max-request-size": "128KiB"}
+        for after in (None, 5):
+            with self.subTest(after=after), Origin(size=2 << 20, latency=.02) as origin, \
+                    contextlib.closing(Player(LIBRARY, **options)) as player:
+                # Both connections have served data. Leave the earlier
+                # range silent and refuse the later one, cutting the limit to
+                # one. Its retry must wait for the silent socket to be freed.
+                head = []
+                refused = []
+
+                def fail(path, start):
+                    if start == 512 << 10:
+                        head.append(time.monotonic())
+                        if len(head) == 1:
+                            return 0, None
+                    if start == 640 << 10 and not refused:
+                        refused.append(time.monotonic())
+                        return 509, after
+
+                origin.reject = fail
+                player.play(origin.url, timeout=9)
+                self.assertEqual(len(refused), 1)
+                self.assertEqual(len(head), 2)
+                peers = [peer for (start, _), peer in zip(origin.requests, origin.peers)
+                         if start == 512 << 10]
+                self.assertIn(peers[0], origin.peers[:2])
+                self.assertNotIn(peers[1], origin.peers[:2])
+                self.assertGreaterEqual(head[1] - head[0], 2.9)
+                if after:
+                    self.assertGreaterEqual(head[1] - refused[0], after)
+                self.assertLess(head[1] - head[0], (after or 3) + 2)
+
+    def test_a_seek_avoids_the_other_silent_spares(self):
+        self.check_silent_seek()
+
+    def test_spare_connection_reuse_expires(self):
+        # The second load may use the first connection. Once that connection
+        # has been idle for longer than the limit, the third must not use it.
+        options = {"curl-spare-connections": "1", "curl-spare-seconds": "1",
+                   "curl-fixed-requests": "1", "curl-parallel-requests": "1"}
+        with Origin(size=128 << 10, latency=0, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            player.play(origin.url)
+            player.play(origin.url)
+            self.assertEqual(len(set(origin.peers)), 1)
+            time.sleep(2.2)
+            player.play(origin.url)
+            self.assertEqual(len(set(origin.peers)), 2)
+            self.assertFalse(origin.heads)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs per-thread context switch counts")
+    def test_idle_core_and_full_paused_cache_sleep(self):
+        def counters():
+            # Reading properties here would itself wake both threads.
+            counts = {}
+            for task in pathlib.Path("/proc/self/task").iterdir():
+                try:
+                    name = (task / "comm").read_text().strip()
+                    if name in ("core", "curl"):
+                        counts[name] = int(re.search(r"^voluntary_ctxt_switches:\s+(\d+)",
+                                                    (task / "status").read_text(), re.M)[1])
+                except FileNotFoundError:
+                    continue
+            self.assertEqual(set(counts), {"core", "curl"})
+            return counts
+
+        def wakes():
+            before = counters()
+            time.sleep(1.25)
+            return {name: n - before[name] for name, n in counters().items()}
+
+        options = {"curl-fixed-requests": 4, "curl-spare-seconds": 4,
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000}
+        with Origin(size=12 << 20, latency=.01, per_lane=8 << 20, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            time.sleep(.6)
+            idle = wakes()
+            paused = []
+
+            def pause(current):
+                current.set("pause", "yes")
+                time.sleep(1.5)
+                self.assertTrue(origin.sockets)
+                paused.append(wakes())
+                deadline = time.monotonic() + 5
+                while origin.sockets:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.05)
+                paused.append(wakes())
+                current.set("pause", "no")
+
+            player.play(origin.url, loaded=pause, timeout=16)
+            self.assertEqual([idle, *paused], [{"curl": 0, "core": 0}] * 3)
+
+    def test_a_long_pause_closes_the_idle_connections(self):
+        options = {"curl-spare-seconds": "1", "curl-fixed-requests": "4",
+                   "curl-http-mode": "http1", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=8 << 20, latency=.01, per_lane=4 << 20, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+
+            def pause(current):
+                current.set("pause", "yes")
+                deadline = time.monotonic() + 8
+                while origin.sockets or origin.connections < 2:
+                    self.assertLess(time.monotonic(), deadline, "still open")
+                    time.sleep(.05)
+                current.set("pause", "no")
+
+            player.play(origin.url, loaded=pause, timeout=20)
 
     def test_a_preconnect_carries_the_first_request(self):
         # The app knows the server before it knows the file. The connection it
@@ -1260,6 +4731,92 @@ class CurlTransport(unittest.TestCase):
                     self.assertEqual(set(origin.authorizations),
                                      {("HEAD", None), ("GET", "Bearer fixture")})
 
+    def test_home_playlist(self):
+        with Origin(size=1 << 20) as home, tempfile.TemporaryDirectory() as directory:
+            playlist = pathlib.Path(directory) / "film.m3u"
+            playlist.write_text("#EXTM3U\n" + home.url + "\n")
+            player = Player(LIBRARY)
+            try:
+                player.command("loadfile", playlist, "replace", "-1", "curl-allow-home=no")
+                ends = 0
+                deadline = time.monotonic() + 15
+                while ends < 2 and time.monotonic() < deadline:
+                    if player.lib.mpv_wait_event(player.handle, 0.1).contents.id == 7:
+                        ends += 1
+                self.assertEqual(ends, 2)
+                self.assertFalse(home.requests)
+            finally:
+                player.close()
+
+    def test_a_refreshed_link_soon_gets_its_other_connections(self):
+        with Origin(size=4096) as entry, \
+                Origin(size=32 * 192000, latency=.01, per_lane=512 << 10) as media, \
+                contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",
+                    "curl-max-request-size": "16MiB", "demuxer-max-bytes": "4MiB",
+                    "http-header-fields": "X-Fixture-Token: secret",
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+            media.payload = media.pcm
+            entry.redirects["/fixture.wav"] = media.url + "?old"
+            asked = []
+
+            def expire(path, start):
+                if path.endswith("?new"):
+                    asked.append(time.monotonic())
+                elif start >= 1 << 20:
+                    entry.redirects["/fixture.wav"] = media.url + "?new"
+                    return 403, None
+
+            media.reject = expire
+            player.play(entry.url, timeout=25)
+            self.assertGreater(len(asked), 1)
+            self.assertLess(asked[1] - asked[0], 2)
+
+    def test_a_preconnect_keeps_to_the_home_rule(self):
+        # The app names the server before the file, so the rule of the file
+        # comes with the command. The option of the whole core counts too.
+        allowed = "curl-allow-home=yes"
+        for options, arguments in (({}, ["no"]), ({"curl-allow-home": "no"}, [])):
+            with self.subTest(options=options), Origin(size=1 << 20) as origin:
+                player = Player(LIBRARY, **options)
+                try:
+                    player.command("curl-preconnect", origin.url, *arguments)
+                    # A load waits for the early connection, so it is decided now.
+                    player.play(origin.url, file_options=allowed)
+                    self.assertFalse(origin.heads)
+                    # Nor does it use the connection that this film left behind.
+                    player.command("curl-preconnect", origin.url, *arguments)
+                    player.play(origin.url, file_options=allowed)
+                    self.assertFalse(origin.heads)
+                finally:
+                    player.close()
+
+    def test_home_redirect(self):
+        # A local proxy stands in for the public origin. The redirect
+        # bypasses it, so curl must check the direct connection again.
+        with Origin() as proxy, Origin(size=1 << 20) as home, patch.dict(
+                os.environ, {"no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"}):
+            film = "http://film.invalid/movie.wav"
+            proxy.redirects = {film: home.url}
+            player = Player(LIBRARY, **{"http-proxy": proxy.url.rsplit("/", 1)[0]})
+            try:
+                def refused():
+                    proxy.tokens.clear()
+                    with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+                        player.play(film, file_options="curl-allow-home=no")
+                    self.assertFalse(home.requests)
+                    self.assertEqual(len(proxy.tokens), 1)
+
+                refused()
+                self.assertEqual(home.connections, 0)
+                player.play(film)
+                self.assertTrue(home.requests)
+                home.requests.clear()
+                refused()  # a connection from the allowed file is still pooled
+                player.play(film)
+                self.assertTrue(home.requests)
+            finally:
+                player.close()
+
     def test_a_redirect_to_another_origin_gets_no_custom_headers(self):
         # http-header-fields carry what the app adds for the server it named,
         # such as account tokens. A redirect within that origin keeps them. One
@@ -1285,13 +4842,347 @@ class CurlTransport(unittest.TestCase):
                 player.close()
         self.assertEqual(set(entry.tokens), {("redirect", "secret"), ("media", "secret")})
 
-    def test_redirect_strips_referrer(self):
+    def test_nested_hls_credentials_belong_to_the_original_origin(self):
+        for redirect in (False, True):
+            with self.subTest(redirect=redirect), Origin(size=4096) as entry, \
+                    Origin(size=4096) as media, contextlib.closing(Player(LIBRARY, **{
+                        "http-header-fields": "X-Fixture-Token: secret",
+                        "referrer": entry.url})) as player:
+                root = "/master.m3u8"
+                url = entry.url.replace("/fixture.wav", root)
+                if redirect:
+                    entry.redirects[root] = media.url.replace("/fixture.wav", root)
+                server = media if redirect else entry
+                server.playlists[root] = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nlist.m3u8\n"
+                server.playlists["/list.m3u8"] = (b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
+                    b"#EXTINF:1,\npart.aac\n#EXT-X-ENDLIST\n")
+                # One second of silent AAC-LC in ADTS frames.
+                server.payload = bytes.fromhex("fff14c8001bffc211004608c1c") * 47
+                player.play(url, timeout=8)
+                self.assertTrue(server.requests)
+                self.assertGreaterEqual(len(server.tokens), 3)
+                self.assertEqual(set(server.tokens), {("media", None if redirect else "secret")})
+                self.assertEqual(server.referrers[0], entry.url)
+                self.assertEqual(set(server.referrers[1:]), {entry.url})
+                if redirect:
+                    self.assertEqual(entry.tokens, [("redirect", "secret")])
+
+    def test_nested_hls_cross_origin_playback_headers(self):
+        for route in ("absolute", "redirect-master", "redirect-part"):
+            for custom in (False, True):
+                with self.subTest(route=route, custom=custom), Origin(size=4096) as entry, \
+                        Origin(size=4096) as media:
+                    root = "/master.m3u8"
+                    base = media.url.removesuffix("/fixture.wav")
+                    server = entry
+                    part = "part.aac"
+                    if route == "redirect-master":
+                        entry.redirects[root] = base + root
+                        server = media
+                    elif route == "absolute":
+                        part = base + "/part.aac"
+                    else:
+                        entry.redirects["/part.aac"] = base + "/part.aac"
+                    server.playlists[root] = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nlist.m3u8\n"
+                    server.playlists["/list.m3u8"] = (f"#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
+                        f"#EXTINF:1,\n{part}\n#EXT-X-ENDLIST\n").encode()
+                    media.payload = bytes.fromhex("fff14c8001bffc211004608c1c") * 47
+                    fields = ["Authorization: Bearer fixture", "Cookie: fixture=1", "X-Test-Token: fixture",
+                              "X-Plex-Token: fixture", "X-Emby-Token: fixture", "Accept-Token: fixture",
+                              "oRiGiN: https://example.org", "aCcEpT: audio/aac", "ACCEPT-language: en"]
+                    options = {}
+                    if custom:
+                        fields.extend(["uSeR-aGeNt: Fixture", "rEfErEr: " + entry.url])
+                    else:
+                        options.update({"user-agent": "Fixture", "referrer": entry.url})
+                    options["http-header-fields"] = ",".join(fields)
+                    seen = []
+
+                    def allow(path, headers):
+                        seen.append((path, headers))
+                        return path == root or (headers.get("Referer") == entry.url and
+                                               headers.get("User-Agent") == "Fixture")
+
+                    media.allow_headers = allow
+                    with contextlib.closing(Player(LIBRARY, **options)) as player:
+                        player.play(entry.url.replace("/fixture.wav", root), timeout=8)
+                    self.assertTrue(media.requests)
+                    self.assertIn(("GET", "Bearer fixture"), entry.authorizations)
+                    self.assertTrue(entry.cookie_seen)
+                    for path, headers in seen:
+                        for name in ("Authorization", "Cookie", "X-Test-Token", "X-Plex-Token",
+                                     "X-Emby-Token", "Accept-Token"):
+                            self.assertNotIn(name, headers)
+                        self.assertEqual(headers.get("Referer"), entry.url)
+                        self.assertEqual(headers.get("User-Agent"), "Fixture")
+                        self.assertEqual(headers.get("Origin"), "https://example.org")
+                        self.assertEqual(headers.get("Accept"), "audio/aac")
+                        self.assertEqual(headers.get("Accept-Language"), "en")
+
+    def test_plain_redirect_is_resolved_once_per_target(self):
+        for status in (401, 403, 404, 410):
+            with self.subTest(status=status), Origin(size=4096) as entry, \
+                    Origin(size=16 * 192000, latency=.01, per_lane=4 << 20, etag='"film"') as media, \
+                    contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                        "curl-fixed-requests": 2, "demuxer-rawaudio-rate": 48000})) as player:
+                media.payload = media.pcm
+                entry.redirects["/fixture.wav"] = media.url + "?old"
+
+                def expire(path, start):
+                    if start >= 1 << 20 and path.endswith("?old"):
+                        entry.redirects["/fixture.wav"] = media.url + "?new"
+                        return status, None
+
+                media.reject = expire
+                player.play(entry.url, timeout=10)
+                self.assertGreater(len(media.requests), 8)
+                self.assertEqual(len(entry.tokens), 2)
+
+    def test_plain_redirect_keeps_the_serving_lanes_on_403(self):
+        with Origin(size=4096) as entry, \
+                Origin(size=4 << 20, etag='"film"', connection_limit=2, excess=403) as media, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                    "curl-fixed-requests": 4, "curl-http-mode": "http1"})) as player:
+            entry.redirects["/fixture.wav"] = media.url + "?token"
+            result = player.play(entry.url, timeout=12)
+            self.assertTrue(media.limited.is_set())
+            self.assertEqual(result["metrics"]["selected-requests"], 2)
+            self.assertEqual(len(entry.tokens), 1)
+
+    def test_connect_failure_does_not_spend_a_redirect(self):
+        with Origin(size=4096) as entry, \
+                Origin(size=2 << 20, etag='"film"', pause=(128 << 10, 5)) as media, \
+                contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                    "curl-fixed-requests": 1, "curl-http-mode": "http1"})) as player:
+            entry.redirects["/fixture.wav"] = media.url + "?token"
+
+            def outage(current):
+                # Lose the opening GET and refuse the next connection before
+                # the server has seen a second request for the link.
+                self.assertTrue(media.pause_started.wait(3))
+                with media.offline():
+                    media.pause = None
+                    deadline = time.monotonic() + 4
+                    while current.get("curl-transport-metrics")["retry-attempts"] < 2:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+
+            player.play(entry.url, loaded=outage, timeout=10)
+            self.assertGreater(len(media.requests), 3)
+            self.assertEqual(len(entry.tokens), 1)
+
+    def test_single_use_redirect_goes_back_for_each_range(self):
+        for count in (1, 4):
+            with self.subTest(count=count), Origin(size=4096) as entry, \
+                    Origin(size=2 << 20, etag='"film"') as media, \
+                    contextlib.closing(Player(LIBRARY, **{"demuxer": "rawaudio",
+                        "curl-fixed-requests": count, "curl-parallel-requests": count})) as player:
+                # Every GET on the redirector mints its own link, including
+                # several that arrive together before the media server replies.
+                links = (media.url + f"?{n}" for n in range(1000))
+
+                class Tickets:
+                    def get(self, path):
+                        return next(links)
+
+                entry.redirects = Tickets()
+                used = set()
+                refused = []
+
+                def spend(path, start):
+                    if path in used:
+                        refused.append(path)
+                        return 403, None
+                    used.add(path)
+
+                media.reject = spend
+                result = player.play(entry.url, timeout=10)
+                self.assertGreater(len(used), 5)
+                self.assertEqual(set(refused), {"/fixture.wav?0"})
+                self.assertEqual(len(entry.tokens), len(used))
+                self.assertEqual(result["metrics"]["selected-requests"], count)
+
+    def test_expired_redirect_refreshes_without_credentials(self):
+        for status in (401, 403, 404, 410):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory, \
+                    Origin(size=4096) as entry, \
+                    Origin(size=16 * 192000, latency=.005, per_lane=8 << 20, etag='"v1"') as media:
+                # Whole seconds of raw PCM need neither a probe seek nor
+                # final packet padding. Tie each expiry to a byte offset.
+                media.payload = media.pcm
+                entry.redirects["/fixture.wav"] = media.url + "?0"
+                cookies = pathlib.Path(directory) / "cookies"
+                cookies.write_text("127.0.0.1\tFALSE\t/\tFALSE\t0\tfixture\tsecret\n")
+                output = pathlib.Path(directory) / "actual.pcm"
+
+                def expire(path, start):
+                    generation = int(path.split("?")[1])
+                    if start >= (generation + 1) << 20:
+                        entry.redirects["/fixture.wav"] = media.url + f"?{generation + 1}"
+                        return status, None
+
+                media.reject = expire
+                with contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                        "cookies": "yes", "cookies-file": cookies,
+                        "ao": "pcm", "ao-pcm-file": output, "ao-pcm-waveheader": "no", "audio-format": "s16",
+                        "http-header-fields": "X-Fixture-Token: secret", "referrer": entry.url})) as player:
+                    result = player.play(entry.authenticated_url, timeout=10)
+                self.assertEqual(entry.tokens, [("redirect", "secret")] * 3)
+                self.assertEqual(set(entry.authorizations), {("GET", BASIC_AUTH)})
+                self.assertTrue(entry.cookie_seen)
+                self.assertFalse(media.cookie_seen)
+                self.assertEqual(set(media.tokens), {("media", None)})
+                self.assertEqual(set(media.authorizations), {("GET", None)})
+                self.assertEqual(set(media.referrers), {entry.url})
+                self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
+                self.assertTrue(output.read_bytes() == media.pcm)
+
+    def test_refreshed_link_retries_parallel_ranges_once(self):
+        for single_only in (False, True):
+            with self.subTest(single_only=single_only), Origin(size=4096) as entry, \
+                    Origin(size=24 * 192000, latency=.01, per_lane=4 << 20) as media, \
+                    contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "2",
+                        "http-header-fields": "X-Fixture-Token: secret",
+                        "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:
+                media.payload = media.pcm
+                entry.redirects["/fixture.wav"] = media.url + "?old"
+                overlaps = []
+
+                def refuse(path, start):
+                    if path.endswith("?old") and start >= 1 << 20:
+                        entry.redirects["/fixture.wav"] = media.url + "?new"
+                        return 403, None
+                    if path.endswith("?new") and media.active:
+                        overlaps.append(len(media.requests))
+                        if single_only:
+                            return 403, None
+
+                media.reject = refuse
+                result = player.play(entry.url, timeout=15)
+                self.assertEqual(len(entry.tokens), 2)
+                self.assertTrue(overlaps)
+                if single_only:
+                    # The single retry can race the cancelled socket closing.
+                    # No further overlap is allowed after it succeeds.
+                    self.assertEqual(len(set(overlaps)), 1)
+                    self.assertLessEqual(len(overlaps), 2)
+                self.assertEqual(result["metrics"]["selected-requests"], 1 if single_only else 2)
+                self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
+
+    def test_refresh_is_bounded_when_the_new_target_also_refuses(self):
+        with Origin(size=4096) as entry, Origin(size=4096) as media, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            entry.redirects["/fixture.wav"] = media.url
+            media.reject = lambda path, start: (403, None)
+            with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+                player.play(entry.url, timeout=5)
+            self.assertEqual(len(entry.tokens), 2)
+            self.assertEqual(len(media.tokens), 2)
+
+    def test_only_http_and_https_can_open_or_receive_a_redirect(self):
+        # A failed load alone wouldn't show whether curl contacted an FTP
+        # server. Leave its listen queue untouched until the load ends.
+        with socket.socket() as target, Origin(size=1 << 20) as entry:
+            target.bind(("127.0.0.1", 0))
+            target.listen()
+            target.setblocking(False)
+            ftp = f"ftp://127.0.0.1:{target.getsockname()[1]}/fixture.wav"
+            entry.redirects = {"/fixture.wav": ftp}
+            for url in (ftp, entry.url):
+                with self.subTest(url=url), contextlib.closing(Player(LIBRARY)) as player:
+                    with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+                        player.play(url, timeout=5)
+                    with self.assertRaises(BlockingIOError):
+                        target.accept()
+            self.assertEqual(entry.tokens, [("redirect", None)])
+
+    def test_initial_userinfo_authenticates_every_range(self):
+        with Origin(size=1 << 20, etag='"v1"') as media, contextlib.closing(Player(LIBRARY)) as player:
+            player.play(media.authenticated_url)
+            self.assertGreater(len(media.requests), 1)
+            self.assertEqual(set(media.authorizations), {("GET", BASIC_AUTH)})
+
+    def test_relative_redirect_keeps_initial_userinfo(self):
+        with Origin(size=1 << 20) as entry, contextlib.closing(Player(LIBRARY)) as player:
+            entry.redirects = {"/fixture.wav": "/moved.wav"}
+            player.play(entry.authenticated_url)
+            self.assertEqual(set(entry.tokens), {("redirect", None), ("media", None)})
+            self.assertEqual(set(entry.authorizations), {("GET", BASIC_AUTH)})
+
+    def test_cross_origin_redirect_drops_initial_userinfo(self):
+        for custom in (False, True):
+            with self.subTest(custom=custom), Origin(size=1 << 20) as entry, Origin(size=1 << 20) as media:
+                entry.redirects = {"/fixture.wav": media.url}
+                options = {"referrer": entry.url} if custom else {}
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    player.play(entry.authenticated_url)
+                self.assertEqual(set(entry.authorizations), {("GET", BASIC_AUTH)})
+                self.assertGreater(len(media.requests), 1)
+                self.assertEqual(set(media.authorizations), {("GET", None)})
+
+    def test_redirect_refuses_userinfo(self):
+        # Cover automatic following and the manual cross-origin restart.
+        for custom in (False, True):
+            with self.subTest(custom=custom), Origin(size=1 << 20) as entry, Origin(size=1 << 20) as media:
+                target = media.url.replace("http://", "//user:pass@" if custom else "http://user@")
+                entry.redirects = {"/fixture.wav": "/next", "/next": target}
+                options = {"referrer": entry.url} if custom else {}
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    with self.assertRaisesRegex(AssertionError, "before file-loaded"):
+                        player.play(entry.url)
+                self.assertEqual(entry.tokens, [("redirect", None)] * 2)
+                self.assertEqual(media.tokens, [])
+
+    def test_https_redirect_to_http_media(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            make_certificate(tls)
+            with Origin(size=1 << 20, tls=tls) as entry, Origin(size=1 << 20) as media:
+                entry.redirects = {"/fixture.wav": media.url}
+                options = {"tls-ca-file": tls / "cert.pem", "tls-verify": "yes"}
+                with contextlib.closing(Player(LIBRARY, **options)) as player:
+                    player.play(entry.url)
+                self.assertTrue(media.requests)
+
+    def test_range_redirect_after_open_keeps_only_playback_headers(self):
+        with Origin(size=4 << 20, etag='"v1"') as entry, Origin(size=4 << 20, etag='"v1"') as media, \
+                Origin(size=4 << 20, etag='"v1"') as mirror:
+            entry.redirects["/fixture.wav"] = media.url
+            media.redirect_ranges = mirror.url
+            fields = ["Authorization: Bearer fixture", "Cookie: fixture=1", "X-Fixture-Token: fixture",
+                      "Accept: audio/wav", "Origin: " + entry.url, "Accept-Language: en"]
+            seen = []
+
+            def allow(path, headers):
+                seen.append(headers)
+                return True
+
+            mirror.allow_headers = allow
+            options = {"referrer": entry.url, "http-header-fields": ",".join(fields),
+                       "user-agent": "Fixture"}
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.play(entry.url, timeout=12)
+            self.assertTrue(mirror.requests)
+            self.assertTrue(seen)
+            for headers in seen:
+                for name in ("Authorization", "Cookie", "X-Fixture-Token"):
+                    self.assertNotIn(name, headers)
+                self.assertEqual(headers.get("Referer"), entry.url)
+                self.assertEqual(headers.get("User-Agent"), "Fixture")
+                self.assertEqual(headers.get("Accept"), "audio/wav")
+                self.assertEqual(headers.get("Origin"), entry.url)
+                self.assertEqual(headers.get("Accept-Language"), "en")
+
+    def test_redirect_keeps_playback_referrer(self):
         for status in (301, 302, 303, 307, 308):
             with self.subTest(status=status), Origin(size=1 << 20) as entry, Origin(size=1 << 20) as media:
                 entry.redirect_status = status
                 target = media.url.removeprefix("http:") if status == 307 else media.url
                 entry.redirects = {"/fixture.wav": target}
-                referrer = entry.url + "?key=fixture"
+                referrer = entry.url
                 options = {"referrer": referrer}
                 if status != 302:
                     options["http-header-fields"] = "X-Fixture-Token: secret"
@@ -1301,7 +5192,7 @@ class CurlTransport(unittest.TestCase):
                 finally:
                     player.close()
                 self.assertEqual(entry.referrers, [referrer])
-                self.assertEqual(set(media.referrers), {None})
+                self.assertEqual(set(media.referrers), {entry.url})
                 self.assertEqual(set(media.tokens), {("media", None)})
 
     def test_redirect_chain_ranges_start_at_final_origin(self):
@@ -1314,8 +5205,8 @@ class CurlTransport(unittest.TestCase):
             finally:
                 player.close()
         self.assertGreater(len(media.requests), 1)
-        self.assertEqual(relay.referrers, [None, None])
-        self.assertEqual(set(media.referrers), {None})
+        self.assertEqual(relay.referrers, [entry.url, entry.url])
+        self.assertEqual(set(media.referrers), {entry.url})
 
     def test_redirect_after_probe_refuses_credentialed_ranges(self):
         with Origin(etag='"v1"') as entry, Origin(size=1 << 20) as media:
@@ -1548,12 +5439,79 @@ class CurlTransport(unittest.TestCase):
                 player.close()
             self.assertEqual(output.read_bytes(), origin.pcm)
 
+    def test_the_first_reserve_covers_a_batch_of_useful_work(self):
+        # At 23 Mbit/s on a nearby server, eight tiny ranges can
+        # still spend most of the time waiting for the next reply.
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "demuxer-max-bytes": "32MiB", "demuxer-readahead-secs": "30"}
+        with Origin(size=8 << 20, latency=.027, per_lane=0) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=23000000)
+            player.play(origin.url, timeout=12)
+            sizes = [end - start for start, end in origin.requests if 1 << 20 <= start < 4 << 20]
+            self.assertTrue(sizes)
+            self.assertGreaterEqual(max(sizes), 128 << 10)
+
+    def test_empty_cache_uses_the_available_connections_after_a_jump(self):
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "demuxer-max-bytes": "256KiB", "ao-null-untimed": "no"}
+        with Origin(size=32 << 20, latency=.025, per_lane=2 << 20) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=6144000)
+            counts = []
+
+            def jump(current):
+                for target in (0, 37):
+                    if target:
+                        current.command("seek", target, "absolute+exact")
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        position = current.get("time-pos")
+                        metrics = current.get("curl-transport-metrics")
+                        if position is not None and position > target and metrics["active-requests"] >= 8:
+                            counts.append(metrics["selected-requests"])
+                            break
+                        time.sleep(.02)
+                    else:
+                        self.fail(f"only {metrics['selected-requests']} requests at {target} seconds")
+
+            player.play(origin.url, loaded=jump, timeout=18)
+            self.assertEqual(len(counts), 2, counts)
+            self.assertGreaterEqual(counts[1], counts[0])
+            # The decoder prefix stays short. Even on a short path
+            # following requests must carry a full batch between them.
+            after = [end - start for start, end in origin.requests
+                     if start > 37 * 192000 * 4 + (256 << 10)]
+            self.assertGreaterEqual(max(after), (1 << 20) // counts[1])
+
+    def test_sustained_per_connection_limit_refills_in_one_step(self):
+        # 60 Mbit/s of PCM, each connection delivers at most 6 Mbit/s.
+        options = {"delivery_bitrate": 60000000, "curl-parallel-requests": "16",
+                   "curl-http-mode": "http1", "ao-null-untimed": "no",
+                   "demuxer-max-bytes": "32MiB", "demuxer-readahead-secs": "6"}
+        with Origin(size=48 << 20, latency=.02, per_lane=750000, wav=(8, 234375, 32)) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            result = player.play(origin.url, timeout=30)
+            counts = [s["selected-requests"] for t, s in result["samples"] if t < 6]
+            self.assertGreaterEqual(max(counts), 12, sorted(set(counts)))
+            # The last complete interval belongs to the previous count.
+            # It remains observable while the larger set starts serving.
+            widened = next(s for _, s in result["samples"] if s["selected-requests"] >= 12)
+            self.assertGreater(widened["capacity-bytes-per-second"], 0)
+            self.assertTrue(any(point["requests"] < widened["selected-requests"]
+                                for point in widened["concurrency-samples"]))
+
     def test_adapts_per_lane_limit_and_reverts_serialization(self):
         for serialized in (False, True):
             with (
                 self.subTest(serialized=serialized),
                 Origin(
-                    size=24 << 20,
+                    # On a serial origin 24 MiB runs long enough for a new
+                    # exploration to be in flight at EOF. Measure the first
+                    # downshift before that unrelated trial starts.
+                    size=(12 if serialized else 24) << 20,
                     latency=0.08,
                     per_lane=1 << 20,
                     serialized=serialized,
@@ -1639,23 +5597,107 @@ class CurlTransport(unittest.TestCase):
     def test_cached_bursts_still_learn_and_downshift(self):
         # A timed consumer spends most wall time with a full ring. Capacity
         # must accumulate actual active transfers across those idle gaps.
-        # Long enough for an exploration disturbed once to be retried.
-        with Origin(size=12 << 20, latency=0.02, per_lane=256 << 10) as origin:
-            player = Player(LIBRARY, **{"ao-null-untimed": "no",
-                                       "initial_requests": "4",
-                                       "delivery_bitrate": "1536000"})
-            try:
-                result = player.play(origin.url,
-                    loaded=lambda current: current.configure(2, delivery_bitrate=1536000.0))
-                metrics = result["metrics"]
-                points = metrics["concurrency-samples"]
-                self.assertGreater(metrics["capacity-samples"], 0)
-                self.assertLess(metrics["selected-requests"], 4)
-                four = next(point for point in points if point["requests"] == 4)
-                self.assertGreater(four["capacity-bytes-per-second"],
-                                   metrics["average-received-bytes-per-second"] * 1.5)
-            finally:
-                player.close()
+        # A hiccup of the machine while three requests are compared with four
+        # rightly leaves four in place, and the film may end before the next
+        # comparison. Give it another film then.
+        for _attempt in range(3):
+            with Origin(size=12 << 20, latency=0.02, per_lane=256 << 10) as origin:
+                player = Player(LIBRARY, **{"ao-null-untimed": "no",
+                                           "initial_requests": "4",
+                                           "delivery_bitrate": "1536000"})
+                def decided(metrics, player=player):
+                    return metrics["selected-requests"] < 4 and \
+                        "trial" in (player.get("curl-link-readings") or {})
+
+                try:
+                    result = player.play(origin.url, until=decided,
+                        loaded=lambda current: current.configure(2, delivery_bitrate=1536000.0))
+                    trial = player.get("curl-link-readings")["trial"]
+                finally:
+                    player.close()
+            metrics = result["metrics"]
+            points = metrics["concurrency-samples"]
+            self.assertGreater(metrics["capacity-samples"], 0)
+            four = next(point for point in points if point["requests"] == 4)
+            self.assertGreater(four["capacity-bytes-per-second"],
+                               metrics["average-received-bytes-per-second"] * 1.5)
+            if metrics["selected-requests"] < 4:
+                break
+        self.assertLess(metrics["selected-requests"], 4)
+        self.assertNotEqual(trial["connections"], trial["trial-connections"])
+        for when in ("before", "during", "after"):
+            self.assertGreater(trial[f"bytes-per-second-{when}"], 128 << 10)
+
+
+# Seconds of the longer tests, measured on a desktop with eight parts side by
+# side. They only balance the parts of --part.
+SECONDS = {
+    "a_jump_while_held_up_keeps_the_deadline": 27,
+    "a_slow_machine_asks_for_nothing_twice": 12,
+    "a_slow_machine_opens_a_film": 17,
+    "the_end_is_found_without_the_end_of_the_last_reply": 10,
+    "a_held_up_player_replaces_a_silent_full_reply": 9,
+    "negative_scaling_downshifts_even_below_demand": 48,
+    "cached_bursts_still_learn_and_downshift": 45,
+    "a_long_outage_does_not_end_a_single_request": 41,
+    "an_episode_prepared_long_before_takes_its_settings": 39,
+    "adapts_per_lane_limit_and_reverts_serialization": 37,
+    "cache_pause_bounds_busy_server_with_media_in_hand": 37,
+    "the_front_is_asked_for_before_what_lies_behind": 37,
+    "a_frozen_player_goes_on_with_new_connections": 36,
+    "rejected_downshift_does_not_repeat_below_demand": 32,
+    "sound_alone_still_needs_the_whole_film_file": 31,
+    "used_up_traffic_ends_the_film": 30,
+    "refusal_keeps_serving_connections_and_remembers_the_origin": 27,
+    "player_reports_playback_state_to_transport": 25,
+    "a_film_that_left_http2_learns_the_connection_limit": 22,
+    "an_old_outage_does_not_end_the_film_later": 22,
+    "an_outage_is_no_connection_limit": 22,
+    "the_first_http1_requests_keep_the_learned_limit": 18,
+    "full_main_cache_does_not_hide_busy_external_audio": 17,
+    "slow_front_with_an_idle_connection_below_the_server_limit": 17,
+    "pause_does_not_consume_the_outage_limit": 17,
+    "pause_seek_reopen_lifetime": 17,
+    "transport_control_epochs_facts_and_background_traffic": 17,
+    "corrective_seeks_do_not_restart_an_outage": 16,
+    "exhausted_server_errors_are_not_eof": 16,
+    "link_probe_keeps_to_its_budget": 16,
+    "a_long_outage_does_not_end_parallel_requests": 15,
+    "fallback_restarts_at_the_first_unread_byte": 15,
+    "a_full_link_is_not_a_long_path": 14,
+    "a_long_outage_does_not_end_a_jump": 14,
+    "an_idle_connection_finishing_during_a_trial": 8,
+    "a_subtitle_does_not_outrun_a_film_that_has_just_begun": 13,
+    "an_outage_during_the_opening_does_not_end_the_film": 13,
+    "link_trace_and_probe_do_not_outlive_the_stream": 13,
+    "a_trickling_head_resumes_only_its_validated_suffix": 12,
+    "a_load_waits_for_a_preconnect_no_longer_than_its_setup_took": 11,
+    "an_early_quick_answer_does_not_count_forever": 11,
+    "silent_reuse_while_another_range_waits_to_retry": 11,
+    "sustained_per_connection_limit_refills_in_one_step": 11,
+    "old_path_closes_while_the_new_one_serves": 10,
+}
+# On a busy machine a fast server looks slow, and the player is right to open
+# more connections.
+ALONE = {"slow_lan_origin_keeps_one_streaming_request"}
+
+
+def part_names(part):
+    """The tests of part "3/16", or of the part "alone" for a quiet machine."""
+    names = [name.removeprefix("test_") for name in unittest.defaultTestLoader.getTestCaseNames(CurlTransport)]
+    if missing := (ALONE | SECONDS.keys()).difference(names):
+        raise SystemExit(f"no such test: {', '.join(sorted(missing))}")
+    if part == "alone":
+        return sorted(ALONE)
+    index, count = map(int, part.split("/"))
+    if not 1 <= index <= count <= len(names):
+        raise SystemExit(f"no part {part}")
+    # The longest first, each to the part with the least so far.
+    parts = [(0, n, []) for n in range(count)]
+    for name in sorted(set(names) - ALONE, key=lambda name: (-SECONDS.get(name, 4), name)):
+        load, n, chosen = min(parts, key=lambda entry: entry[:2])
+        parts[n] = (load + SECONDS.get(name, 4), n, [*chosen, name])
+    return parts[index - 1][2]
 
 
 def benchmark(library):
@@ -1701,10 +5743,13 @@ if __name__ == "__main__":
     parser.add_argument("--libmpv", required=True)
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--lan-report", type=pathlib.Path)
+    parser.add_argument("--part", help='INDEX/COUNT of the tests, or "alone"')
     args, remaining = parser.parse_known_args()
     LIBRARY = str(pathlib.Path(args.libmpv).resolve())
     LAN_REPORT = args.lan_report
     if args.benchmark:
         benchmark(LIBRARY)
     else:
+        if args.part:
+            remaining += [f"CurlTransport.test_{name}" for name in part_names(args.part)]
         unittest.main(argv=[__file__, *remaining])

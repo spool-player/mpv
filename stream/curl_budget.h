@@ -10,6 +10,7 @@ struct mp_curl_budget {
 };
 uint64_t mp_curl_budget_committed(const struct mp_curl_budget *b);
 uint64_t mp_curl_budget_raw_available(const struct mp_curl_budget *b);
+uint64_t mp_curl_budget_socket_available(const struct mp_curl_budget *b);
 bool mp_curl_budget_reserve_raw(struct mp_curl_budget *b, uint64_t bytes);
 bool mp_curl_budget_reserve_socket(struct mp_curl_budget *b, uint64_t bytes);
 void mp_curl_budget_release_raw(struct mp_curl_budget *b, uint64_t bytes);

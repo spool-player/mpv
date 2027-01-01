@@ -386,6 +386,7 @@ class Origin:
         self.fault_start = fault_start  # or only a request starting exactly here
         self.handshake_delay = handshake_delay  # seconds a TLS connection waits to be accepted
         self.head_delay = head_delay  # seconds before a HEAD is answered; math.inf: never
+        self.head_status = 200
         self.replaced = False
         self.resumed: list[bool] = []  # per TLS request: did the handshake resume a session
         self.peers: list[tuple[str, int]] = []  # per GET: the client end of its connection
@@ -470,7 +471,7 @@ class Origin:
                             pass
                     return
                 time.sleep(origin.head_delay)
-                self.send_response(200)
+                self.send_response(origin.head_status)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
@@ -4956,6 +4957,30 @@ class CurlTransport(unittest.TestCase):
                 self.assertFalse(any(auth for method, auth in origin.authorizations if method == "HEAD"))
                 if parallel:
                     self.assertTrue(set(origin.heads) & set(origin.peers[1:]))
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_connections_opened_early_carry_a_distant_opening(self):
+        # Automatic decides with the first answer to use separate connections.
+        # These are there by then, also on a server that forbids its root page.
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        if self.repeated_far_away(200):
+            return
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            make_certificate(tls)
+            options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                       "curl-parallel-requests": "12", "curl-max-request-size": "1MiB",
+                       "curl-buffer-size": "4MiB", "tls-ca-file": tls / "cert.pem", "tls-verify": "yes"}
+            with Origin(size=24 << 20, latency=.005, per_lane=4 << 20, tls=tls,
+                        handshake_delay=.001, nagle=False) as origin, \
+                    contextlib.closing(Player(LIBRARY, **options)) as player:
+                origin.payload = origin.pcm
+                origin.head_status = 403
+                player.configure(1, max_requests=12, delivery_bitrate=60000000.)
+                player.play(origin.url, timeout=40, until=lambda m: len(origin.peers) >= 9)
+                self.assertGreaterEqual(len(origin.heads), 7)
+                self.assertGreaterEqual(len(set(origin.peers[1:9]) & set(origin.heads)), 7)
 
     def test_a_preconnect_carries_the_first_request(self):
         # The app knows the server before it knows the file. The connection it

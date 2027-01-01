@@ -656,6 +656,8 @@ struct priv {
     bool probed;
     bool stream_ok;
 
+    int opening_status; // of the first answer on an early connection
+
     // Shared state, protected by mtx.
     mp_mutex mtx;
     mp_cond cond;
@@ -2053,10 +2055,12 @@ static void plan_restart(struct priv *p)
 {
     const struct mp_curl_playback_state *state = &p->ctx->playback_state;
     double rate = p->ctx->media_bitrate / (8 * (state->speed > 0 ? state->speed : 1));
-    // Extra room for sustained transfer must not enlarge the seek prefix.
-    uint64_t room = p->ctx->budget.baseline + (p->range_grant ? 0 : p->ctx->budget.desired_extra);
+    uint64_t room = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
+    // At the opening nobody knows the pictures yet. A distant film cannot
+    // ask for the rest of its first ones without another round trip.
+    double fps = state->video_fps > 0 || !p->range_grant ? state->video_fps : 24;
     uint64_t need = mp_curl_restart_bytes(rate, state->cache_wait_seconds,
-                                          state->video_fps, p->decoder_bytes, room);
+                                          fps, p->decoder_bytes, room);
     p->restart_end = need ? p->request_start + need : 0;
 }
 
@@ -3052,9 +3056,16 @@ static MP_THREAD_VOID curl_thread(void *arg)
                     *link = warm->next;
                     if (warm->opening) {
                         long status = 0;
+                        ref->p->next_service_ns = 0; // give it a piece
                         curl_easy_getinfo(ref->handle, CURLINFO_RESPONSE_CODE, &status);
-                        if (result != CURLE_OK || status == 403 || status == 429 || status == 503 || status == 509) {
-                            opening_refused(ref->p, status == 403 || status == 429 || status == 503 || status == 509);
+                        // Many servers forbid their root page. That
+                        // refuses a connection only if others may see it.
+                        int *first = &ref->p->opening_status;
+                        *first = *first ? *first : status;
+                        bool refused = status == 429 || status == 503 || status == 509 ||
+                                       (status != *first && (status == 403 || *first == 403));
+                        if (result != CURLE_OK || refused) {
+                            opening_refused(ref->p, refused);
                             clear_warm_requests(ref->p);
                         }
                     }
@@ -3122,10 +3133,11 @@ static MP_THREAD_VOID curl_thread(void *arg)
                         next_retry = MPMIN(next_retry, p->retry.resume_ns);
                 }
             }
+            // The distance is known as soon as the first connection stands.
+            if (!p->opening_planned && !p->probed)
+                warm_opening(p);
             if (service_now >= p->next_service_ns) {
                 p->next_service_ns = service_now + RATE_BUCKET_NS;
-                if (!p->opening_planned && !p->probed)
-                    warm_opening(p);
                 bool doubt = ask_silent_anew(p, service_now);
                 if (!doubt)
                     rescue_primary(p, service_now);
@@ -3895,7 +3907,7 @@ static void apply_playback_state(struct curl_ctx *ctx)
                 uint64_t used = p->delivered_bytes - p->seek_reader_start;
                 mp_mutex_unlock(&p->mtx);
                 if (used > (uint64_t)state.fw_bytes)
-                    p->decoder_bytes = MPMIN(used - state.fw_bytes, ctx->budget.baseline);
+                    p->decoder_bytes = MPMIN(used - state.fw_bytes, ctx->budget.baseline + ctx->budget.desired_extra);
             }
             p->restart_end = 0;
             p->seek_pending = false;
@@ -6976,7 +6988,7 @@ static bool opening_refused(struct priv *p, bool remember)
         struct origin_state *origin = &origins[i];
         if (!strcmp(origin->key, p->origin)) {
             origin->refused_opening |= remember;
-            refused = origin->refused_opening || (!p->http_mode && origin->h2_seen) || (origin->connections &&
+            refused = origin->refused_opening || (origin->connections &&
                 (!origin->close_limit_ns || mp_time_ns() < origin->close_limit_ns));
             break;
         }
@@ -7027,6 +7039,16 @@ static void warm_opening(struct priv *p)
         curl_easy_getinfo(p->curl, CURLINFO_NAMELOOKUP_TIME_T, &resolved) == CURLE_OK &&
         connected > resolved)
         rtt = (connected - resolved) / 1000.;
+#if HAVE_SOCKET_PROBES
+    // curl tells only after the TLS handshake.
+    for (int n = 0; rtt <= 0 && n < MP_CURL_MAX_SOCKETS; n++) {
+        struct curl_socket_info *socket = &ctx->sockets[n];
+        if (socket->fd != CURL_SOCKET_BAD && socket->tcp && !elsewhere(p, socket))
+            record_link(ctx, socket, mp_time_ns(), MP_CURL_AWAITING_HEADERS);
+    }
+    if (rtt <= 0)
+        rtt = shortest_rtt_ms(p);
+#endif
     if (rtt <= 0)
         return;
     p->opening_planned = true;
@@ -7039,6 +7061,18 @@ static void warm_opening(struct priv *p)
     };
     int count = mp_curl_controller_startup_requests(NULL, &input);
     count = MPMIN(count, 1 + spare_connections(p));
+    // The loan for the first batch has to be there with the first answer.
+    struct mp_curl_range_plan plan = mp_curl_playback_range(demand / 8, rtt / 1000, count,
+                                                            p->opts->max_request_size, 0);
+    p->range_grant = 8 * plan.batch;
+    // So far away and at this rate automatic would leave HTTP/2 with the first
+    // answer. Open these connections where the film will look for them.
+    if (count > 1 && !p->http_mode && !p->auto_h3_active && !strncmp(p->url, "https://", 8)) {
+        p->auto_prefer_h1 = true;
+        p->last_reason = MP_CURL_REASON_PROTOCOL;
+        select_stream_pool(p);
+        count += count < p->lane_limit; // in place of the one that stays behind
+    }
     for (int n = 1; n < count; n++) {
         struct warm_request *warm = ta_znew(NULL, struct warm_request);
         if (!warm)

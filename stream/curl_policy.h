@@ -16,6 +16,10 @@
 int64_t mp_curl_read_deadline(int64_t now, double buffer_seconds, bool paused_for_cache);
 int64_t mp_curl_seek_deadline(int64_t now, int64_t deadline, bool pending);
 
+// Time until one more connection is tried after a refusal. `refused` says
+// that the last such attempt was refused as well.
+int64_t mp_curl_probe_wait(int64_t wait, bool refused);
+
 // Estimate payload room only when TCP_INFO lacks the advertised window.
 int64_t mp_curl_linux_window(int64_t advertised, int64_t buffer, int64_t scale,
                              int64_t cap, int64_t active_bytes);

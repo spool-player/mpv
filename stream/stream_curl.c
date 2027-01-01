@@ -433,6 +433,7 @@ struct server_retry {
     int pending;
     int lanes, requests;  // before the first refusal
     bool primary, peer_served, must_wait;
+    bool after;           // the wait comes from Retry-After
     bool limited;         // the server said so: 403 or 429
     bool outage;          // a retry failed too, and nobody was served meanwhile
 };
@@ -550,6 +551,8 @@ struct priv {
     int lane_limit;
     int64_t recover_lane_ns, last_body_ns;
     int64_t restored_ns;
+    int64_t probe_wait_ns;
+    bool lane_probed;          // the ceiling rose since the last refusal
     int64_t next_spare_ns;
     int spares_opened;
     int recover_requests;
@@ -1354,7 +1357,9 @@ static void limit_lanes(struct priv *p, int limit, int64_t now)
         p->recover_requests = p->selected_requests;
     p->lane_limit = MPCLAMP(limit, 1, p->lane_limit);
     p->selected_requests = MPMIN(p->selected_requests, p->lane_limit);
-    p->recover_lane_ns = now + MP_TIME_S_TO_NS(60);
+    p->probe_wait_ns = mp_curl_probe_wait(p->probe_wait_ns, p->lane_probed);
+    p->lane_probed = false;
+    p->recover_lane_ns = now + p->probe_wait_ns;
     if (p->ctx->stream_id == p->stream_id)
         p->ctx->selected_requests = p->selected_requests;
     p->phase_invalid = true;
@@ -2647,12 +2652,16 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 } else {
                     // A batch of refused connections can leave one socket
                     // delivering normally. Reuse it as soon as it is free.
-                    // A retry of the same hole or Retry-After always waits.
-                    bool survivor = p->retry.peer_served && p->lane_limit == 1 &&
+                    // A retry of the same hole always waits. Retry-After is
+                    // the answer to the connection that was one too many, so
+                    // the others only let the burst of refusals end.
+                    bool burst = service_now - p->retry.refusal_ns < MP_TIME_MS_TO_NS(250);
+                    bool survivor = p->retry.peer_served &&
+                                    (p->lane_limit == 1 || (p->retry.after && !burst)) &&
                                     p->retry.pending && !p->retry.must_wait;
                     if (p->retry.resume_ns && (service_now >= p->retry.resume_ns || survivor)) {
                         p->retry.resume_ns = 0;
-                        p->retry.must_wait = false;
+                        p->retry.must_wait = p->retry.after = false;
                         if (p->retry.primary && !p->primary_ref.pool)
                             start_request(p);
                         p->next_service_ns = 0;
@@ -5490,9 +5499,13 @@ static void fill_dynamic(struct priv *p)
         !p->retry.pending && !p->ctx->playback_paused && p->ctx->buffer_seconds >= 8)
     {
         p->lane_limit++;
+        // The previous probe was not refused.
+        if (p->lane_probed)
+            p->probe_wait_ns = mp_curl_probe_wait(0, false);
+        p->lane_probed = true;
         // Spares and a second request after a jump are allowed again at 0.
         p->recover_lane_ns = p->lane_limit < p->opts->parallel_requests
-            ? now + MP_TIME_S_TO_NS(60) : 0;
+            ? now + p->probe_wait_ns : 0;
         origin_connections(p, 0, now);
         if (p->selected_requests == p->lane_limit - 1 &&
             p->selected_requests < p->recover_requests)
@@ -6118,7 +6131,11 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
                                         : MP_TIME_S_TO_NS(opening ? 5 : 15);
     if (after > 0)
         delay = MP_TIME_S_TO_NS(after > MP_TIME_NS_TO_S(left) ? MPMIN(4, after) : after);
-    p->retry.must_wait |= !extra || after > 0 || *attempts > 0;
+    p->retry.must_wait |= !extra || *attempts > 0;
+    p->retry.after |= after > 0;
+    if (extra && after > 0)
+        p->recover_lane_ns = MPMAX(p->recover_lane_ns,
+                                   now + MP_TIME_S_TO_NS(MPMIN(after, 3600)));
     bool *pending = range ? &range->retry_pending : &p->retry.primary;
     if (!*pending) {
         *pending = true;

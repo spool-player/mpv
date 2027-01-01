@@ -1127,6 +1127,27 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(metrics["selected-requests"], 2)
             self.assertGreaterEqual(metrics["consumer-delivered-bytes"], len(origin.payload))
 
+    def test_retry_after_leaves_the_admitted_connections_alone(self):
+        with Origin(size=4 << 20, latency=.02, per_lane=2 << 20, etag='"file"') as origin:
+            refused = []
+
+            def reject(path, start):
+                # A reply counts until its handler has returned.
+                if not origin.admission.wait_for(lambda: origin.active < 2, timeout=.02):
+                    refused.append(start)
+                    return 429, 10
+
+            origin.reject = reject
+            origin.payload = origin.pcm
+            options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                       "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                result = player.play(origin.url, timeout=20)
+            self.assertTrue(refused)
+            self.assertLessEqual(len(refused), 3)
+            self.assertLess(result["seconds"], 9)
+            self.assertEqual(result["metrics"]["selected-requests"], 2)
+
     def test_refused_parallel_range_falls_back_before_refresh(self):
         # WAV probing also seeks while a request is active. A strict server
         # can still count the cancelled request when that seek reaches it.

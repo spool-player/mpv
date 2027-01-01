@@ -4686,12 +4686,11 @@ static void size_ranges(struct priv *p)
     if ((p->next_schedule == p->primary_end && (lanes > 1 || p->primary_done)) ||
         (p->retry.pending && p->lane_limit < p->opts->parallel_requests))
         p->segment_size = MPMAX(p->segment_size, initial_range_size(p, lanes));
-    double path_rtt_ms = shortest_rtt_ms(p);
-    // Keep the leading pieces short. A distant path or a batch
-    // covering less than 100 ms of playback needs more in flight.
-    // A lone slow handshake says nothing about the film's demand.
+    // Once the decoder prefix is on its way, fill the reserve with
+    // a full automatic batch even on a short path. A fixed count uses
+    // the measured path below, independent of this startup policy.
     if (p->building_reserve && lanes > 1 && !p->controller.preferred &&
-        (path_rtt_ms >= 35 || p->ctx->media_bitrate / 8 * .1 > p->segment_size * lanes) &&
+        !p->opts->fixed_requests &&
         (p->primary_ref.http_version == 11 || p->auto_prefer_h1 || p->split_h2) &&
         p->ordered_pos - p->primary_end >= p->segment_size && p->next_schedule >= p->restart_end)
     {
@@ -4699,6 +4698,7 @@ static void size_ranges(struct priv *p)
         uint64_t per_lane = mp_curl_range_share(batch, 1, lanes);
         p->segment_size = MPMAX(p->segment_size, MPMIN(p->opts->max_request_size, per_lane));
     }
+    double path_rtt_ms = shortest_rtt_ms(p);
     double ttfb_ms = shorter(p->least_ttfb_ms, p->least_ttfb_before_ms);
     ttfb_ms = ttfb_ms > 0 ? ttfb_ms : p->ttfb_ms;
     // Grow early during startup or from provisional capacity only on a

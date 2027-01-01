@@ -3188,6 +3188,11 @@ class CurlTransport(unittest.TestCase):
             player.play(origin.url, loaded=jump, timeout=18)
             self.assertEqual(len(counts), 2, counts)
             self.assertGreaterEqual(counts[1], counts[0])
+            # The decoder prefix stays short. Even on a short path
+            # following requests must carry a full batch between them.
+            after = [end - start for start, end in origin.requests
+                     if start > 37 * 192000 * 4 + (256 << 10)]
+            self.assertGreaterEqual(max(after), (1 << 20) // counts[1])
 
     def test_sustained_per_connection_limit_refills_in_one_step(self):
         # 60 Mbit/s of PCM, each connection delivers at most 6 Mbit/s.

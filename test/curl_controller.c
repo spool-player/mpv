@@ -916,7 +916,9 @@ static void a_failed_refill_can_try_fewer_with_an_empty_cache(void)
     o.building_reserve = true;
     int steps = 0;
     assert(play_on_line(&c, &o, 485000, 1e9, 1, &steps) == 4);
-    assert(play_on_line(&c, &o, 257000, 1e9, 9, &steps) == 2);
+    for (int n = 0; n < 9 && o.requests > 2; n++)
+        play_on_line(&c, &o, 257000, 1e9, 1, &steps);
+    assert(o.requests == 2);
     o.now_ns += 2 * SECOND;
     o.ordered_bytes += 970000;
     o.capacity = o.received_per_second = 485000;

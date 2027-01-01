@@ -89,7 +89,9 @@ static void test_cache(void)
     for (int i = 0; i <= 40; i++)
         starfish_sample(&d, i * 0.25, 0, 1, 0, 8000);
     assert_true(d.rate == 0);
-    for (int i = 1; i <= 6; i++)
+    // A full second at 120% after a long gap is sufficient. Do not
+    // include another half-second of the preceding outage in that rate.
+    for (int i = 1; i <= 4; i++)
         starfish_sample(&d, 10 + i * 0.25, 0.5, 1, i * 300, 8000);
     assert_true(starfish_refill(4, 1, d.rate) == 1);
     starfish_sample(&d, 12, 1, 2, 0, 0);

@@ -40,9 +40,12 @@ static inline void starfish_sample(struct starfish_delivery *d, double now,
         d->count = 0;
         d->stream = stream;
     }
+    // Keep the closest sample at least a second old. Discard a stale
+    // window entirely after a pause or long gap in the measurements.
     int skip = 0;
     while (skip < d->count && (now - d->samples[skip].time > 1.6 ||
-                              d->count - skip == 8))
+                              d->count - skip == 8 ||
+                              (skip + 1 < d->count && now - d->samples[skip + 1].time >= 1)))
         skip++;
     for (int i = skip; skip && i < d->count; i++)
         d->samples[i - skip] = d->samples[i];

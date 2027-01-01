@@ -145,6 +145,7 @@ struct mp_curl_metrics {
     int64_t requests_per_stream;
     int64_t range_bytes;
     int64_t ring_bytes;
+    int64_t outstanding_range_bytes;
     int64_t started_requests;
     int64_t finished_requests;
     int64_t failed_requests;

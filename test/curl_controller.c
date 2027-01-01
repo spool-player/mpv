@@ -533,6 +533,16 @@ static void sixteen_cold_sockets_can_cover_a_distant_remux(void)
     }
 }
 
+static void a_faster_idle_connection_alone_does_not_justify_a_race(void)
+{
+    // Another request has finished, but this reply is still progressing.
+    assert(!mp_curl_near_race(.010, .100, 0));
+    // A delay already covered by playable data costs the viewer nothing.
+    assert(!mp_curl_near_race(.150, .100, 2));
+    assert(mp_curl_near_race(.150, .100, 0));
+    assert(mp_curl_near_race(.150, .100, .100));
+}
+
 static void a_race_goes_to_a_connection_that_has_shown_more(void)
 {
     const int64_t rtt = 2 * SECOND / 5;
@@ -1766,6 +1776,7 @@ int main(void)
     a_refill_divides_the_same_bytes_across_more_lanes();
     a_cache_stop_hides_the_deficit_in_the_buffer_slope();
     widen_only_for_independent_sockets_on_a_distant_path();
+    a_faster_idle_connection_alone_does_not_justify_a_race();
     a_race_goes_to_a_connection_that_has_shown_more();
     a_piece_fits_the_window_of_its_connection();
     refill_counts_the_space_already_promised_to_ranges();

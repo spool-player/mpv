@@ -3014,6 +3014,38 @@ class CurlTransport(unittest.TestCase):
             later = [end - start for start, end in origin.requests if start >= 9 << 20]
             self.assertLessEqual(max(later), 512 << 10)
 
+    def test_ordinary_reordering_does_not_replace_the_pool(self):
+        # Delayed tails let later ranges finish first. A duplicate would
+        # still be waiting for its own headers when the original finishes.
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "curl-parallel-requests": 8, "curl-buffer-size": "4MiB",
+                   "curl-max-request-size": "128KiB"}
+        with Origin(size=24 << 20, latency=.05, per_lane=32 << 20, etag='"film"', nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            delayed = []
+
+            def stagger(handler, start, end):
+                if start < 2 << 20 or start // (128 << 10) % 8 or end - start < 65536:
+                    return False
+                delayed.append(start)
+                handler.send_response(206)
+                handler.send_header("ETag", origin.etag)
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                handler.send_header("Content-Length", str(end - start))
+                handler.end_headers()
+                handler.wfile.write(origin.payload[start:start + 16384])
+                time.sleep(.035)
+                handler.wfile.write(origin.payload[start + 16384:end])
+                return True
+
+            origin.range_response = stagger
+            player.configure(1, max_requests=8, fixed_requests=8, http_mode=2, delivery_bitrate=60000000)
+            result = player.play(origin.url, timeout=20)
+            self.assertGreater(len(delayed), 8)
+            self.assertLessEqual(len(set(origin.peers)), 10)
+            self.assertLessEqual(result["metrics"]["sockets-opened"], 10)
+
     def test_sixteen_connections_do_not_wait_for_one_trickling_range(self):
         # One admitted connection takes about two seconds for a piece.
         # Further data arriving every 20 ms keeps its inactivity clock fresh.

@@ -4930,14 +4930,8 @@ static void size_ranges(struct priv *p)
     int lanes = MPCLAMP(p->selected_requests, 1, 16);
     // The previous batch covered the path, not each individual lane.
     // Rebalance future ranges only. In-flight ranges keep their offsets.
-    // While the first count is still being found no batch has covered
-    // anything, and a near path would keep the small ranges for good.
-    if (p->segment_lanes && p->segment_lanes != lanes) {
-        uint64_t per_lane = mp_curl_range_share(p->segment_size, p->segment_lanes, lanes);
-        uint64_t room = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
-        uint64_t limit = MPMIN(p->opts->max_request_size, MPMAX(64 << 10, room / (2 * lanes)));
-        p->segment_size = MPMIN(per_lane, limit);
-    }
+    p->segment_size = mp_curl_range_for_count(p->segment_size, p->segment_lanes, lanes,
+        p->ctx->budget.baseline + p->ctx->budget.desired_extra, p->opts->max_request_size);
     // Startup can raise the count and end in the same step.
     p->segment_lanes = p->startup ? 0 : lanes;
     // Only the requests actually starting share the ring. A ceiling of

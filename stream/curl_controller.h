@@ -92,7 +92,7 @@ struct mp_curl_controller {
     double baseline_cost, candidate_cost;
     // A measured deficit invalidates smaller counts on this stream.
     int refill_floor;
-    int64_t lane_second, growing_since_ns;
+    int64_t lane_second;
     double lane_rate[10];
     int preferred;
     double preferred_demand;

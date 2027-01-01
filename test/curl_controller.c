@@ -800,6 +800,59 @@ static void refill_uses_the_sustained_lane_rate(void)
     assert(c.target_requests == 13 && c.action == MP_CURL_RESTORE);
 }
 
+static void a_restored_count_can_refill_before_the_next_trial(void)
+{
+    struct mp_curl_observation o = observation(8);
+    o.max_requests = 16;
+    o.demand_bps = 60000000;
+    o.received_per_second = 35000000 / 8;
+    o.buffer_seconds = 1;
+    o.prefix_incomplete = o.reorder_growing = true;
+    struct mp_curl_controller c = {.state = MP_CURL_RETIRING, .target_requests = 8};
+    // An unfinished change of generation still owns its requests.
+    o.resources_valid = false;
+    mp_curl_controller_tick(&c, &o);
+    assert(c.target_requests == 8);
+    o.resources_valid = true;
+    o.now_ns += SECOND / 4;
+    mp_curl_controller_tick(&c, &o);
+    assert(c.target_requests == 16 && c.state == MP_CURL_OBSERVE);
+    assert(c.refill_ns == o.now_ns && !c.experiment);
+}
+
+static void a_short_reserve_needs_at_least_one_full_step(void)
+{
+    struct mp_curl_observation o = observation(8);
+    o.max_requests = 16;
+    o.demand_bps = 60000000;
+    o.received_per_second = 50000000 / 8;
+    o.buffer_seconds = 1;
+    struct mp_curl_controller c = {0};
+    // One second at 50 Mbit/s would predict only twelve lanes.
+    mp_curl_controller_tick(&c, &o);
+    assert(c.target_requests == 16 && c.refill_floor == 16);
+}
+
+static void a_rising_reserve_is_not_yet_full(void)
+{
+    struct mp_curl_observation o = observation(16);
+    o.max_requests = 16;
+    o.demand_bps = 60000000;
+    o.received_per_second = 20000000;
+    struct mp_curl_controller c = {.refill_floor = 16};
+    for (int n = 0; n < 7; n++) {
+        o.buffer_seconds = 3 + n * .5;
+        o.ordered_bytes += o.received_per_second;
+        o.now_ns += SECOND;
+        mp_curl_controller_tick(&c, &o);
+        assert(mp_curl_controller_best(&c, 16) == 16);
+    }
+    o.buffer_seconds = 8;
+    o.now_ns += SECOND;
+    mp_curl_controller_tick(&c, &o);
+    assert(mp_curl_controller_best(&c, 16) < 16);
+}
+
 static void recovery_cannot_restore_a_smaller_burst_count(void)
 {
     // Eight delivered 57 Mbit/s earlier. At 13 only eleven lanes
@@ -957,6 +1010,9 @@ int main(void)
     refill_uses_the_sustained_lane_rate();
     early_burst_cannot_undo_a_measured_refill();
     independent_lanes_need_a_reserve_before_a_trial();
+    a_restored_count_can_refill_before_the_next_trial();
+    a_short_reserve_needs_at_least_one_full_step();
+    a_rising_reserve_is_not_yet_full();
     recovery_cannot_restore_a_smaller_burst_count();
     interrupted_trial_must_serve_the_reader();
     seek_leaves_the_old_trial_behind();

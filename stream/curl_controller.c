@@ -331,6 +331,11 @@ static bool current_epoch(struct mp_curl_controller *c, const struct mp_curl_obs
 
 static bool rejected(const struct mp_curl_count_evidence *e, const struct mp_curl_observation *o);
 
+static bool reserve_full(const struct mp_curl_observation *o)
+{
+    return o->cache_target_reached || o->buffer_seconds >= ample_buffer_seconds;
+}
+
 // Do not undo a refill on the strength of an old burst. Count only
 // fully busy seconds, once each. The lower quartile must cover demand
 // even at the smaller count, and the reserve must have recovered.
@@ -340,11 +345,6 @@ static void review_refill(struct mp_curl_controller *c, const struct mp_curl_obs
         return;
     bool usable = o->buffer_valid && !o->paused && !o->seeking && !o->retrying &&
         !o->foreign && !o->blocked && !o->overlap && !o->memory_pressure;
-    if (!usable || c->buffer_slope <= 0)
-        c->growing_since_ns = 0;
-    else if (!c->growing_since_ns)
-        c->growing_since_ns = o->now_ns;
-
     int64_t second = o->now_ns / SECOND;
     if (second == c->lane_second)
         return;
@@ -358,9 +358,7 @@ static void review_refill(struct mp_curl_controller *c, const struct mp_curl_obs
     if (!usable || !(o->demand_bps > 0) || o->profile.connections < 1)
         return;
     c->lane_rate[second % 10] = o->received_per_second / o->profile.connections;
-    bool full = o->cache_target_reached || o->buffer_seconds >= ample_buffer_seconds;
-    if (c->buffer_slope < 0 || (!full && (o->buffer_seconds < ample_buffer_seconds / 3 ||
-        !c->growing_since_ns || o->now_ns - c->growing_since_ns < 3 * SECOND)))
+    if (c->buffer_slope < 0 || !reserve_full(o))
         return;
 
     double rates[10];
@@ -391,18 +389,22 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
     // across a gap when even all the arriving bytes miss the demand.
     bool measured = o->received_per_second > 0 && o->profile.connections > 1 &&
         o->received_per_second < o->demand_bps / 8 && c->buffer_slope <= 0;
-    bool hungry = o->buffer_seconds < ample_buffer_seconds &&
+    // The worker has already restored the original lanes. Do not
+    // wait for another complete phase to acknowledge the retirement.
+    bool restored = measured && c->state == MP_CURL_RETIRING && c->target_requests == o->requests;
+    bool hungry = !reserve_full(o) &&
         (measured || o->capacity < o->demand_bps / 8 ||
          (o->buffer_seconds < 2 && o->capacity < 1.25 * o->demand_bps / 8));
     if (!hungry || (!measured && !(o->capacity > 0)) ||
-        !o->consumer_wanted || !o->buffer_valid || o->cache_target_reached || o->eof ||
+        !o->consumer_wanted || !o->buffer_valid || o->eof ||
         o->fixed_requests || o->paused || o->seeking || o->retrying || o->overlap ||
         o->blocked || o->memory_pressure || o->foreign || !o->resources_valid ||
         !o->network_wait_available || o->network_wait_ratio < .5 || o->storage_ratio >= .05 ||
         (o->worker_cpu_available && o->worker_cpu >= .7) ||
         o->requests < 1 || o->requests >= o->max_requests || o->max_requests > 16 ||
         !o->profile.range_bytes ||
-        c->state != MP_CURL_OBSERVE || c->experiment || c->action == MP_CURL_CANCEL_SUFFIX)
+        (c->state != MP_CURL_OBSERVE && !restored) || c->experiment ||
+        c->action == MP_CURL_CANCEL_SUFFIX)
     {
         c->refill_since_ns = 0;
         return;
@@ -420,7 +422,8 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
         // The current lanes are all serving. Skip the intermediate
         // counts when their sustained rate cannot cover playback.
         double per_connection = o->received_per_second / connections;
-        target = (int)clamp(ceil(1.25 * o->demand_bps / 8 / per_connection), 1, maximum);
+        double need = ceil(1.25 * o->demand_bps / 8 / per_connection);
+        target = (int)fmin(maximum, fmax(need, 2 * o->requests));
     } else {
         int need = mp_curl_connection_count(maximum, o->demand_bps, o->rtt_ms,
                                             o->ttfb_ms, 0, o->capacity / connections);
@@ -437,8 +440,10 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
         return;
     c->refill_since_ns = 0;
     c->refill_ns = o->now_ns;
-    if (measured)
+    if (measured) {
+        c->state = MP_CURL_OBSERVE;
         c->refill_floor = target;
+    }
     c->action = MP_CURL_RESTORE;
     c->reason = MP_CURL_REASON_DEMAND;
     c->target_requests = target;
@@ -940,7 +945,7 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
             candidate++;
         reason = MP_CURL_REASON_EXPLORE;
     }
-    if (independent && candidate < selected && c->buffer_slope < 0)
+    if (independent && candidate < selected && (!reserve_full(o) || c->buffer_slope < 0))
         return selected;
     if (candidate < c->refill_floor || candidate == selected ||
         rejected(&c->counts[candidate - 1], o))

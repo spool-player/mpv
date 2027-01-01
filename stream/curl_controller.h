@@ -169,7 +169,8 @@ uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64
 int mp_curl_restart_guard_ms(int64_t rtt_us, int64_t before, int64_t after);
 uint64_t mp_curl_restart_bytes(double rate, double wait, double fps,
                                uint64_t decoder, uint64_t room);
-uint64_t mp_curl_restart_piece(uint64_t limit, uint64_t left, uint64_t flight, uint64_t sum);
+uint64_t mp_curl_restart_piece(uint64_t limit, uint64_t left, uint64_t flight, uint64_t sum, int lanes);
+bool mp_curl_drain_tail(const struct mp_curl_flight *flight, int64_t now, int64_t rtt, uint64_t remaining);
 // The player needs this prefix for the next picture. Start it in offset
 // order as soon as the seek probe validates the new position.
 uint64_t mp_curl_seek_batch(uint64_t size, uint64_t scheduled, int lanes, uint64_t target);

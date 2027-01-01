@@ -1691,6 +1691,8 @@ static int mp_property_demuxer_cache_state(void *ctx, struct m_property *prop,
     node_map_add_flag(r, "idle", s.idle);
     node_map_add_int64(r, "total-bytes", s.total_bytes);
     node_map_add_int64(r, "fw-bytes", s.fw_bytes);
+    if (s.keyframe_interval > 0)
+        node_map_add_double(r, "video-keyframe-interval", s.keyframe_interval);
     if (s.file_cache_bytes >= 0)
         node_map_add_int64(r, "file-cache-bytes", s.file_cache_bytes);
     if (s.bytes_per_second > 0)
@@ -2013,6 +2015,8 @@ static int mp_property_curl_transport_metrics(void *ctx,
         node_map_add_int64(entry, "demand-bps", sample->demand_bps);
         node_map_add_int64(entry, "winner", sample->winner);
         node_map_add_double(entry, "ttfb-ms", sample->ttfb_ms);
+        if (sample->path_rtt_ms > 0)
+            node_map_add_double(entry, "path-rtt-ms", sample->path_rtt_ms);
         node_map_add_int64(entry, "updated-at-ms", sample->updated_ms);
         node_map_add_int64(entry, "source", sample->source);
         node_map_add_int64(entry, "samples", sample->samples);
@@ -2132,12 +2136,15 @@ static int mp_property_curl_link_readings(void *ctx, struct m_property *prop,
 static bool curl_sample_field(struct mpv_node *node, const char *key,
                               struct mp_curl_sample *sample)
 {
-    if (!strcmp(key, "ttfb-ms")) {
+    if (!strcmp(key, "ttfb-ms") || !strcmp(key, "path-rtt-ms")) {
         double value = node->format == MPV_FORMAT_DOUBLE ? node->u.double_
             : node->format == MPV_FORMAT_INT64 ? node->u.int64 : -1;
         if (!isfinite(value) || value < 0 || value > 600000)
             return false;
-        sample->ttfb_ms = value;
+        if (!strcmp(key, "path-rtt-ms"))
+            sample->path_rtt_ms = value;
+        else
+            sample->ttfb_ms = value;
         return true;
     }
     if (node->format != MPV_FORMAT_INT64 || node->u.int64 < 0)

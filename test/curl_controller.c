@@ -584,21 +584,25 @@ static void only_recent_delivery_earns_a_larger_piece(void)
     uint64_t busy = mp_curl_flight_bytes(&flight, SECOND + rtt, rtt);
     uint64_t idle = mp_curl_flight_bytes(NULL, SECOND, rtt);
     assert(busy == 256 * 1024 && idle == 14600);
+    assert(mp_curl_drain_tail(&flight, SECOND + 2 * rtt, rtt, busy));
+    assert(!mp_curl_drain_tail(&flight, SECOND + 2 * rtt, rtt, busy + 1));
+    assert(!mp_curl_drain_tail(&flight, SECOND + 4 * rtt, rtt, 1024));
+    assert(mp_curl_restart_piece(2 * MIB, MIB, busy, busy + 15 * idle, 16) == 64 * 1024);
     assert(mp_curl_flight_bytes(&flight, SECOND + 2 * rtt, rtt) == busy);
     assert(mp_curl_flight_bytes(&flight, SECOND + 4 * rtt, rtt) == busy / 2);
     assert(mp_curl_flight_bytes(&flight, SECOND + 5 * rtt, rtt) == busy / 4);
     assert(mp_curl_flight_bytes(&flight, SECOND + 11 * rtt, rtt) == idle);
     assert(mp_curl_flight_bytes(&flight, SECOND + 11 * rtt, 3 * rtt) == busy / 2);
     // Seven cold lanes have to cover the whole decoder and cache reserve.
-    uint64_t share = mp_curl_restart_piece(4 * MIB, 9 * MIB, idle, 7 * idle);
+    uint64_t share = mp_curl_restart_piece(4 * MIB, 9 * MIB, idle, 7 * idle, 7);
     assert(share * 7 >= 9 * MIB && share * 6 < 9 * MIB);
-    uint64_t fast = mp_curl_restart_piece(2 * MIB, 8 * MIB, busy, busy + idle);
-    uint64_t slow = mp_curl_restart_piece(2 * MIB, 8 * MIB, idle, busy + idle);
+    uint64_t fast = mp_curl_restart_piece(2 * MIB, 8 * MIB, busy, busy + idle, 2);
+    uint64_t slow = mp_curl_restart_piece(2 * MIB, 8 * MIB, idle, busy + idle, 2);
     assert(fast > slow && fast <= 2 * MIB && slow <= 512 * 1024);
     // Where the picture depends on part of one more range, fetch a
     // whole small piece. It must not wait behind another large transfer.
-    assert(mp_curl_restart_piece(2 * MIB, 230000, busy, busy) == 256 * 1024);
-    assert(mp_curl_restart_piece(64 * 1024, 230000, busy, busy) == 64 * 1024);
+    assert(mp_curl_restart_piece(2 * MIB, 230000, busy, busy, 1) == 256 * 1024);
+    assert(mp_curl_restart_piece(64 * 1024, 230000, busy, busy, 1) == 64 * 1024);
     mp_curl_flight_add(&flight, SECOND + 5 * rtt, rtt, 1000);
     assert(mp_curl_flight_bytes(&flight, SECOND + 5 * rtt, rtt) == idle);
 }

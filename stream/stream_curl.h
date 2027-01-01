@@ -129,7 +129,7 @@ struct mp_curl_protocol_metrics {
 struct mp_curl_sample {
     int requests, http_version, source, winner;
     int64_t range_bytes, ordered_bps, updated_ms, samples, demand_bps;
-    double ttfb_ms;
+    double ttfb_ms, path_rtt_ms;
 };
 
 struct mp_curl_metrics {

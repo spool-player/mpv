@@ -977,8 +977,8 @@ static void sync_audio_to_starfish_clock(struct MPContext *mpctx)
 
     double av_diff = audio_pts - video_pts + opts->audio_delay;
     if (mpctx->starfish_audio_sync_resync_pending) {
-        MP_VERBOSE(
-            mpctx, "Starfish post-seek sync check audio=%f video=%f diff=%f\n", audio_pts, video_pts, av_diff);
+        MP_INFO(mpctx, "Starfish post-seek sync check audio=%f video=%f diff=%f\n",
+                audio_pts, video_pts, av_diff);
         mpctx->starfish_audio_sync_resync_pending = false;
     }
 

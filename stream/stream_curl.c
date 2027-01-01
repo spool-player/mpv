@@ -6815,7 +6815,7 @@ static void fill_dynamic(struct priv *p)
             uint64_t sum;
             uint64_t flight = next_flight(p, now, rtt, lanes - scheduled, &sum);
             bytes = mp_curl_restart_piece(bytes, p->restart_end - p->next_schedule,
-                                          flight, sum);
+                                          flight, sum, lanes - scheduled);
         } else if (p->seek_pending && !p->retry.pending && !p->control_phase &&
                    (film_version(p) == 11 || p->split_h2))
         {
@@ -6890,6 +6890,7 @@ static bool retain_warm_request(struct dynamic_request *request)
         !spare_connections(p) || warm_requests(p) >= p->selected_requests - 1)
         return false;
     double rtt = -1;
+    const struct mp_curl_flight *flight = NULL;
 #if HAVE_SOCKET_PROBES
     // A reused connection can still be waiting for the next headers.
     // Its last reply already established the protocol and round trip.
@@ -6897,8 +6898,10 @@ static bool retain_warm_request(struct dynamic_request *request)
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *socket = &p->ctx->sockets[n];
         if (socket->fd != CURL_SOCKET_BAD && socket->http_version == 11 &&
-            socket->connection_id && socket->connection_id == request->ref.connection_id)
+            socket->connection_id && socket->connection_id == request->ref.connection_id) {
             rtt = socket->state.rtt_us / 1e6;
+            flight = &socket->flight;
+        }
     }
 #endif
     double capacity = p->ctx->lane_capacity[request->ref.lane];
@@ -6906,8 +6909,12 @@ static bool retain_warm_request(struct dynamic_request *request)
     // A fresh TCP and TLS connection pays for setup before slow
     // start. Drain a short old tail within that time, at most one
     // recent flight beyond the handshake.
-    if (rtt <= 0 || capacity <= 0 || remaining > capacity * (3 * rtt))
+    if (rtt >= .1) {
+        if (!mp_curl_drain_tail(flight, mp_time_ns(), MP_TIME_S_TO_NS(rtt), remaining))
+            return false;
+    } else if (rtt <= 0 || capacity <= 0 || remaining > capacity * (3 * rtt)) {
         return false;
+    }
     struct warm_request *warm = ta_znew(NULL, struct warm_request);
     if (!warm)
         return false;

@@ -182,8 +182,24 @@ uint64_t mp_curl_restart_bytes(double rate, double wait, double fps,
     return (uint64_t)fmin(room, ceil(need / 65536) * 65536);
 }
 
-uint64_t mp_curl_restart_piece(uint64_t limit, uint64_t left, uint64_t flight, uint64_t sum)
+bool mp_curl_drain_tail(const struct mp_curl_flight *flight, int64_t now, int64_t rtt, uint64_t remaining)
 {
+    // An idle sender may already be back in slow start. Save a busy
+    // connection only if its old answer can finish in one recent flight.
+    return flight && rtt > 0 && !cold(flight, now, rtt) &&
+           remaining <= mp_curl_flight_bytes(flight, now, rtt);
+}
+
+uint64_t mp_curl_restart_piece(uint64_t limit, uint64_t left, uint64_t flight, uint64_t sum, int lanes)
+{
+    // A single busy socket must leave a small piece of this picture
+    // for every other available lane before any of them look ahead.
+    if (lanes > 1) {
+        uint64_t rest = (uint64_t)(lanes - 1) * 65536;
+        uint64_t share = left > rest ? left - rest : 65536;
+        if (share < limit)
+            limit = share;
+    }
     // Over the same number of slow-start rounds the growth factor
     // cancels. Share the entire remaining prefix in proportion to the
     // last flights. On a cold start this gives equal pieces.

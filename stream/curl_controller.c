@@ -138,6 +138,15 @@ uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64
     return bytes > 14600 ? bytes : 14600;
 }
 
+int mp_curl_restart_guard_ms(int64_t rtt_us, int64_t before, int64_t after)
+{
+    // An increasing out-of-order counter is a signal of a hole, not
+    // a count of lost packets. Cover a round trip and a retransmission.
+    if (rtt_us < 50000 || after <= 0 || after <= before)
+        return 0;
+    return rtt_us >= 150000 ? 300 : (int)(rtt_us / 500);
+}
+
 uint64_t mp_curl_restart_bytes(double rate, double wait, double fps,
                                uint64_t decoder, uint64_t room)
 {

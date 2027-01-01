@@ -276,7 +276,7 @@ struct curl_ctx {
     atomic_bool failed;
     int active_requests;
     int peak_active_requests;
-    atomic_int active_streams;
+    atomic_int active_streams, restart_guard_ms;
     int peak_active_streams;
     int requests_per_stream;
     int64_t range_bytes;
@@ -1711,6 +1711,7 @@ static void add_stream(void *arg)
     curl_multi_setopt(ctx->multi, CURLMOPT_MAX_HOST_CONNECTIONS,
                       pre ? 1L : MAX_HOST_CONNECTIONS);
     ctx->stream_id = p->stream_id;
+    atomic_store(&ctx->restart_guard_ms, 0);
     ctx->selected_requests = p->selected_requests;
     // Seed only the summary; learned concurrency points require real data.
     ctx->capacity = 0;
@@ -1795,6 +1796,7 @@ static void seek_stream(void *arg)
     // Never carry the temporary count of an unfinished trial into a seek.
     int serving = p->controller.experiment ? p->controller.baseline : p->selected_requests;
     p->restart_generation = p->ctx->sockets_opened;
+    atomic_store(&p->ctx->restart_guard_ms, 0);
     stop_stream(p, p->lane_limit > 1);
     mp_mutex_lock(&p->mtx);
     p->seek_reader_start = p->delivered_bytes;
@@ -2055,6 +2057,17 @@ static void record_link(struct curl_ctx *ctx, struct curl_socket_info *info,
         mp_curl_read_tcp(info->fd, &info->state);
     } else {
         info->state.link.rcvbuf = info->receive_buffer;
+    }
+    struct priv *p = ctx->streams;
+    if (info->tcp && ctx->epoch && p && !p->nested && p->building_reserve &&
+        !elsewhere(p, info) && reason != MP_CURL_CLOSED && !ctx->background_network)
+    {
+        int last = (info->next_reading + MP_CURL_LINK_READINGS - 1) % MP_CURL_LINK_READINGS;
+        int64_t before = info->num_readings ? info->readings[last].out_of_order : 0;
+        int guard = mp_curl_restart_guard_ms(info->state.link.base_delay_us, before,
+                                             info->state.link.out_of_order);
+        if (guard)
+            atomic_store(&ctx->restart_guard_ms, guard);
     }
     struct mp_curl_link_reading *reading = &info->readings[info->next_reading];
     *reading = info->state.link;
@@ -3419,6 +3432,13 @@ bool mp_curl_has_streams(struct mpv_global *global)
     return global && global->curl &&
            atomic_load_explicit(&global->curl->active_streams,
                                 memory_order_relaxed) > 0;
+}
+
+double mp_curl_restart_guard(struct mpv_global *global)
+{
+    struct curl_ctx *ctx = global->curl;
+    return ctx && atomic_load(&ctx->active_streams) == 1
+        ? atomic_load(&ctx->restart_guard_ms) / 1000.0 : 0;
 }
 
 bool mp_curl_set_control(struct mpv_global *global,

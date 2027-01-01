@@ -534,6 +534,17 @@ static void seek_starts_all_lanes_at_the_probe(void)
     assert(mp_curl_seek_batch(2 * MIB, 5 * MIB, 4, 6 * MIB) == MIB);
 }
 
+static void a_distant_gap_gets_a_bounded_restart_reserve(void)
+{
+    assert(mp_curl_restart_guard_ms(27000, 0, 3) == 0);
+    assert(mp_curl_restart_guard_ms(100000, 0, 0) == 0);
+    assert(mp_curl_restart_guard_ms(100000, 4, 4) == 0);
+    assert(mp_curl_restart_guard_ms(100000, 4, -1) == 0);
+    assert(mp_curl_restart_guard_ms(-1, 0, 3) == 0);
+    assert(mp_curl_restart_guard_ms(100000, 4, 5) == 200);
+    assert(mp_curl_restart_guard_ms(1000000, 0, 1) == 300);
+}
+
 static void an_empty_cache_keeps_the_serving_connections(void)
 {
     struct mp_curl_controller c = {0};
@@ -1247,6 +1258,7 @@ int main(void)
     restart_covers_decoder_and_cache();
     only_recent_delivery_earns_a_larger_piece();
     seek_starts_all_lanes_at_the_probe();
+    a_distant_gap_gets_a_bounded_restart_reserve();
     an_empty_cache_keeps_the_serving_connections();
     startup_uses_the_recurring_wait_and_window();
     startup_prefers_a_healthy_single_request();

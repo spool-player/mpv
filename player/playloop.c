@@ -28,6 +28,7 @@
 #include "core.h"
 #include "mpv_talloc.h"
 #include "screenshot.h"
+#include "starfish_cache.h"
 #include "starfish_sync.h"
 
 #include "audio/out/ao.h"
@@ -200,22 +201,26 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
     struct MPOpts *opts = mpctx->opts;
 
     opts->pause = user_pause;
+    if (user_pause || mpctx->paused_for_subtitle)
+        mpctx->starfish_cache_hold = false;
 
     bool internal_paused = get_internal_paused(mpctx);
     if (internal_paused != mpctx->paused) {
         mpctx->paused = internal_paused;
         if (internal_paused)
             clear_starfish_rates(mpctx);
-        else
+        // A cache hold corked the AO at the same point as the picture.
+        // Re-opening split sync here would discard the pending PCM.
+        else if (!mpctx->starfish_cache_hold)
             prepare_starfish_audio_resume(mpctx);
 
         if (mpctx->ao) {
             bool eof = mpctx->audio_status == STATUS_EOF;
-            ao_set_paused(mpctx->ao, internal_paused, eof);
+            ao_set_paused(mpctx->ao, internal_paused, eof, mpctx->starfish_cache_hold);
         }
 
         if (mpctx->video_out)
-            vo_set_paused(mpctx->video_out, internal_paused);
+            vo_set_paused(mpctx->video_out, internal_paused, mpctx->starfish_cache_hold);
 
         mpctx->osd_function = 0;
         mpctx->osd_force_update = true;
@@ -288,6 +293,7 @@ void step_frame_mute(struct MPContext *mpctx, bool mute)
 // Clear some playback-related fields on file loading or after seeks.
 void reset_playback_state(struct MPContext *mpctx)
 {
+    mpctx->starfish_cache_hold = false;
     set_subtitle_switch_pause(mpctx, false);
     mp_filter_reset(mpctx->filter_root);
 
@@ -836,7 +842,27 @@ static void handle_update_cache(struct MPContext *mpctx)
     // Enter buffering state only if there actually was an underrun (or if
     // initial caching before playback restart is used).
     bool need_wait = is_low;
-    if (is_low && !mpctx->paused_for_cache && mpctx->restart_complete) {
+    bool starfish = is_starfish_video_out(mpctx) && mpctx->demuxer->is_network;
+    if (starfish && use_pause_on_low_cache) {
+        enum starfish_cache_action action = starfish_cache_action(
+            mpctx->paused_for_cache, mpctx->restart_complete && mpctx->video_status == STATUS_PLAYING,
+            opts->pause || mpctx->paused_for_subtitle, mpctx->seek.type || s.seeking != MP_NOPTS_VALUE,
+            s.idle || s.eof, s.ts_info.duration, opts->cache_pause_wait, opts->playback_speed);
+        need_wait = action == SF_REFILL;
+        if (action == SF_CHECK_OUTPUT) {
+            // The synthetic VO can still be ticking. Look at the real queue
+            // before it runs out, even when no more packets wake the player.
+            struct voctrl_starfish_cache cache = {
+                .audio_empty = mpctx->ao_chain && mpctx->ao_chain->ao_underrun,
+            };
+            mp_set_timeout(mpctx, 0.040);
+            if (vo_control(mpctx->video_out, VOCTRL_GET_STARFISH_CACHE_LOW, &cache) == VO_TRUE) {
+                mpctx->playback_pts = cache.pts;
+                mpctx->starfish_cache_hold = true;
+                need_wait = true;
+            }
+        }
+    } else if (is_low && !mpctx->paused_for_cache && mpctx->restart_complete) {
         // Wait only if an output underrun was registered. (Or if there is no
         // underrun detection.)
         bool output_underrun = false;
@@ -867,6 +893,8 @@ static void handle_update_cache(struct MPContext *mpctx)
         mpctx->paused_for_cache = need_wait;
         demux_set_cache_wakeup(mpctx->demuxer, need_wait ? opts->cache_pause_wait : 0);
         update_internal_pause_state(mpctx);
+        if (!need_wait)
+            mpctx->starfish_cache_hold = false;
         force_update = true;
         if (mpctx->paused_for_cache)
             mpctx->cache_stop_time = now;
@@ -1270,7 +1298,7 @@ int handle_force_window(struct MPContext *mpctx, bool force)
         update_window_title(mpctx, true);
         update_content_type(mpctx, track);
         update_screensaver_state(mpctx);
-        vo_set_paused(vo, true);
+        vo_set_paused(vo, true, false);
         vo_redraw(vo);
         mp_notify(mpctx, MPV_EVENT_VIDEO_RECONFIG, NULL);
     }
@@ -1299,6 +1327,8 @@ static void handle_dummy_ticks(struct MPContext *mpctx)
 // Update current playback time.
 static void handle_playback_time(struct MPContext *mpctx)
 {
+    if (mpctx->starfish_cache_hold)
+        return;
     if (mpctx->vo_chain && !mpctx->vo_chain->is_sparse && mpctx->video_status >= STATUS_PLAYING
         && mpctx->video_status < STATUS_EOF) {
         double external_pts = MP_NOPTS_VALUE;
@@ -1337,7 +1367,8 @@ static void handle_playback_restart(struct MPContext *mpctx)
     double guard = mpctx->restart_complete ? 0 : mp_curl_restart_guard(mpctx->global);
     if (guard > 0 && mpctx->video_status == STATUS_READY && !mpctx->restart_complete &&
         !mpctx->paused && !mpctx->seek.type && mpctx->play_dir > 0 &&
-        opts->cache_pause && !opts->cache_pause_initial && mpctx->demuxer)
+        opts->cache_pause && !opts->cache_pause_initial && mpctx->demuxer &&
+        !is_starfish_video_out(mpctx))
     {
         struct demux_reader_state state;
         demux_get_reader_state(mpctx->demuxer, &state);

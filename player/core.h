@@ -466,6 +466,7 @@ typedef struct MPContext {
     int remaining_ab_loops;
 
     bool paused_for_cache;
+    bool starfish_cache_hold;
     bool paused_for_subtitle;
     bool demux_underrun;
     double cache_stop_time;

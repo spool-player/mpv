@@ -60,7 +60,7 @@ enum mp_voctrl {
     VOCTRL_RESET = 1,
     /* Handle input and redraw events, called by vo_check_events() */
     VOCTRL_CHECK_EVENTS,
-    /* signal a device pause */
+    /* signal a device pause (optional bool* for cache pause) */
     VOCTRL_PAUSE,
     /* start/resume playback */
     VOCTRL_RESUME,
@@ -140,6 +140,7 @@ enum mp_voctrl {
     // clock so mpv audio sync (display-resample drift compensation) can slave
     // to it.
     VOCTRL_GET_EXTERNAL_VIDEO_CLOCK,     // struct voctrl_external_video_clock*
+    VOCTRL_GET_STARFISH_CACHE_LOW,       // struct voctrl_starfish_cache*
     VOCTRL_SET_PLAYBACK_SPEED,           // double*
     VOCTRL_SET_AUDIO_EXPECTED,           // bool*
 };
@@ -156,6 +157,11 @@ struct voctrl_external_video_clock {
     int64_t host_time_ns;
     bool provisional; // usable for rate measurement only
     bool buffering;
+};
+
+struct voctrl_starfish_cache {
+    bool audio_empty;
+    double pts;
 };
 
 #define VO_TRUE         true
@@ -579,7 +585,7 @@ void vo_redraw(struct vo *vo);
 bool vo_want_redraw(struct vo *vo);
 void vo_seek_reset(struct vo *vo);
 void vo_destroy(struct vo *vo);
-void vo_set_paused(struct vo *vo, bool paused);
+void vo_set_paused(struct vo *vo, bool paused, bool for_cache);
 int64_t vo_get_drop_count(struct vo *vo);
 void vo_increment_drop_count(struct vo *vo, int64_t n);
 int64_t vo_get_delayed_count(struct vo *vo);

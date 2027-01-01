@@ -28,6 +28,7 @@
 
 #include "common/msg.h"
 #include "common/common.h"
+#include "pcm_history.h"
 
 #include "filters/f_async_queue.h"
 #include "filters/filter_internal.h"
@@ -70,6 +71,7 @@ struct buffer_state {
 
     // "Push" AOs only (AOs with driver->write).
     bool recover_pause;         // non-hw_paused: needs to recover delay
+    struct pcm_history history;
     struct mp_pcm_state prepause_state;
     mp_thread thread;           // thread shoveling data to AO
     bool thread_valid;          // thread is running
@@ -345,6 +347,7 @@ void ao_reset(struct ao *ao)
     wakeup = p->playing;
     p->playing = false;
     p->recover_pause = false;
+    p->history.pending = p->history.used = p->history.next = 0;
     p->hw_paused = false;
     p->end_time_ns = 0;
 
@@ -384,7 +387,7 @@ void ao_start(struct ao *ao)
     ao_wakeup(ao);
 }
 
-void ao_set_paused(struct ao *ao, bool paused, bool eof)
+void ao_set_paused(struct ao *ao, bool paused, bool eof, bool for_cache)
 {
     struct buffer_state *p = ao->buffer_state;
     bool wakeup = false;
@@ -408,7 +411,10 @@ void ao_set_paused(struct ao *ao, bool paused, bool eof)
                 } else {
                     ao->driver->reset(ao);
                     p->streaming = false;
-                    p->recover_pause = !ao->untimed;
+                    if (for_cache && p->history.data)
+                        pcm_history_hold(&p->history, p->prepause_state.queued_samples);
+                    else
+                        p->recover_pause = !ao->untimed;
                 }
             } else if (ao->driver->reset || ao->driver->set_pause) {
                 // See ao_reset() why this is done outside of the lock.
@@ -560,6 +566,14 @@ bool init_buffer_post(struct ao *ao)
     if (ao->driver->write) {
         mp_assert(ao->driver->reset);
         mp_assert(ao->driver->get_state);
+        if (ao->retain_for_cache && ao->device_buffer > 0) {
+            p->history = (struct pcm_history){
+                .data = talloc_size(p, (size_t)ao->device_buffer * ao->num_planes * ao->sstride),
+                .capacity = ao->device_buffer,
+                .planes = ao->num_planes,
+                .stride = ao->sstride,
+            };
+        }
     }
 
     mp_mutex_init(&p->lock);
@@ -660,7 +674,9 @@ static bool ao_play_data(struct ao *ao)
         planes = (void **)mp_aframe_get_data_rw(p->temp_buf);
         mp_assert(planes);
 
-        if (p->recover_pause) {
+        if (p->history.pending) {
+            samples = pcm_history_restore(&p->history, planes, space);
+        } else if (p->recover_pause) {
             samples = MPCLAMP(p->prepause_state.delay * ao->samplerate, 0, space);
             p->recover_pause = false;
             mp_aframe_set_silence(p->temp_buf, 0, space);
@@ -668,6 +684,8 @@ static bool ao_play_data(struct ao *ao)
 
         if (!samples) {
             samples = read_buffer(ao, planes, space, &got_eof, true);
+            if (p->history.data && samples > 0)
+                pcm_history_store(&p->history, planes, samples);
             if (p->paused || (ao->stream_silence && !p->playing))
                 samples = space; // read_buffer() sets remainder to silent
         }

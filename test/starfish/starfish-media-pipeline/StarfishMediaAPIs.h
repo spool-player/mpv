@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -35,6 +36,12 @@ struct StarfishMediaAPIs {
     inline static std::atomic<int> rates, pauses, before_play, speed{1000};
     inline static std::atomic<int> refuse, ignore, fail_at, error_at;
     inline static bool clock_enabled, restore_on_play;
+    // With a finite input, presentation stops at the last submitted frame.
+    // A running deadline keeps advancing through starvation until Pause.
+    inline static bool finite;
+    inline static std::atomic<int> displayed, deadline_frame;
+    bool running = false;
+    bool low = false;
     using Clock = std::chrono::steady_clock;
     Clock::time_point anchor;
     int64_t pts = 0;
@@ -60,10 +67,17 @@ struct StarfishMediaAPIs {
         if (restore_on_play)
             speed = 1000;
         anchor = Clock::now();
+        running = true;
         ++plays;
         return !fail_play;
     }
-    bool Pause() { ++pauses; return !fail_pause; }
+    bool Pause() {
+        if (finite && running)
+            getCurrentPlaytime();
+        running = false;
+        ++pauses;
+        return !fail_pause;
+    }
     bool flush() { speed = 1000; ++flushes; return true; }
     bool pushEOS() {
         ++ends;
@@ -76,6 +90,8 @@ struct StarfishMediaAPIs {
             first_stream = std::strstr(payload, "\"esData\":1") ? 1 : 2;
         if (error_on_feed)
             event(PF_EVENT_TYPE_INT_ERROR);
+        if (finite && feeds < deadline_frame)
+            event(PF_EVENT_TYPE_DROPPED_FRAME);
         ++feeds;
         return "Ok";
     }
@@ -100,10 +116,22 @@ struct StarfishMediaAPIs {
     int64_t getCurrentPlaytime() {
         if (!clock_enabled)
             return -1;
+        if (finite && !running)
+            return displayed * 40000000LL;
         auto now = Clock::now();
         pts += std::chrono::duration_cast<std::chrono::nanoseconds>(now - anchor).count()
                * speed / 1000;
         anchor = now;
+        if (finite) {
+            deadline_frame = pts / 40000000;
+            displayed = std::min(deadline_frame.load(), feeds.load() - 1);
+            bool now_low = feeds - displayed <= (low ? 12 : 6);
+            if (now_low != low) {
+                low = now_low;
+                event(low ? PF_EVENT_TYPE_STR_BUFFERLOW : PF_EVENT_TYPE_STR_BUFFERFULL);
+            }
+            return displayed * 40000000LL;
+        }
         return pts / 40000000 * 40000000;
     }
 };

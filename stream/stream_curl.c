@@ -1026,6 +1026,7 @@ static void apply_playback_state(struct curl_ctx *ctx);
 static void stop_dynamic(struct priv *p);
 static void on_dynamic_done(struct dynamic_request *request, CURLcode code);
 static void fallback_dynamic(struct priv *p);
+static void refresh_link(struct priv *p);
 static void request_failed(struct priv *p, int error);
 static void update_adaptation(struct priv *p);
 static void clear_warm_requests(struct priv *p);
@@ -5323,6 +5324,14 @@ static void update_adaptation(struct priv *p)
         ctx->selected_requests = p->selected_requests;
 }
 
+// A refused primary waits for its new link. Only refresh_link() starts it
+// again, and it drops the queue as well.
+static void defer_fallback(struct priv *p)
+{
+    if (p->deferred != refresh_link)
+        p->deferred = fallback_dynamic;
+}
+
 // Start (or retry) the transfer of a range on an idle slot. With a strong
 // validator a retry resumes after the bytes already stored; without one it
 // re-reads the whole range and verifies the stored prefix.
@@ -5335,7 +5344,7 @@ static bool start_range_transfer(struct dynamic_request *request,
     if (!request->curl) {
         request->curl = setup_curl(&request->ref);
         if (!request->curl) {
-            p->deferred = fallback_dynamic;
+            defer_fallback(p);
             return false;
         }
     }
@@ -5367,7 +5376,7 @@ static bool start_range_transfer(struct dynamic_request *request,
         range->request = NULL;
         MP_WARN(p, "could not schedule parallel range: %s\n",
                 curl_multi_strerror(result));
-        p->deferred = fallback_dynamic;
+        defer_fallback(p);
         return false;
     }
     MP_TRACE(p, "prefetching range %" PRIu64 "-%" PRIu64 "\n",
@@ -6539,7 +6548,7 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
         // Only the subsequent single request can establish expiry.
         if (range) {
             p->requests_before_refusal = MPMAX(p->recover_requests, p->selected_requests);
-            p->deferred = fallback_dynamic;
+            defer_fallback(p);
             return true;
         }
         long followed = 0;
@@ -6701,7 +6710,7 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
 
     if (!aborted) {
         MP_WARN(p, "parallel range failed; continuing with one request\n");
-        p->deferred = fallback_dynamic;
+        defer_fallback(p);
     }
 }
 
@@ -6802,7 +6811,7 @@ static void on_done(struct priv *p, CURLcode code)
                     if (received && p->request_start < p->primary_end) {
                         start_request(p);
                     } else {
-                        p->deferred = fallback_dynamic;
+                        defer_fallback(p);
                     }
                     return;
                 }

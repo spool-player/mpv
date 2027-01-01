@@ -2364,6 +2364,45 @@ class CurlTransport(unittest.TestCase):
                 origin.range_response = packed
                 self.assert_stream_bytes(origin.url, data)
 
+    @staticmethod
+    def send_part(handler, payload, start, end, length):
+        # The header promises start to end, the body has only this length.
+        handler.send_response(206)
+        handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(payload)}")
+        handler.send_header("Content-Length", str(length))
+        handler.end_headers()
+        handler.wfile.write(payload[start:start + length])
+        return True
+
+    def test_a_link_expires_for_two_requests_at_once(self):
+        # The first reply leaves a gap before the queue. The request for it
+        # and a later range are refused together, the earlier request first.
+        gap, late = 100000, 1 << 20
+        with Origin(size=4096) as entry, Origin(size=2 << 20, per_lane=0) as media:
+            entry.redirects["/fixture.wav"] = media.url + "?old"
+            waiting, both = {}, threading.Condition()
+
+            def expire(handler, start, end):
+                if handler.path.endswith("?new") or gap < start < late:
+                    return False
+                if not start:
+                    return self.send_part(handler, media.payload, start, end, gap)
+                with both:
+                    waiting[start] = handler.connection
+                    if len(waiting) == 2:
+                        entry.redirects["/fixture.wav"] = media.url + "?new"
+                        for offset in sorted(waiting):
+                            waiting[offset].sendall(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n")
+                        both.notify_all()
+                    else:
+                        both.wait_for(lambda: len(waiting) == 2, 5)
+                return True
+
+            media.range_response = expire
+            self.assert_stream_bytes(entry.url, media.payload, **{
+                "curl-fixed-requests": "2", "referrer": entry.url})
+            self.assertEqual(len(waiting), 2)
+
     def test_range_reply_longer_than_its_range_is_rejected(self):
         # A chunked 206 has no Content-Length to stop it. Bytes past the end
         # of the range belong to later offsets and must never be played here.

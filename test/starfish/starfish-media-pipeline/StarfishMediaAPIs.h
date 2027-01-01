@@ -38,7 +38,8 @@ struct StarfishMediaAPIs {
     inline static bool clock_enabled, restore_on_play;
     // With a finite input, presentation stops at the last submitted frame.
     // A running deadline keeps advancing through starvation until Pause.
-    inline static bool finite;
+    inline static bool finite, carry_debt;
+    bool anchored = false;
     inline static std::atomic<int> displayed, deadline_frame;
     bool running = false;
     bool low = false;
@@ -64,6 +65,9 @@ struct StarfishMediaAPIs {
     }
     bool Play() {
         before_play = rates.load();
+        if (carry_debt && pauses && !anchored)
+            pts += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - anchor).count();
+        anchored = false;
         if (restore_on_play)
             speed = 1000;
         anchor = Clock::now();
@@ -95,7 +99,13 @@ struct StarfishMediaAPIs {
         ++feeds;
         return "Ok";
     }
-    bool setTimeToDecode(const char *) { return true; }
+    bool setTimeToDecode(const char *value) {
+        if (finite && pauses) {
+            pts = std::stoll(std::strchr(value, ':') + 1);
+            anchored = true;
+        }
+        return true;
+    }
     bool SetPlayRate(const char *payload) {
         const char *value = std::strchr(std::strstr(payload, "playRate"), ':') + 1;
         int rate = std::stod(value) * 1000;

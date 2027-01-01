@@ -1792,7 +1792,7 @@ static void add_stream(void *arg)
         return;
     }
     p->ring_allocation = p->buffer_size;
-    p->buffer = talloc_size(NULL, p->buffer_size);
+    p->buffer = ta_alloc_size(NULL, p->buffer_size);
     if (!p->buffer) {
         mp_curl_budget_release_raw(&ctx->budget, p->ring_allocation);
         p->ring_allocation = 0;
@@ -5536,7 +5536,7 @@ static void grow_ranges(struct priv *p)
     if (p->copying || count >= 4096 || p->ordered_pos != p->queue_pos ||
         mp_curl_budget_raw_available(&p->ctx->budget) <= MPMIN(1 << 20, p->ctx->budget.baseline / 4))
         return;
-    struct range_desc *ranges = talloc_zero_array(NULL, struct range_desc, 2 * count);
+    struct range_desc *ranges = ta_znew_array(NULL, struct range_desc, 2 * count);
     if (!ranges)
         return;
     for (int n = 0; n < count; n++)
@@ -5614,7 +5614,7 @@ static struct range_desc *queue_next_range(struct priv *p, uint64_t bytes)
                 mp_mutex_unlock(&p->mtx);
                 return NULL;
             }
-            range->data = talloc_size(NULL, needed);
+            range->data = ta_alloc_size(NULL, needed);
             if (!range->data) {
                 mp_curl_budget_release_raw(&p->ctx->budget, needed - reserved);
                 p->last_reason = 9;
@@ -6194,7 +6194,7 @@ static bool retain_warm_request(struct dynamic_request *request)
     // recent flight beyond the handshake.
     if (rtt <= 0 || capacity <= 0 || remaining > capacity * (3 * rtt))
         return false;
-    struct warm_request *warm = talloc_zero(NULL, struct warm_request);
+    struct warm_request *warm = ta_znew(NULL, struct warm_request);
     if (!warm)
         return false;
     for (struct curl_slist *header = p->range_headers; header; header = header->next) {
@@ -6291,7 +6291,7 @@ static bool prepare_range_headers(struct priv *p)
             goto fail;
         headers = next;
     }
-    char *condition = talloc_asprintf(NULL, "If-Range: %s", p->validator);
+    char *condition = ta_asprintf(NULL, "If-Range: %s", p->validator);
     if (!condition)
         goto fail;
     struct curl_slist *next = curl_slist_append(headers, condition);
@@ -6377,8 +6377,8 @@ static void start_dynamic(struct priv *p)
     p->num_ranges = ranges;
     // Descriptor slots and active request slots are independent. Storage is
     // admitted per range, so the configured maximum never multiplies memory.
-    p->requests = talloc_zero_array(NULL, struct dynamic_request, count);
-    p->ranges = talloc_zero_array(NULL, struct range_desc, ranges);
+    p->requests = ta_znew_array(NULL, struct dynamic_request, count);
+    p->ranges = ta_znew_array(NULL, struct range_desc, ranges);
     if (!p->requests || !p->ranges) {
         talloc_free(p->ranges);
         talloc_free(p->requests);

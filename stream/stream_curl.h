@@ -281,8 +281,9 @@ bool mp_curl_set_control(struct mpv_global *global,
 
 // Start connecting to the origin of an http(s) `url` and return at once. The
 // connection waits in this core's pool for the first request of a later load.
-// False when `url` has no such origin.
-bool mp_curl_preconnect(struct mpv_global *global, const char *url);
+// False when `url` has no such origin. Local addresses are refused without
+// `allow_home` or with --curl-allow-home=no.
+bool mp_curl_preconnect(struct mpv_global *global, const char *url, bool allow_home);
 
 // Open `url` via mpv's libcurl backend and wrap it as a fresh AVIOContext.
 // On success returns 0, fills *pb_out with the new context, and sets *data to

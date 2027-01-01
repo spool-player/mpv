@@ -7333,7 +7333,8 @@ static void cmd_loadlist(void *p)
 static void cmd_curl_preconnect(void *p)
 {
     struct mp_cmd_ctx *cmd = p;
-    cmd->success = mp_curl_preconnect(cmd->mpctx->global, cmd->args[0].v.s);
+    cmd->success = mp_curl_preconnect(cmd->mpctx->global, cmd->args[0].v.s,
+                                      cmd->args[1].v.b);
 }
 
 static void cmd_curl_link_trace(void *p)
@@ -8707,7 +8708,8 @@ const struct mp_cmd_def mp_cmds[] = {
     },
     { "playlist-clear", cmd_playlist_clear },
 #if HAVE_LIBCURL
-    { "curl-preconnect", cmd_curl_preconnect, { {"url", OPT_STRING(v.s)} } },
+    { "curl-preconnect", cmd_curl_preconnect,
+        { {"url", OPT_STRING(v.s)}, {"allow-home", OPT_BOOL(v.b), OPTDEF_INT(1)} } },
     { "curl-link-trace", cmd_curl_link_trace,
         { {"socket-generation", OPT_INT64(v.i64)} },
         .spawn_thread = true,

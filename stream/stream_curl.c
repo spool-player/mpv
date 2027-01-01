@@ -433,6 +433,8 @@ struct preconnect {
     int64_t ready_ns; // its connection was up and its request went out
     bool awaited; // a load's first request is held back for its connection
     bool inherited; // a stream rode it while its own reply was still due
+    struct curl_ctx *ctx;
+    bool allow_home;
 };
 
 #define MP_CURL_INITIAL_RANGES 32
@@ -2263,6 +2265,15 @@ static bool deny_home(CURL *c, int family, const void *addr)
     return true;
 }
 
+static bool deny_home_socket(CURL *c, const struct curl_sockaddr *address)
+{
+    const struct sockaddr *sa = &address->addr;
+    return (sa->sa_family == AF_INET &&
+            deny_home(c, AF_INET, &((const struct sockaddr_in *)sa)->sin_addr)) ||
+           (sa->sa_family == AF_INET6 &&
+            deny_home(c, AF_INET6, &((const struct sockaddr_in6 *)sa)->sin6_addr));
+}
+
 // Reusing a connection skips the socket callback. Check the peer before
 // sending a request, even when another file opened the connection.
 static int check_peer(void *data, char *ip, char *local, int port, int local_port)
@@ -2484,14 +2495,8 @@ static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
     struct curl_handle_ref *ref = NULL;
     curl_easy_getinfo(c, CURLINFO_PRIVATE, &ref);
     struct priv *p = ref->p;
-    if (!p->opts->allow_home) {
-        const struct sockaddr *sa = &address->addr;
-        if ((sa->sa_family == AF_INET &&
-             deny_home(c, AF_INET, &((const struct sockaddr_in *)sa)->sin_addr)) ||
-            (sa->sa_family == AF_INET6 &&
-             deny_home(c, AF_INET6, &((const struct sockaddr_in6 *)sa)->sin6_addr)))
-            return CURL_SOCKET_BAD;
-    }
+    if (!p->opts->allow_home && deny_home_socket(c, address))
+        return CURL_SOCKET_BAD;
 #if HAVE_SOCKET_PROBES
     return open_socket(p->ctx, p, address);
 #else
@@ -2499,13 +2504,20 @@ static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
 #endif
 }
 
-#if HAVE_SOCKET_PROBES
 static curl_socket_t open_preconnect_socket_cb(void *clientp, curlsocktype purpose,
                                                struct curl_sockaddr *address)
 {
-    return open_socket(clientp, NULL, address);
+    struct preconnect *pre = clientp;
+    if (!pre->allow_home && deny_home_socket(pre->ref.handle, address))
+        return CURL_SOCKET_BAD;
+#if HAVE_SOCKET_PROBES
+    return open_socket(pre->ctx, NULL, address);
+#else
+    return socket(address->family, address->socktype, address->protocol);
+#endif
 }
 
+#if HAVE_SOCKET_PROBES
 static void sample_udp_drops(struct curl_ctx *ctx)
 {
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -3801,12 +3813,16 @@ struct preconnect_call {
     struct curl_ctx *ctx;
     struct mpv_global *global;
     char origin[512];
+    bool allow_home;
 };
 
 static int preconnect_ready_cb(void *clientp, char *primary_ip, char *local_ip,
                                int primary_port, int local_port)
 {
     struct preconnect *pre = clientp;
+    if (!pre->allow_home &&
+        check_peer(pre->ref.handle, primary_ip, local_ip, primary_port, local_port) != CURL_PREREQFUNC_OK)
+        return CURL_PREREQFUNC_ABORT;
     pre->ready_ns = mp_time_ns();
     return CURL_PREREQFUNC_OK;
 }
@@ -3831,6 +3847,8 @@ static void start_preconnect(void *arg)
     }
     pre->ref.kind = CURL_HANDLE_PRECONNECT;
     pre->ref.handle = c;
+    pre->ctx = ctx;
+    pre->allow_home = call->allow_home && opts->allow_home;
     snprintf(pre->origin, sizeof(pre->origin), "%s", call->origin);
     pre->started_ns = mp_time_ns();
 
@@ -3854,9 +3872,9 @@ static void start_preconnect(void *arg)
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 5L);
     apply_connection_identity(c, call->global, net, ctx->hw_aes);
-#if HAVE_SOCKET_PROBES
     curl_easy_setopt(c, CURLOPT_OPENSOCKETFUNCTION, open_preconnect_socket_cb);
-    curl_easy_setopt(c, CURLOPT_OPENSOCKETDATA, ctx);
+    curl_easy_setopt(c, CURLOPT_OPENSOCKETDATA, pre);
+#if HAVE_SOCKET_PROBES
     curl_easy_setopt(c, CURLOPT_CLOSESOCKETFUNCTION, close_socket_cb);
     curl_easy_setopt(c, CURLOPT_CLOSESOCKETDATA, ctx);
 #endif
@@ -3872,13 +3890,14 @@ static void start_preconnect(void *arg)
     ctx->preconnects = pre;
 }
 
-bool mp_curl_preconnect(struct mpv_global *global, const char *url)
+bool mp_curl_preconnect(struct mpv_global *global, const char *url, bool allow_home)
 {
     if (!global || !global->curl)
         return false;
     struct preconnect_call *call = talloc_zero(NULL, struct preconnect_call);
     call->ctx = global->curl;
     call->global = global;
+    call->allow_home = allow_home;
     if (!canonical_origin(url, call->origin, sizeof(call->origin))) {
         talloc_free(call);
         return false;

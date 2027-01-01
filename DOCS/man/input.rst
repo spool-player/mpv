@@ -658,7 +658,7 @@ Playlist Manipulation
 ``playlist-clear``
     Clear the playlist, except the currently played file.
 
-``curl-preconnect <url>``
+``curl-preconnect <url> [<allow-home>]``
     Start connecting to the origin of an ``http://`` or ``https://`` URL and
     return at once, without waiting for the connection. Only the scheme, host
     and port of the URL are used. The connection (name lookup, TCP and TLS
@@ -673,6 +673,10 @@ Playlist Manipulation
     none of ``--http-header-fields``. Nothing is reported if the connection
     fails; the load then connects as usual. Only the curl transport has this
     command.
+
+    With ``allow-home`` set to ``no`` (default: ``yes``), or with
+    ``--curl-allow-home=no``, it connects to no local address. Pass what the
+    later ``loadfile`` will set for ``--curl-allow-home``.
 
 ``curl-link-trace <socket-generation>``
     Watch data arrive on one connection of ``curl-link-readings`` for 50 ms.

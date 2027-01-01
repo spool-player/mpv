@@ -4301,6 +4301,25 @@ class CurlTransport(unittest.TestCase):
             self.assertGreater(len(asked), 1)
             self.assertLess(asked[1] - asked[0], 2)
 
+    def test_a_preconnect_keeps_to_the_home_rule(self):
+        # The app names the server before the file, so the rule of the file
+        # comes with the command. The option of the whole core counts too.
+        allowed = "curl-allow-home=yes"
+        for options, arguments in (({}, ["no"]), ({"curl-allow-home": "no"}, [])):
+            with self.subTest(options=options), Origin(size=1 << 20) as origin:
+                player = Player(LIBRARY, **options)
+                try:
+                    player.command("curl-preconnect", origin.url, *arguments)
+                    # A load waits for the early connection, so it is decided now.
+                    player.play(origin.url, file_options=allowed)
+                    self.assertFalse(origin.heads)
+                    # Nor does it use the connection that this film left behind.
+                    player.command("curl-preconnect", origin.url, *arguments)
+                    player.play(origin.url, file_options=allowed)
+                    self.assertFalse(origin.heads)
+                finally:
+                    player.close()
+
     def test_home_redirect(self):
         # A local proxy stands in for the public origin. The redirect
         # bypasses it, so curl must check the direct connection again.

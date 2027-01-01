@@ -101,6 +101,13 @@ static void test_cache(void)
     assert_true(starfish_wait_seconds(&d, 1, 1, false) == 1);
     starfish_sample(&d, 0.5, 0.5, 1, 0, 0, 8000);
     assert_true(starfish_wait_seconds(&d, 1, 1, true) == 10);
+    // An immediate first look after a seek, then R4a's release window.
+    // Measure the reserve from the stationary seek target in both cases.
+    d = (struct starfish_delivery){0};
+    starfish_sample(&d, 0, 1.4, 1, 0, 1289, 8000);
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 2);
+    starfish_sample(&d, 1, 2.366, 1, 450, 1749, 8000);
+    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 2);
     // Recorded opening decisions. A second of film blocked behind the
     // front is enough to make one window's burst suspect on M2.
     d.nearby = false;

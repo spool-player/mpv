@@ -1397,10 +1397,12 @@ static void forget_outage(struct priv *p, int64_t now)
     struct server_retry *retry = &p->retry;
     if (!retry->refusal_ns || retry->peer_served || retry->limited)
         return;
+    bool proven = retry->outage;
     retry->refusal_ns = 0;
     retry->outage = false;
-    // Refused again at once: then it was a limit after all.
-    if (p->restored_ns && now - p->restored_ns < MP_TIME_S_TO_NS(10))
+    // Refused again at once: then it was a limit after all, unless even the
+    // last connection failed again.
+    if (!proven && p->restored_ns && now - p->restored_ns < MP_TIME_S_TO_NS(10))
         return;
     p->restored_ns = now;
     p->lane_limit = retry->lanes;
@@ -1859,8 +1861,7 @@ static void seek_stream(void *arg)
     // outage. The first successful read at the new offset ends it.
     int64_t deadline = mp_curl_seek_deadline(learning_time(p->ctx, mp_time_ns()),
                                              p->retry.deadline_ns, p->retry.pending);
-    if (p->retry.outage)
-        forget_outage(p, mp_time_ns());
+    forget_outage(p, mp_time_ns());
     p->cancelled_peer = (p->requests_before_refusal || p->lane_limit == 1) && p->learning_active;
     if (p->lane_limit == 1)
         clear_warm_requests(p);
@@ -6211,6 +6212,9 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
         p->retry.outage = true;
         p->retry.peer_served = false;
     }
+    // What a peer still had in its socket is no proof once it is lost too.
+    if (closed && ref->received && !p->learning_active)
+        p->retry.peer_served = false;
     if (extra) {
         if (!p->retry.refusal_ns) {
             p->retry.lanes = p->lane_limit;

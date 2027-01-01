@@ -1109,7 +1109,8 @@ class CurlTransport(unittest.TestCase):
         # Every connection fails at once, and so do the first retries.
         options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
-        for jump in (False, True):
+        # A jump can come before the first retry, or after it has failed.
+        for jump in (None, .1, .6):
             with self.subTest(jump=jump), Origin(size=8 << 20, latency=.02, per_lane=1 << 20,
                                                  etag='"file"') as origin:
                 origin.payload = origin.pcm
@@ -1122,10 +1123,10 @@ class CurlTransport(unittest.TestCase):
                 def lose_network(player):
                     self.assertTrue(started.wait(5))
                     with origin.offline():
-                        time.sleep(.6)
+                        time.sleep(jump or .6)
                         if jump:
                             player.command("seek", 25, "absolute+exact")
-                        time.sleep(.3)
+                        time.sleep(.9 - (jump or .6))
 
                 origin.reject = record
                 with contextlib.closing(Player(LIBRARY, **options)) as player:
@@ -1188,6 +1189,25 @@ class CurlTransport(unittest.TestCase):
             self.assertTrue(refused)
             self.assertEqual(metrics["selected-requests"], 2)
             self.assertGreaterEqual(metrics["consumer-delivered-bytes"], len(origin.payload))
+
+    def test_two_outages_in_a_row_are_no_connection_limit(self):
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=12 << 20, latency=.02, per_lane=1 << 20, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+
+            def flap(player):
+                for position in (2 << 20, 5 << 20):
+                    deadline = time.monotonic() + 6
+                    while max(end for _, end in origin.requests) < position:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.02)
+                    with origin.offline():
+                        time.sleep(.9)
+
+            result = player.play(origin.url, loaded=flap, timeout=20)
+            self.assertEqual(result["metrics"]["selected-requests"], 4)
 
     def test_retry_after_leaves_the_admitted_connections_alone(self):
         with Origin(size=4 << 20, latency=.02, per_lane=2 << 20, etag='"file"') as origin:

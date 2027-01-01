@@ -1091,13 +1091,13 @@ static bool get_sync_pts(struct MPContext *mpctx, double *pts, bool require_live
             return true;
         }
 
-        // After a cache replay, both streams have been trimmed to the
-        // same frame. Release on its first advance, before rate estimation.
-        if (require_live_starfish_clock && mpctx->starfish_audio_replay && split_clock) {
+        // A buffered start and a cache replay both have a known trim
+        // target. Start sound on a real advance, before rate estimation.
+        if (require_live_starfish_clock && mpctx->starfish_trimmed_start && split_clock) {
             struct voctrl_external_video_clock clock = {0};
             bool valid = vo_control(mpctx->video_out, VOCTRL_GET_EXTERNAL_VIDEO_CLOCK,
                                     &clock) == VO_TRUE;
-            if (starfish_audio_ready(valid, clock.pts, mpctx->starfish_cache_pts)) {
+            if (starfish_audio_ready(valid && clock.advanced, clock.pts, mpctx->starfish_cache_pts)) {
                 *pts = clock.pts - audio_start_delay;
                 return true;
             }
@@ -1264,6 +1264,7 @@ void audio_start_ao(struct MPContext *mpctx)
         MP_INFO(mpctx, "Starfish cache audio release picture=%.3f audio=%.3f\n",
                 desired_pts + mpctx->opts->audio_delay, apts);
     mpctx->starfish_audio_replay = false;
+    mpctx->starfish_trimmed_start = false;
     MP_VERBOSE(mpctx, "starting audio playback after live video clock\n");
     ao_c->delaying_audio_start = false;
     ao_start(ao_c->ao);

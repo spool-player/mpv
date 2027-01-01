@@ -287,11 +287,29 @@ void step_frame_mute(struct MPContext *mpctx, bool mute)
     ao_set_gain(mpctx->ao_chain->ao, gain);
 }
 
+// Arm before feeding a new segment. The SDK can decode the first frame
+// while stationary. Pausing mpv itself here would stop feeding the SDK.
+void set_starfish_preroll(struct MPContext *mpctx, bool enable)
+{
+    bool sf = is_starfish_video_out(mpctx);
+    mpctx->starfish_preroll = enable && sf && mpctx->demuxer &&
+        mpctx->demuxer->is_network && mpctx->opts->cache_pause &&
+        mpctx->play_dir > 0 && mpctx->opts->cache_pause_wait > 0;
+    if (sf)
+        vo_control(mpctx->video_out, VOCTRL_SET_STARFISH_PREROLL, &mpctx->starfish_preroll);
+    if (mpctx->starfish_preroll_wait) {
+        mpctx->starfish_preroll_wait = false;
+        mp_notify(mpctx, MP_EVENT_CACHE_UPDATE, NULL);
+    }
+}
+
 // Clear some playback-related fields on file loading or after seeks.
 static void reset_playback(struct MPContext *mpctx, bool keep_cache_pause)
 {
     mpctx->starfish_cache_hold = keep_cache_pause;
     mpctx->starfish_audio_replay = keep_cache_pause && starfish_split_clock(mpctx);
+    mpctx->starfish_trimmed_start = mpctx->starfish_audio_replay;
+    mpctx->starfish_replay_wait = keep_cache_pause;
     set_subtitle_switch_pause(mpctx, false);
     mp_filter_reset(mpctx->filter_root);
 
@@ -473,6 +491,7 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek, bool replay)
     // During cache recovery, keep both outputs paused until the video
     // decoder has received the flush and its exact segment target.
     reset_playback(mpctx, replay);
+    set_starfish_preroll(mpctx, !replay);
 
     demux_block_reading(mpctx->demuxer, false);
     for (int t = 0; t < mpctx->num_tracks; t++) {
@@ -826,6 +845,24 @@ static void replay_starfish_cache(struct MPContext *mpctx)
     }, true);
 }
 
+static double starfish_wait_target(struct MPContext *mpctx, double now, double reserve)
+{
+    struct starfish_delivery *d = &mpctx->starfish_delivery;
+    if (!d->count || now - d->samples[d->count - 1].time >= 0.2) {
+        int64_t stream = 0;
+        uint64_t bytes = 0;
+        double bitrate = 0;
+#if HAVE_LIBCURL
+        struct mp_curl_ordered ordered = mp_curl_get_ordered(mpctx->global);
+        stream = ordered.stream_id;
+        bytes = ordered.bytes;
+        bitrate = ordered.bitrate;
+#endif
+        starfish_sample(d, now, reserve, stream, bytes, bitrate);
+    }
+    return starfish_refill(mpctx->opts->cache_pause_wait, mpctx->opts->playback_speed, d->rate);
+}
+
 static void handle_update_cache(struct MPContext *mpctx)
 {
     bool force_update = false;
@@ -862,14 +899,57 @@ static void handle_update_cache(struct MPContext *mpctx)
     bool starfish = is_starfish_video_out(mpctx) && mpctx->demuxer->is_network;
     double reserve = s.ts_info.duration;
     double target = opts->cache_pause_wait;
-    if (starfish && opts->cache_pause && mpctx->play_dir > 0) {
+    // Keep the sign through decoder flush and replay, until a picture moves.
+    if (mpctx->starfish_replay_wait) {
+        struct voctrl_external_video_clock clock = {0};
+        if (!starfish || opts->pause || mpctx->paused_for_subtitle || mpctx->seek.type ||
+            mpctx->video_status >= STATUS_DRAINING ||
+            (vo_control(mpctx->video_out, VOCTRL_GET_EXTERNAL_VIDEO_CLOCK, &clock) == VO_TRUE &&
+             clock.advanced && clock.pts > mpctx->starfish_cache_pts)) {
+            mpctx->starfish_replay_wait = false;
+            force_update = true;
+        } else {
+            mp_set_timeout(mpctx, 0.020);
+        }
+    }
+    if (mpctx->starfish_preroll && (!starfish || !opts->cache_pause || target <= 0 ||
+                                   mpctx->play_dir < 0 || mpctx->video_status >= STATUS_DRAINING))
+        set_starfish_preroll(mpctx, false);
+
+    if (mpctx->starfish_preroll) {
+        need_wait = false;
+        double pts;
+        if (vo_control(mpctx->video_out, VOCTRL_GET_STARFISH_PREROLL, &pts) == VO_TRUE) {
+            // A seek can have a long run of packets before its target.
+            // Those packets decode the still and are not playable reserve.
+            if (s.ts_info.end != MP_NOPTS_VALUE)
+                reserve = MPMAX(0, s.ts_info.end - pts);
+            if (!mpctx->starfish_preroll_wait)
+                mpctx->starfish_delivery.count = 0;
+            if (mpctx->starfish_preroll_wait || reserve < target)
+                target = starfish_wait_target(mpctx, now, reserve);
+            if (reserve >= target || s.idle || s.eof || s.ts_info.end == MP_NOPTS_VALUE) {
+                MP_INFO(mpctx, "Starfish preroll release target=%.3f reserve=%.3f rate=%.2f\n",
+                        pts, reserve, mpctx->starfish_delivery.count ? mpctx->starfish_delivery.rate : -1);
+                mpctx->starfish_cache_pts = pts;
+                // The AO may still be opening. Check its type at audio start.
+                mpctx->starfish_trimmed_start = true;
+                set_starfish_preroll(mpctx, false);
+            } else if (!mpctx->starfish_preroll_wait) {
+                mpctx->starfish_preroll_wait = true;
+                mpctx->cache_stop_time = now;
+                force_update = true;
+                MP_INFO(mpctx, "Starfish preroll hold at %.3f reserve=%.3f\n", pts, reserve);
+            }
+        }
+        if (mpctx->starfish_preroll && !opts->pause)
+            mp_set_timeout(mpctx, 0.040);
+    } else if (starfish && opts->cache_pause && mpctx->play_dir > 0) {
         // Starfish may already display real frames while mpv is waiting
         // for its first stable clock. The VO still rejects static preroll.
         if (mpctx->starfish_cache_hold) {
             reserve = starfish_reserve(reserve, s.ts_info.end, mpctx->starfish_cache_pts);
-            target = starfish_refill(target, opts->playback_speed,
-                                     reserve - mpctx->starfish_cache_start,
-                                     now - mpctx->cache_stop_time);
+            target = starfish_wait_target(mpctx, now, reserve);
         }
         enum starfish_cache_action action = starfish_cache_action(
             mpctx->paused_for_cache, mpctx->video_status <= STATUS_PLAYING,
@@ -889,7 +969,8 @@ static void handle_update_cache(struct MPContext *mpctx)
                 mpctx->playback_pts = cache.pts;
                 mpctx->starfish_cache_pts = cache.pts;
                 reserve = starfish_reserve(reserve, s.ts_info.end, cache.pts);
-                mpctx->starfish_cache_start = reserve;
+                mpctx->starfish_delivery.count = 0;
+                target = starfish_wait_target(mpctx, now, reserve);
                 mpctx->starfish_cache_hold = true;
                 need_wait = true;
             }
@@ -938,7 +1019,7 @@ static void handle_update_cache(struct MPContext *mpctx)
     if (!mpctx->paused_for_cache)
         clear_underruns(mpctx);
 
-    if (mpctx->paused_for_cache) {
+    if (mpctx->paused_for_cache || mpctx->starfish_preroll_wait) {
         cache_buffer = 100 * MPCLAMP(reserve / target, 0, 0.99);
         mp_set_timeout(mpctx, 0.2);
     }
@@ -1009,7 +1090,7 @@ static void handle_update_cache(struct MPContext *mpctx)
                 .eof = s.eof,
                 // paused_for_cache is starvation, which the transport must
                 // see as demand, not as the viewer pausing.
-                .paused_for_cache = mpctx->paused_for_cache,
+                .paused_for_cache = mpctx->paused_for_cache || mpctx->starfish_preroll_wait,
                 .user_paused = opts->pause,
                 .seeking = s.seeking != MP_NOPTS_VALUE,
                 .restart_complete = mpctx->restart_complete,
@@ -1389,7 +1470,8 @@ static void handle_playback_restart(struct MPContext *mpctx)
     // the first picture. Both streams already have the same trim target.
     bool prime_sdk = mpctx->hrseek_active && is_starfish_video_out(mpctx) &&
                      is_starfish_audio_out(mpctx);
-    if ((!opts->initial_audio_sync || prime_sdk || mpctx->starfish_audio_replay) &&
+    if ((!opts->initial_audio_sync || prime_sdk ||
+         (mpctx->starfish_trimmed_start && starfish_split_clock(mpctx))) &&
         mpctx->audio_status == STATUS_READY &&
         mpctx->video_status == STATUS_SYNCING) {
         audio_start_ao(mpctx);

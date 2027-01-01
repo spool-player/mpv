@@ -39,7 +39,9 @@ struct StarfishMediaAPIs {
     // With a finite input, presentation stops at the last submitted frame.
     // A running deadline keeps advancing through starvation until Pause.
     inline static bool finite, carry_debt;
-    inline static bool require_keyframe;
+    inline static bool require_keyframe, preroll;
+    inline static std::function<void(int64_t)> frame_ready;
+    bool shown = false;
     inline static std::atomic<int> first_resumed{-1}, resume_target{-1};
     inline static std::atomic<int> first_audio{-1};
     int first_available = 0;
@@ -57,6 +59,7 @@ struct StarfishMediaAPIs {
     bool Load(const char *payload, Callback callback, void *data) {
         need_audio = std::strstr(payload, "\"needAudio\":true");
         event = [=](int type) { callback(type, 0, "", data); };
+        frame_ready = [=](int64_t ns) { callback(PF_EVENT_TYPE_FRAMEREADY, ns, "", data); };
         ++loads;
         if (!delay_load && !fail_load)
             event(PF_EVENT_TYPE_STR_STATE_UPDATE__LOADCOMPLETED);
@@ -127,6 +130,12 @@ struct StarfishMediaAPIs {
         if (finite && feeds < deadline_frame)
             event(PF_EVENT_TYPE_DROPPED_FRAME);
         ++feeds;
+        // pauseAtDecodeTime displays the trim target without running the clock.
+        if (preroll && !shown && !running && feeds > pts / 40000000) {
+            shown = true;
+            displayed = pts / 40000000;
+            frame_ready(pts);
+        }
         return "Ok";
     }
     bool setTimeToDecode(const char *value) {
@@ -138,6 +147,7 @@ struct StarfishMediaAPIs {
                 // even if another frame reached the panel before Pause.
                 displayed = resume_target.load();
             }
+            shown = false;
             anchored = true;
             waiting_for_keyframe = require_keyframe;
         }

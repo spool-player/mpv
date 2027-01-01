@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 enum starfish_cache_action { SF_RUN, SF_CHECK_OUTPUT, SF_REFILL };
 
@@ -11,22 +12,61 @@ static inline double starfish_reserve(double duration, double end, double held)
     return end > held ? end - held : (duration > 0 ? duration : 0);
 }
 
-// A provisional sample is enough to uncork existing PCM on the first
+// A provisional sample is enough to start freshly trimmed PCM on the first
 // advance. Waiting for rate estimation would introduce a quarter-second lag.
 static inline bool starfish_audio_ready(bool valid, double pts, double held)
 {
     return valid && pts > held;
 }
 
-// During a hold, changes in buffered time measure the delivered media rate.
-// Bank the missing part of ten seconds of viewing. Idle/full and EOF remain
-// unconditional exits when the cache cannot hold the requested duration.
-static inline double starfish_refill(double minimum, double speed,
-                                     double gained, double elapsed)
+// Compare contiguous bytes with the film bitrate, or use the growth of
+// playable time when there is no declared bitrate. Ignore connection warmup
+// once it falls outside the last 1-2 seconds.
+struct starfish_delivery {
+    struct {
+        double time, reserve;
+        uint64_t bytes;
+    } samples[8];
+    int count;
+    int64_t stream;
+    double rate;
+};
+
+static inline void starfish_sample(struct starfish_delivery *d, double now,
+                                   double reserve, int64_t stream, uint64_t bytes,
+                                   double bitrate)
 {
-    if (elapsed < 0.5 || gained < 0 || minimum <= 0)
+    if (d->stream != stream) {
+        d->count = 0;
+        d->stream = stream;
+    }
+    int skip = 0;
+    while (skip < d->count && (now - d->samples[skip].time > 1.6 ||
+                              d->count - skip == 8))
+        skip++;
+    for (int i = skip; skip && i < d->count; i++)
+        d->samples[i - skip] = d->samples[i];
+    d->count -= skip;
+    int i = d->count++;
+    d->samples[i].time = now;
+    d->samples[i].bytes = bytes;
+    d->samples[i].reserve = reserve;
+    double elapsed = now - d->samples[0].time;
+    double gained = bitrate > 0 && bytes >= d->samples[0].bytes
+        ? (bytes - d->samples[0].bytes) * 8.0 / bitrate
+        : reserve - d->samples[0].reserve;
+    d->rate = elapsed >= 0.5 && gained >= 0 ? gained / elapsed : -1;
+}
+
+// Bank a slow line's shortfall over ten seconds. Once ordered delivery
+// clearly outruns playback, even a repeat stall needs only a second.
+static inline double starfish_refill(double minimum, double speed, double rate)
+{
+    if (rate < 0 || minimum <= 0)
         return minimum;
-    double deficit = 10 * (speed - gained / elapsed);
+    if (rate >= 1.2 * speed)
+        return speed;
+    double deficit = 10 * (speed - rate);
     return deficit > minimum ? deficit : minimum;
 }
 

@@ -41,6 +41,36 @@ static void feed(starfish_ctx *ctx, double pts) {
     mp_require(starfish_ctx_feed_video(ctx, "v", 1, pts, true) == STARFISH_FEED_OK);
 }
 
+static void still_picture(starfish_ctx *ctx) {
+    SDK::clock_enabled = SDK::finite = SDK::require_keyframe = SDK::preroll = true;
+    for (int pass = 0; pass < 2; ++pass) {
+        starfish_ctx_set_preroll(ctx, true);
+        int target = pass ? 240 : 0;
+        if (pass) {
+            mp_require(starfish_ctx_flush(ctx, target / 25.0));
+            mp_require(wait_for([] { return SDK::flushes == 1; }));
+        }
+        for (int i = pass * 200; i <= target; ++i)
+            feed(ctx, i / 25.0);
+        starfish_video_frame frame;
+        mp_require(wait_for([&] { return starfish_ctx_pop_video_frame(ctx, &frame); }));
+        mp_require(frame.pts == target / 25.0 && SDK::displayed == target);
+        for (int i = 1; i <= 25; ++i)
+            feed(ctx, (target + i) / 25.0);
+        mp_require(wait_for([&] { return SDK::feeds == target + 26; }));
+        double pts;
+        int64_t host;
+        bool provisional, low, advanced;
+        mp_require(starfish_ctx_get_preroll(ctx, &pts) && pts == frame.pts);
+        mp_require(!starfish_ctx_get_video_clock(ctx, &pts, &host, &provisional, &low, &advanced));
+        mp_require(!starfish_ctx_pop_video_frame(ctx, &frame));
+        mp_require(SDK::plays == pass && SDK::displayed == target);
+        starfish_ctx_set_preroll(ctx, false);
+        mp_require(wait_for([&] { return SDK::plays == pass + 1 && SDK::displayed > target; }));
+        mp_require(starfish_ctx_take_dropped_frames(ctx) == 0);
+    }
+}
+
 static void dry_film(starfish_ctx *ctx, const std::string &test) {
     SDK::clock_enabled = SDK::finite = true;
     bool sdk_audio = test == "dry-sdk";
@@ -67,9 +97,9 @@ static void dry_film(starfish_ctx *ctx, const std::string &test) {
 
     double pts;
     int64_t host;
-    bool provisional, low;
+    bool provisional, low, advanced;
     auto sample = [&] {
-        return starfish_ctx_get_video_clock(ctx, &pts, &host, &provisional, &low)
+        return starfish_ctx_get_video_clock(ctx, &pts, &host, &provisional, &low, &advanced)
                && !provisional;
     };
     // Mirror VDCTRL_SET_START_PTS and the reader rewind. Set the target
@@ -99,8 +129,8 @@ static void dry_film(starfish_ctx *ctx, const std::string &test) {
     if (early) {
         // Real frames can run out before a stable clock window ever exists.
         mp_require(wait_for([&] {
-            return starfish_ctx_get_video_clock(ctx, &pts, &host, &provisional, &low)
-                   && pts > first / 25.0 && low && provisional;
+            return starfish_ctx_get_video_clock(ctx, &pts, &host, &provisional, &low, &advanced)
+                   && advanced && pts > first / 25.0 && low && provisional;
         }));
         mp_require(!sample() && low && provisional);
         mp_require(starfish_ctx_arm_cache_hold(ctx, false, &pts));
@@ -173,7 +203,9 @@ int main(int argc, char **argv) {
     auto *ctx = starfish_ctx_create(nullptr);
     mp_require(starfish_ctx_set_window_id(ctx, "window"));
     configure(ctx, 25);
-    if (test == "dry" || test == "dry-control" || test == "dry-stale" || test == "dry-audio-empty" ||
+    if (test == "still") {
+        still_picture(ctx);
+    } else if (test == "dry" || test == "dry-control" || test == "dry-stale" || test == "dry-audio-empty" ||
         test == "dry-start" || test == "dry-debt" || test == "dry-sdk" || test == "dry-seek") {
         dry_film(ctx, test);
     } else if (test == "rate" || test == "refused" || test == "ignored" ||
@@ -184,8 +216,8 @@ int main(int argc, char **argv) {
         mp_require(wait_for([&] {
             double pts;
             int64_t host;
-            bool provisional, buffering;
-            return starfish_ctx_get_video_clock(ctx, &pts, &host, &provisional, &buffering)
+            bool provisional, buffering, advanced;
+            return starfish_ctx_get_video_clock(ctx, &pts, &host, &provisional, &buffering, &advanced)
                    && !provisional;
         }));
         mp_require(SDK::rates == 2);

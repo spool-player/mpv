@@ -70,6 +70,14 @@ bool mp_curl_has_streams(struct mpv_global *global);
 // Seconds of media to keep behind the first picture after a distant TCP gap.
 double mp_curl_restart_guard(struct mpv_global *global);
 
+// Only the contiguous prefix of the measured film, excluding racing replies.
+struct mp_curl_ordered {
+    int64_t stream_id;
+    uint64_t bytes;
+    double bitrate;
+};
+struct mp_curl_ordered mp_curl_get_ordered(struct mpv_global *global);
+
 #define MP_CURL_MAX_LANES 16
 
 struct mp_curl_lane_metrics {

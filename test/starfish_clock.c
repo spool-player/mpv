@@ -79,11 +79,25 @@ static void test_cache(void)
     assert_false(starfish_audio_ready(false, 14, 12));
     assert_false(starfish_audio_ready(true, 12, 12));
     assert_true(starfish_audio_ready(true, 12.04, 12));
-    assert_true(starfish_refill(1, 1, 1, 1) == 1);
-    assert_true(starfish_refill(4, 1, 2, 1) == 4);
-    assert_true(fabs(starfish_refill(1, 1, 1, 3) - 20.0 / 3) < 0.001);
-    assert_true(starfish_refill(1, 1, 0, 2) == 10);
-    assert_true(starfish_refill(1, 1.5, 1, 2) == 10);
+    assert_true(starfish_refill(1, 1, 1) == 1);
+    assert_true(starfish_refill(4, 1, 1.19) == 4);
+    assert_true(starfish_refill(4, 1, 1.2) == 1);
+    assert_true(fabs(starfish_refill(1, 1, 1.0 / 3) - 20.0 / 3) < 0.001);
+    assert_true(starfish_refill(1, 1, 0) == 10);
+    assert_true(starfish_refill(1, 1.5, 0.5) == 10);
+    struct starfish_delivery d = {0};
+    for (int i = 0; i <= 40; i++)
+        starfish_sample(&d, i * 0.25, 0, 1, 0, 8000);
+    assert_true(d.rate == 0);
+    for (int i = 1; i <= 6; i++)
+        starfish_sample(&d, 10 + i * 0.25, 0.5, 1, i * 300, 8000);
+    assert_true(starfish_refill(4, 1, d.rate) == 1);
+    starfish_sample(&d, 12, 1, 2, 0, 0);
+    assert_true(d.rate < 0);
+    starfish_sample(&d, 13, 1.5, 2, 0, 0);
+    assert_true(d.rate == 0.5);
+    starfish_sample(&d, 16, 2, 2, 0, 0);
+    assert_true(d.rate < 0);
     // Preroll, user pause, seek and idle/EOF can't initiate a hold.
     assert_true(starfish_cache_action(false, false, false, false, false, 0, 1, 1) == SF_RUN);
     assert_true(starfish_cache_action(false, true, true, false, false, 0, 1, 1) == SF_RUN);

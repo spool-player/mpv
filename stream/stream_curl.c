@@ -7148,6 +7148,9 @@ static void promote_stream(void *arg)
     if (p->main_playback)
         return;
     p->main_playback = true;
+    // It was opened while the film before it played.
+    if (p->ctx->epoch)
+        p->epoch = p->ctx->epoch;
     select_measured_stream(p);
     if (p->dynamic_started && !p->long_request) {
         // Keep the prefetched ranges and sockets, but measure playback

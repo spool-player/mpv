@@ -1870,6 +1870,39 @@ class CurlTransport(unittest.TestCase):
             player.command("seek", 24, "absolute+exact")
             wait_for(lambda m: (player.get("time-pos") or 0) > 24 and m["selected-requests"] == 8)
 
+    def test_prefetched_episode_takes_the_settings_made_for_it(self):
+        # The host describes the next film after it was prepared and before it
+        # plays. Its learned count belongs to this film.
+        options = {"prefetch-playlist": "yes", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "192000", "ao-null-untimed": "no",
+                   "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "6",
+                   "curl-parallel-requests": "8", "curl-http-mode": "http1"}
+        with Origin(size=3 << 20, latency=.01) as first, \
+                Origin(size=24 << 20, latency=.02, per_lane=2 << 20) as second, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            first.payload, second.payload = first.pcm, second.pcm
+            player.configure(1, max_requests=8, delivery_bitrate=6144000)
+            player.command("loadfile", first.url)
+            player.command("loadfile", second.url, "append")
+            sample = {"requests": 7, "http-version": 11, "range-bytes": 64 << 10,
+                      "ordered-bytes-per-second": 5000000, "ttfb-ms": 20.0,
+                      "updated-at-ms": int(time.time() * 1000), "source": 2, "samples": 3,
+                      "demand-bps": 6144000, "winner": 1}
+            deadline = time.monotonic() + 12
+            described = False
+            counts = set()
+            while time.monotonic() < deadline and not (counts and (player.get("time-pos") or 0) > 2):
+                metrics = player.get("curl-transport-metrics")
+                if metrics and not described and len(metrics["streams"]) == 2 and len(second.requests) > 1:
+                    player.configure(2, max_requests=8, delivery_bitrate=6144000, explore=False,
+                                     primary_origin=second.url.rsplit("/", 1)[0], transport_samples=[sample])
+                    described = True
+                elif metrics and described and player.get("playlist-pos") == 1:
+                    counts.add(metrics["selected-requests"])
+                player.lib.mpv_wait_event(player.handle, .01)
+            self.assertTrue(described)
+            self.assertIn(7, counts)
+
     def test_full_main_cache_does_not_hide_busy_external_audio(self):
         if not shutil.which("ffmpeg"):
             self.skipTest("ffmpeg is required for the local video track")
@@ -2682,6 +2715,24 @@ class CurlTransport(unittest.TestCase):
             while player.get("curl-transport-metrics")["stream-id"] <= after["stream-id"]:
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.02)
+
+    def test_a_subtitle_does_not_outrun_a_film_that_has_just_begun(self):
+        with Origin(size=8 << 20, latency=.02, per_lane=32 << 10) as film, \
+                Origin(size=4 << 20, latency=.005) as subtitle, \
+                contextlib.closing(Player(LIBRARY, **{"ao-null-untimed": "no"})) as player:
+            subtitle.payload = b"".join(b"%d\n00:%02d:%02d,000 --> 00:%02d:%02d,500\n%s\n\n" %
+                                        (n + 1, n // 60, n % 60, n // 60, n % 60, b"line " * 400) for n in range(2000))
+            player.command("loadfile", film.url)
+            player.wait_for_connection()
+            playing = player.get("curl-transport-metrics")["stream-id"]
+            player.command_async(1, "sub-add", subtitle.url)
+            measured = set()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                measured.add(player.get("curl-transport-metrics")["stream-id"])
+                time.sleep(.01)
+            self.assertGreater(sum(end - start for start, end in subtitle.requests), 2 << 20)
+            self.assertEqual(measured, {playing})
 
     def test_the_larger_of_separate_streams_is_the_measured_one(self):
         # Neither of two parts of one EDL is the film's own stream.

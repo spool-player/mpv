@@ -4675,8 +4675,9 @@ static void start_request(struct priv *p)
             end = MPMIN(end, p->content_size - 1);
         if (capped)
             end = MPMIN(end, p->request_end - 1);
+        // The queue begins there, however long this request becomes.
         if (p->dynamic_started && p->primary_end > start)
-            end = MPMIN(end, p->primary_end - 1);
+            end = p->primary_end - 1;
         snprintf(range, sizeof(range), "%" PRIu64 "-%" PRIu64, start, end);
         curl_easy_setopt(p->curl, CURLOPT_RANGE, range);
         p->primary_end = end == UINT64_MAX ? 0 : end + 1;

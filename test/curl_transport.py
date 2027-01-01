@@ -2403,6 +2403,24 @@ class CurlTransport(unittest.TestCase):
                 "curl-fixed-requests": "2", "referrer": entry.url})
             self.assertEqual(len(waiting), 2)
 
+    def test_a_long_first_reply_leaves_no_gap_before_the_queue(self):
+        # The server sends twice the range asked for and loses the connection.
+        # The queue starts after all of it, further than the next request goes.
+        with Origin(size=2 << 20, per_lane=0) as origin:
+            def twice(handler, start, end):
+                if start:
+                    return False
+                handler.send_response(206)
+                handler.send_header("Content-Range", f"bytes 0-{2 * end - 1}/{len(origin.payload)}")
+                handler.send_header("Content-Length", str(2 * end))
+                handler.end_headers()
+                handler.wfile.write(origin.payload[:100000])
+                handler.close_connection = True
+                return True
+
+            origin.range_response = twice
+            self.assert_stream_bytes(origin.url, origin.payload, **{"curl-fixed-requests": "2"})
+
     def test_range_reply_longer_than_its_range_is_rejected(self):
         # A chunked 206 has no Content-Length to stop it. Bytes past the end
         # of the range belong to later offsets and must never be played here.

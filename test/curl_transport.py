@@ -386,6 +386,8 @@ class Origin:
         self.sockets = set()
         self.active = 0
         self.reject = None  # under lock, (path, offset) -> (HTTP status, Retry-After) or None
+                            # a status of 0 never answers
+        self.single_use = False  # close each connection after its reply
         self.lock = threading.Lock()
         self.admitted = set()
         self.open_connections = 0
@@ -512,7 +514,7 @@ class Origin:
                     end = min(end, start + origin.cap)
                 with origin.lock:
                     rejection = origin.reject and origin.reject(self.path, start)
-                    if rejection:
+                    if rejection and rejection[0]:
                         status, delay = rejection
                         self.send_response(status)
                         if delay is not None:
@@ -538,6 +540,11 @@ class Origin:
                     origin.active += 1
                 guard = origin.disk if origin.serialized else contextlib.nullcontext()
                 try:
+                    if rejection:
+                        self.close_connection = True
+                        while self.connection.recv(65536):
+                            pass
+                        return
                     with guard:
                         time.sleep(origin.latency + (0.1 if origin.reorder and start == 0 else 0))
                         if inject and origin.fault == "late-headers":
@@ -555,6 +562,8 @@ class Origin:
                         overlong = inject and origin.fault == "overlong"
                         self.send_response(206 if match else 200)
                         self.send_header("Accept-Ranges", "bytes")
+                        if origin.single_use:
+                            self.send_header("Connection", "close")
                         self.send_header("Content-Type", "audio/wav")
                         if unterminated or overlong:
                             self.send_header("Transfer-Encoding", "chunked")
@@ -1431,6 +1440,34 @@ class CurlTransport(unittest.TestCase):
             self.assertGreaterEqual(time.monotonic() - started, 4.9)
             self.assertLess(time.monotonic() - started, 10)
             self.assertEqual(len(origin.tokens), 2)
+
+    def test_an_old_outage_does_not_end_the_film_later(self):
+        # The reader waits out a first outage. Long after it, a connection
+        # that gets no answer makes its range pending again.
+        options = {"curl-fixed-requests": "2", "curl-http-mode": "http1",
+                   "curl-max-request-size": "64KiB", "curl-buffer-size": "512KiB",
+                   "ao-null-untimed": "no", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "48000"}
+        with Origin(size=7 << 19, latency=.005, etag='"file"') as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            outage = []
+            silent = []
+
+            def reject(path, start):
+                now = time.monotonic()
+                if start >= 256 << 10 and (not outage or now - outage[0] < 3):
+                    outage.append(now)
+                    return 500, None
+                if outage and now - outage[0] > 17:
+                    if origin.single_use and not silent:
+                        silent.append(start)
+                        return 0, None
+                    origin.single_use = True
+
+            origin.reject = reject
+            player.play(origin.url, timeout=40)
+            self.assertEqual(len(silent), 1)
 
     def test_seek_stop_and_quit_interrupt_retry_after(self):
         for command in ("seek", "stop", "quit"):

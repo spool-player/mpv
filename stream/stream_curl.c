@@ -1396,8 +1396,12 @@ static void retry_succeeded(struct priv *p, bool *pending)
             p->retry.refusal_ns = 0;
             p->retry.peer_served = false;
         }
-        if (!p->retry.pending)
+        if (!p->retry.pending) {
             p->retry.limited = p->retry.outage = false;
+            // Ranges can become pending without a failure. An expired
+            // deadline from this outage must not end the film then.
+            p->retry.deadline_ns = 0;
+        }
     }
 }
 

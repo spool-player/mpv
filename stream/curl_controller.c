@@ -941,7 +941,9 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
             spread = reference > 0 ? 0 : INFINITY;
         bool fewer = c->candidate < c->baseline;
         double baseline_cost = c->baseline_comparable ? (c->baseline_cost + cost) / 2 : cost;
-        double noise = c->baseline_comparable ? fabs(c->baseline_cost - cost) : 0;
+        // With a single baseline its spread is unknown, not zero. Eight ranges
+        // over three lanes cost the same as over four.
+        double noise = c->baseline_comparable ? fabs(c->baseline_cost - cost) : .05 * cost;
         // When neither keeps up, the buffer is sampled only every 250 ms.
         // Do not multiply scheduling jitter into a decisive stop difference.
         if (baseline_cost >= 3 && c->candidate_cost >= 3)

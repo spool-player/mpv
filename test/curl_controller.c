@@ -1021,6 +1021,31 @@ static void a_small_device_reuses_one_trial_batch(void)
     }
 }
 
+static void a_tie_against_one_baseline_goes_to_fewer(void)
+{
+    // Eight equal ranges take three rounds over three lanes, two over four.
+    // A fifth slower than that is a real loss.
+    for (int slow = 0; slow <= 1; slow++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(4);
+        o.max_requests = 4;
+        o.free_raw_bytes = 4 * MIB;
+        o.demand_bps = 1536000;
+        o.capacity = 960000;
+        o.ordered_ratio = 5;
+        o.buffer_seconds = 30;
+        o.cache_target_reached = o.explore = true;
+        mp_curl_controller_decide(&c, &o);
+        o.now_ns += 9 * SECOND;
+        mp_curl_controller_decide(&c, &o);
+        assert(c.experiment && c.candidate == 3 && c.trial_range_bytes < 512 * 1024);
+        complete(&c, &o, 960000);
+        complete(&c, &o, slow ? 512000 : 640000);
+        assert(complete(&c, &o, 960000) == (slow ? 4 : 3));
+        assert(c.reason == (slow ? MP_CURL_REASON_REJECTED : MP_CURL_REASON_ACCEPTED));
+    }
+}
+
 static void a_secondary_stream_does_not_inherit_the_film_demand(void)
 {
     struct mp_curl_startup_input in = {
@@ -1375,6 +1400,7 @@ int main(void)
     a_broken_refill_does_not_keep_an_unproven_floor();
     a_single_lane_can_report_a_changed_line();
     a_small_device_reuses_one_trial_batch();
+    a_tie_against_one_baseline_goes_to_fewer();
     a_secondary_stream_does_not_inherit_the_film_demand();
     a_safe_reserve_allows_a_cheaper_count_before_the_cache_is_full();
     a_full_line_gets_its_connections_back();

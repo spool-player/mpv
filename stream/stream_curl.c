@@ -5333,8 +5333,9 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
         .capacity = (p->total_ordered - p->phase_ordered_start) / active,
         .demand_bps = p->main_playback ? ctx->media_bitrate : 0,
         .buffer_seconds = ctx->buffer_seconds,
+        .protect_playback = p->main_playback && ctx->state_updates,
         .buffer_valid = ctx->state_updates && isfinite(ctx->playback_state.buffer_seconds) && ctx->playback_state.buffer_seconds >= 0,
-        .paused = ctx->playback_paused, .seeking = ctx->playback_seeking,
+        .paused = ctx->playback_paused, .seeking = ctx->playback_seeking || p->seek_pending,
         .waiting_for_cache = ctx->state_updates && (!ctx->playback_state.restart_complete ||
             ctx->playback_state.paused_for_cache || ctx->buffer_seconds < ctx->playback_state.cache_wait_seconds),
         .retrying = p->retry.pending > 0,
@@ -5987,6 +5988,10 @@ static void update_adaptation(struct priv *p)
         (p->control_phase && !p->controller.experiment)) {
         selected = p->controller.target_requests ? p->controller.target_requests : selected;
         end_control_phase(p);
+        // A restore is one decision. Do not replay the previous count
+        // when a seek has since opened a larger batch.
+        if (p->controller.action == MP_CURL_RESTORE)
+            p->controller.action = MP_CURL_HOLD;
     }
     p->urgency = p->controller.urgency;
     if (!p->http_limit)
@@ -5999,15 +6004,10 @@ static void update_adaptation(struct priv *p)
                 p->selected_requests, selected, p->last_reason);
         p->before_widen = selected > 16 && selected > p->selected_requests ? p->selected_requests : 0;
         p->selected_requests = selected;
-        if (refill) {
-            // No trial owns these bytes. Keep the existing transfers going
-            // and let the new slots join them on this same worker tick.
+        // Only a measured phase needs a distinct generation. The fill
+        // loop can use extra slots now or retire excess slots on completion.
+        if (!start)
             reset_phase(p, now);
-        } else if (!start) {
-            p->generation++;
-            p->transitioning = p->learning_active;
-            reset_phase(p, now);
-        }
     }
     if (complete || ordinary)
         reset_phase(p, now);

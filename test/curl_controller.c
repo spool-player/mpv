@@ -460,6 +460,43 @@ static void seek_leaves_the_old_trial_behind(void)
     assert(!c.last_trial.ended_ns && !c.counts[1].rejected_ns);
 }
 
+static void jump_keeps_the_open_lanes(void)
+{
+    // A fast sample at 27 preceded the jump. The first batch has
+    // already opened 28, with no useful reserve at the new position.
+    struct mp_curl_observation o = observation(28);
+    o.max_requests = 28;
+    o.seeking = true;
+    o.protect_playback = true;
+    o.rtt_ms = 400;
+    o.buffer_seconds = 0;
+    struct mp_curl_controller c = {0};
+    c.counts[26] = (struct mp_curl_count_evidence){
+        .samples = 1, .playback_samples = 1, .capacity = 20000000, .profile = o.profile,
+    };
+    assert(mp_curl_controller_decide(&c, &o) == 28);
+    assert(c.reason == MP_CURL_REASON_STARTUP && !c.experiment);
+    o.now_ns += SECOND;
+    o.fixed_requests = 27;
+    assert(mp_curl_controller_decide(&c, &o) == 27);
+}
+
+static void playback_needs_time_for_all_three_batches(void)
+{
+    struct mp_curl_observation o = observation(4);
+    o.protect_playback = true;
+    o.rtt_ms = 400;
+    o.buffer_seconds = 1;
+    struct mp_curl_controller c = {0};
+    assert(mp_curl_controller_decide(&c, &o) == 4);
+    assert(!c.experiment && c.reason == MP_CURL_REASON_HEADROOM && !c.last_trial_ns);
+    o.now_ns += SECOND;
+    o.buffer_seconds = 20;
+    o.underrun = true;
+    mp_curl_controller_decide(&c, &o);
+    assert(c.experiment);
+}
+
 static void seeks_bound_speculative_bytes(void)
 {
     // A 27 ms path delivering 20 MB/s carries 540000 bytes per RTT.
@@ -1772,6 +1809,8 @@ int main(void)
     recovery_cannot_restore_a_smaller_burst_count();
     interrupted_trial_must_serve_the_reader();
     seek_leaves_the_old_trial_behind();
+    jump_keeps_the_open_lanes();
+    playback_needs_time_for_all_three_batches();
     seeks_bound_speculative_bytes();
     a_refill_divides_the_same_bytes_across_more_lanes();
     a_cache_stop_hides_the_deficit_in_the_buffer_slope();

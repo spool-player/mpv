@@ -1059,11 +1059,9 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         if (c->state != MP_CURL_RETIRING)
             c->active_profile = o->profile;
         int best = mp_curl_controller_best(c, o->max_requests);
-        int seek_target = best;
-        if (selected > best && ((o->building_reserve && c->preferred != best) ||
-                !c->counts[best - 1].playback_samples || !(o->demand_bps > 0) ||
-                c->counts[best - 1].capacity < 1.75 * o->demand_bps / 8))
-            seek_target = selected;
+        // The previous steady-state rate cannot predict the time to
+        // recover a missing prefix. Keep the lanes the jump already has.
+        int seek_target = selected > best ? selected : best;
         c->target_requests = o->fixed_requests ? bounded_count(o->fixed_requests, o->max_requests) : seek_target;
         c->action = MP_CURL_RESTORE;
         c->recovery_adoption = true;
@@ -1290,18 +1288,6 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
         c->action = MP_CURL_DEFER;
         return selected;
     }
-    c->baseline = selected;
-    c->candidate = candidate;
-    c->baseline_comparable = o->profile.range_bytes == c->trial_range_bytes;
-    c->experiment = true;
-    c->recovery_adoption = false;
-    c->reason = reason;
-    c->phase_start = o->next_offset;
-    c->trial_buffer_seconds = o->buffer_seconds;
-    c->phase_buffer_seconds = o->buffer_seconds;
-    c->trial_demand = isfinite(o->demand_bps) ? fmax(0, o->demand_bps / 8) : 0;
-    // Twice the expected time of three batches. A trial while playback waits
-    // already has nothing buffered to protect, so a slow path gets longer.
     // The ranges already in flight ahead of the trial count as well: its
     // first phase cannot complete before they do.
     double queued = (double)o->requests * o->profile.range_bytes;
@@ -1312,7 +1298,25 @@ int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl
     // Each phase also waits for its new requests' first bytes, which on a
     // far or slow-to-answer server is seconds the byte count cannot show.
     double setup = fmax(0, o->ttfb_ms) / 1000 + 2 * fmax(0, o->rtt_ms) / 1000;
-    double deadline = clamp(2 * (3 * c->batch_bytes + queued) / pace + 6 * setup, 2, recovery ? 16 : 30);
+    double cost = (3 * c->batch_bytes + queued) / pace + 3 * setup;
+    // A comparison drains the preceding generation. Do not spend the
+    // pictures a playing reader needs while all three batches run.
+    if (o->protect_playback && (!o->buffer_valid || o->buffer_seconds < cost)) {
+        c->action = MP_CURL_DEFER;
+        c->reason = MP_CURL_REASON_HEADROOM;
+        return selected;
+    }
+    c->baseline = selected;
+    c->candidate = candidate;
+    c->baseline_comparable = o->profile.range_bytes == c->trial_range_bytes;
+    c->experiment = true;
+    c->recovery_adoption = false;
+    c->reason = reason;
+    c->phase_start = o->next_offset;
+    c->trial_buffer_seconds = o->buffer_seconds;
+    c->phase_buffer_seconds = o->buffer_seconds;
+    c->trial_demand = isfinite(o->demand_bps) ? fmax(0, o->demand_bps / 8) : 0;
+    double deadline = clamp(2 * cost, 2, recovery ? 16 : 30);
     // Until its first phase starts, the trial may wait out one more deadline
     // for the requests already in flight to drain.
     c->trial_duration_ns = (int64_t)(deadline * SECOND);

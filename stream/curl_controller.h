@@ -114,6 +114,7 @@ struct mp_curl_observation {
     double hol_ratio, worker_cpu, network_wait_ratio, storage_ratio;
     double phase_seconds, prefix_lag_seconds, rtt_ms, ttfb_ms;
     bool slow_origin, reader_starved, building_reserve, waiting_for_cache;
+    bool protect_playback; // the main reader has reported its playback state
     bool worker_cpu_available, network_wait_available;
     bool foreign, blocked, paused, explore, seeking, eof, retrying, overlap;
     bool memory_pressure, underrun, buffer_valid, cache_target_reached;

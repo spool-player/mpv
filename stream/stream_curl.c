@@ -7230,6 +7230,10 @@ static void fill_dynamic(struct priv *p)
             int64_t rtt = MP_TIME_MS_TO_NS(MPMAX(1, shortest_rtt_ms(p)));
             uint64_t sum;
             uint64_t flight = next_flight(p, now, rtt, lanes - scheduled, &sum, NULL);
+            // One large piece on a new connection would keep the picture waiting
+            // alone. This happens before the number for this film is known.
+            if (p->range_grant && flight <= mp_curl_flight_bytes(NULL, now, rtt))
+                whole = MPMIN(whole, 384 << 10);
             bytes = mp_curl_restart_piece(whole, p->restart_end - p->next_schedule,
                                           flight, sum, lanes - scheduled);
         } else if (p->seek_pending && !p->retry.pending && !p->control_phase &&

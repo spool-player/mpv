@@ -222,6 +222,7 @@ struct demux_internal {
     bool nav_pump;              // one-shot request to force a single read
     size_t max_bytes;
     size_t max_bytes_bw;
+    bool distant;               // stream->distant, for threads that hold the lock
     bool seekable_cache;
     bool using_network_cache_opts;
     char *record_filename;
@@ -517,6 +518,8 @@ static void update_cache_room(struct demux_internal *in, uint64_t fw_bytes)
     uint64_t back = MPMIN(in->total_bytes - fw_bytes, in->max_bytes_bw);
     uint64_t used = in->total_bytes - back;
     in->d_thread->stream->cache_room = in->max_bytes - MPMIN(used, in->max_bytes);
+    // Decoders prune too, and the stream belongs to this thread.
+    in->distant = in->d_thread->stream->distant;
 }
 
 #if 0
@@ -2594,8 +2597,7 @@ static void prune_old_packets(struct demux_internal *in)
     // The pieces of a distant film are on their way in the space that is left.
     // Packets already played must not borrow it, for the reserve is then empty
     // and still has no room.
-    bool donate = in->d_user->opts->donate_fw &&
-        !(in->d_thread->stream && in->d_thread->stream->distant);
+    bool donate = in->d_user->opts->donate_fw && !in->distant;
 
     // It's not clear what the ideal way to prune old packets is. For now, we
     // prune the oldest packet runs, as long as the total cache amount is too
@@ -2754,7 +2756,7 @@ static void execute_seek(struct demux_internal *in)
     if (in->recorder)
         mp_recorder_mark_discontinuity(in->recorder);
 
-    if (in->d_thread->stream && in->d_thread->stream->distant) {
+    if (in->distant) {
         // The new place needs its first pieces all at once. Do not wait for
         // its packets to push out the old ones.
         prune_old_packets(in);

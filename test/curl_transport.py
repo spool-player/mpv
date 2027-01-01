@@ -3208,13 +3208,22 @@ class CurlTransport(unittest.TestCase):
                 contextlib.closing(Player(LIBRARY, **ALWAYS_HUNGRY)) as player:
             player.command("loadfile", origin.url)
             connection = player.wait_for_connection()
-            for _ in range(5):
+            for attempt in range(5):
+                start = time.monotonic()
                 player.command_async(1, "curl-link-trace", connection)
                 error, trace = player.reply(1)
                 self.assertEqual(error, 0)
-                if trace["looks"] > 100:
-                    break
+                # The limit runs from the start of the first trace. Check it
+                # only when both calls fit inside the same second.
+                player.command_async(2, "curl-link-trace", connection)
+                again, _ = player.reply(2)
+                if time.monotonic() - start < 1:
+                    self.assertLess(again, 0)
+                    if trace["looks"] > 100 or attempt == 4:
+                        break
                 time.sleep(1.1)  # a busy machine let it look too rarely
+            else:
+                self.fail("could not issue two trace requests within a second")
             offsets, segments = trace["arrivals"][::2], trace["arrivals"][1::2]
             self.assertEqual((offsets[0], segments[0]), (0, 0))
             self.assertEqual(offsets, sorted(offsets))
@@ -3224,9 +3233,6 @@ class CurlTransport(unittest.TestCase):
             self.assertGreaterEqual(len(offsets), 4)
             self.assertAlmostEqual(statistics.median(
                 b - a for a, b in zip(offsets, offsets[1:]) if b - a > 1000), 7800, delta=2500)
-            # Another within the second is refused, on this connection only.
-            player.command_async(2, "curl-link-trace", connection)
-            self.assertLess(player.reply(2)[0], 0)
             player.command_async(3, "curl-link-trace", 1 << 40)
             self.assertLess(player.reply(3)[0], 0)
             time.sleep(1)

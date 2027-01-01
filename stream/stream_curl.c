@@ -6721,6 +6721,9 @@ static void start_dynamic(struct priv *p)
     p->queue_open = false;
     mp_mutex_unlock(&p->mtx);
     p->dynamic_started = true;
+    // The first pass can leave HTTP/2, and only the next one asks for the
+    // count of separate connections.
+    p->next_service_ns = 0;
     p->building_reserve = p->main_playback && p->startup && p->ctx->media_bitrate > 0;
     if (p->startup)
         p->startup_ns = mp_time_ns();

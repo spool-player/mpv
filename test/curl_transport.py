@@ -3774,6 +3774,29 @@ class CurlTransport(unittest.TestCase):
             self.assertLessEqual(len(refused) - counts[1], learned[0] - 2)
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_known_rate_opens_all_connections_at_once(self):
+        # Automatic leaves HTTP/2 with the first answer. The count for separate
+        # connections follows in the next pass, not a quarter of a second later.
+        # This far away the first answer comes just after a tick of that timer.
+        if not shutil.which("nghttpx") or not shutil.which("openssl"):
+            self.skipTest("nghttpx and openssl are required to serve HTTP/2")
+        if self.repeated_far_away(65):
+            return
+        with tempfile.TemporaryDirectory() as directory, \
+                Origin(size=8 << 20, latency=0, per_lane=4 << 20) as origin, \
+                http2_proxy(pathlib.Path(directory), origin) as url, \
+                contextlib.closing(Player(LIBRARY, **{
+                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
+                    "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes"})) as player:
+            origin.payload = origin.pcm
+            player.configure(1, max_requests=8, delivery_bitrate=23000000.)
+            counts = [m["selected-requests"] for _, m in player.play(url, timeout=40)["samples"]]
+            self.assertIn(8, counts)
+            # One look can fall between the two passes.
+            between = [n for n in counts[:counts.index(8)] if n > 1]
+            self.assertLessEqual(len(between), 1, counts[:40])
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_slow_server_counts_behind_a_long_way(self):
         # A proxy 90 ms away takes 95 ms more for what it has to fetch. None of
         # that is our own queue, and four ranges of 64 KiB carry 11 Mbit/s at most.

@@ -2272,6 +2272,51 @@ class CurlTransport(unittest.TestCase):
             self.assertTrue(described)
             self.assertIn(7, counts)
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_distant_file_without_a_declared_rate_plans_before_the_first_frame(self):
+        if self.repeated_far_away(400):
+            return
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg is required for the film")
+        # Make the first picture larger than the opening range. The header
+        # has all the information needed to size the batch without playback.
+        with tempfile.TemporaryDirectory() as directory:
+            film = pathlib.Path(directory) / "film.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i",
+                            "testsrc2=size=1280x720:rate=6:duration=2,noise=alls=60:allf=t",
+                            "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-threads", "1",
+                            "-cues_to_front", "1", str(film)], check=True, timeout=30)
+            content = film.read_bytes()
+        options = {"vid": "1", "vo": "null", "demuxer": "mkv",
+                   "demuxer-max-bytes": "32MiB", "curl-http-mode": "http1",
+                   "curl-parallel-requests": "32", "curl-buffer-size": "4MiB", "curl-max-request-size": "4MiB"}
+        with Origin(size=4, latency=.005, etag='"film"', nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = content
+            release = threading.Event()
+
+            def hold(start):
+                if 0 < start < len(content) // 2:
+                    release.wait(20)
+
+            origin.before_body = hold
+            player.configure(1, max_requests=32, http_mode=2)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 15
+            try:
+                while time.monotonic() < deadline:
+                    metrics = player.get("curl-transport-metrics")
+                    if metrics and metrics["requested-range-grant-bytes"] >= 16 << 20:
+                        break
+                    event = player.lib.mpv_wait_event(player.handle, .02).contents
+                    self.assertNotEqual(event.id, 7)
+                self.assertGreaterEqual(metrics["requested-range-grant-bytes"], 16 << 20)
+                self.assertGreaterEqual(metrics["selected-requests"], 16)
+                self.assertAlmostEqual(metrics["playback-demand-bits-per-second"], len(content) * 8 / 2, delta=1)
+                self.assertFalse(player.get("video-frame-info"))
+            finally:
+                release.set()
+
     def test_sound_alone_still_needs_the_whole_film_file(self):
         if not shutil.which("ffmpeg"):
             self.skipTest("ffmpeg is required for the film")

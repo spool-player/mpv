@@ -3908,6 +3908,9 @@ static struct demuxer *open_given_type(struct mpv_global *global,
 
         demux_update(demuxer, MP_NOPTS_VALUE);
 
+        if (!sub && desc != &demuxer_desc_matroska)
+            demux_report_file_bitrate(in->d_thread);
+
         demuxer = sub ? sub : demuxer;
         return demuxer;
     }
@@ -5198,6 +5201,19 @@ int64_t demux_get_bytes_read_hack(struct demuxer *demuxer)
     int64_t res = in->hack_unbuffered_read_bytes;
     in->hack_unbuffered_read_bytes = 0;
     return res;
+}
+
+// Use only the duration at open. Later it may just be the last packet
+// timestamp reached while reading a file of unknown length.
+void demux_report_file_bitrate(struct demuxer *d)
+{
+    if (!d->stream || !d->is_network || !d->seekable || d->partially_seekable ||
+        d->depth || !(d->duration > 0))
+        return;
+    int64_t size = stream_get_size(d->stream);
+    double rate = size * 8.0 / d->duration;
+    if (rate > 0 && isfinite(rate))
+        stream_control(d->stream, STREAM_CTRL_SET_FILE_BITRATE, &rate);
 }
 
 void demux_get_bitrate_stats(struct demuxer *demuxer, double *rates)

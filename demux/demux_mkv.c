@@ -2647,6 +2647,8 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
     add_coverart(demuxer);
     process_tags(demuxer);
 
+    // The probes below can read whole pictures over a distant connection.
+    demux_report_file_bitrate(demuxer);
     probe_first_timestamp(demuxer);
     if (mkv_d->opts->probe_duration)
         probe_last_timestamp(demuxer, start_pos);

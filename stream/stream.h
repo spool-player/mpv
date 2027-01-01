@@ -77,6 +77,7 @@ enum stream_ctrl {
     STREAM_CTRL_AVSEEK,
     STREAM_CTRL_HAS_AVSEEK,
     STREAM_CTRL_GET_METADATA,
+    STREAM_CTRL_SET_FILE_BITRATE,     // double*, bits/s from file size and container duration
     STREAM_CTRL_PROMOTE,              // prefetched file becomes the playing file
     STREAM_CTRL_JUMP,                 // the seeks from here on belong to one jump
 

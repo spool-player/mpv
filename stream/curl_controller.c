@@ -96,6 +96,14 @@ double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb
     return isfinite(ttfb_ms) && ttfb_ms > 0 ? fmin(ttfb_ms, 500) : 0;
 }
 
+uint64_t mp_curl_range_share(uint64_t size, int before, int after)
+{
+    // Range sizes are bounded by the stream allocation, counts by 16.
+    uint64_t unit = 64 * 1024;
+    uint64_t batch = size * before;
+    return (batch + unit * after - 1) / (unit * after) * unit;
+}
+
 // An open but idle connection can save a handshake without retaining
 // its sending window. Only recent body data earns more than IW10.
 static bool cold(const struct mp_curl_flight *f, int64_t now, int64_t rtt)

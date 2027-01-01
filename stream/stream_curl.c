@@ -575,6 +575,7 @@ struct priv {
     int selected_requests;
     int64_t stream_id;
     size_t segment_size;
+    int segment_lanes;
     double ttfb_ms;
     double least_ttfb_ms, least_ttfb_before_ms; // on `path`, in 64 answers each
     double body_rate; // bytes/s after the first byte
@@ -4632,6 +4633,15 @@ static void size_ranges(struct priv *p)
     if (p->control_phase || p->transitioning || p->opts->max_request_size <= 0 || p->paused)
         return;
     int lanes = MPCLAMP(p->selected_requests, 1, 16);
+    // The previous batch covered the path, not each individual lane.
+    // Rebalance future ranges only. In-flight ranges keep their offsets.
+    if (p->segment_lanes && p->segment_lanes != lanes) {
+        uint64_t share = mp_curl_range_share(p->segment_size, p->segment_lanes, lanes);
+        uint64_t room = p->ctx->budget.baseline + p->ctx->budget.desired_extra;
+        uint64_t limit = MPMIN(p->opts->max_request_size, MPMAX(64 << 10, room / (2 * lanes)));
+        p->segment_size = MPMIN(share, limit);
+    }
+    p->segment_lanes = lanes;
     // Only the requests actually starting share the ring. A ceiling of
     // eight must not cut a single active lane down to 64 KiB.
     // A refused batch leaves the surviving connections with a larger

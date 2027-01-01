@@ -456,6 +456,14 @@ static void seeks_bound_speculative_bytes(void)
     assert(mp_curl_seek_range(MIB, 1, 20000000, -1) == 0);
 }
 
+static void a_refill_divides_the_same_bytes_across_more_lanes(void)
+{
+    assert(mp_curl_range_share(MIB, 8, 16) == MIB / 2);
+    assert(mp_curl_range_share(MIB / 2, 16, 8) == MIB);
+    assert(mp_curl_range_share(MIB, 8, 13) == 10 * 65536);
+    assert(mp_curl_range_share(65536, 2, 8) == 65536);
+}
+
 static void restart_covers_decoder_and_cache(void)
 {
     // At 25 fps the decoder has taken three packets when the cache
@@ -1017,6 +1025,7 @@ int main(void)
     interrupted_trial_must_serve_the_reader();
     seek_leaves_the_old_trial_behind();
     seeks_bound_speculative_bytes();
+    a_refill_divides_the_same_bytes_across_more_lanes();
     restart_covers_decoder_and_cache();
     only_recent_delivery_earns_a_larger_piece();
     seek_starts_all_lanes_at_the_probe();

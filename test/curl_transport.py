@@ -3055,6 +3055,7 @@ class CurlTransport(unittest.TestCase):
             origin.allow_headers = remember
             origin.reject = reject
             counts = []
+            learned = []
             for _ in range(2):
                 counts.append(len(refused))
                 # A WAV file would seek back to its start, over HTTP/1.1.
@@ -3062,9 +3063,11 @@ class CurlTransport(unittest.TestCase):
                         "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000",
                         "tls-ca-file": pathlib.Path(directory) / "cert.pem", "tls-verify": "yes"})) as player:
                     player.configure(1, max_requests=8, delivery_bitrate=20000000.)
-                    player.play(url, timeout=40)
+                    learned.append(player.play(url, timeout=40)["metrics"]["selected-requests"])
             self.assertGreater(counts[1], 0)
-            self.assertEqual(len(refused), counts[1])
+            # A range that ends just then can let a third request in, and
+            # the first film learns three.
+            self.assertLessEqual(len(refused) - counts[1], learned[0] - 2)
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_slow_server_counts_behind_a_long_way(self):

@@ -58,11 +58,12 @@ int64_t mp_curl_seek_deadline(int64_t now, int64_t deadline, bool pending)
     return pending && deadline > now ? deadline : 0;
 }
 
-int64_t mp_curl_probe_wait(int64_t wait, bool refused)
+int64_t mp_curl_probe_wait(int64_t wait, bool refused, bool changed)
 {
-    if (wait < 60 * SECOND)
+    if (changed || wait < 60 * SECOND)
         return 60 * SECOND;
-    return refused && wait < 960 * SECOND ? 2 * wait : wait;
+    wait *= refused ? 2 : 1;
+    return wait < 600 * SECOND ? wait : 600 * SECOND;
 }
 
 static bool positive(double value)

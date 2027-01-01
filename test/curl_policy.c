@@ -179,14 +179,16 @@ int main(void)
     assert(mp_curl_seek_deadline(SECOND, SECOND, true) == 0);
     assert(mp_curl_seek_deadline(SECOND, SECOND - 1, true) == 0);
     // A refusing server hears from us less and less often.
-    int64_t wait = mp_curl_probe_wait(0, false);
-    assert(wait == 60 * SECOND);
-    assert(mp_curl_probe_wait(wait, false) == wait);
-    wait = mp_curl_probe_wait(wait, true);
-    assert(wait == 120 * SECOND);
-    for (int n = 0; n < 10; n++)
-        wait = mp_curl_probe_wait(wait, true);
-    assert(wait == 960 * SECOND);
+    int64_t wait = 0;
+    const int waits[] = {60, 120, 240, 480, 600, 600};
+    for (int n = 0; n < 6; n++) {
+        wait = mp_curl_probe_wait(wait, n > 0, false);
+        assert(wait == waits[n] * SECOND);
+        // An attempt that nothing made use of proves neither.
+        assert(mp_curl_probe_wait(wait, false, false) == wait);
+    }
+    assert(mp_curl_probe_wait(wait, false, true) == 60 * SECOND);
+    assert(mp_curl_probe_wait(wait, true, true) == 60 * SECOND);
 
     // A near HTTPS origin can take 226 ms to answer without being TCP-bound.
     assert(mp_curl_slow_response_on_near_path(1, 226));

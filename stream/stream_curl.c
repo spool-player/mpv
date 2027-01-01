@@ -561,6 +561,7 @@ struct priv {
     int queued_connections;    // new ones without an answer on this stream
     int64_t probe_wait_ns;
     bool lane_probed;          // the ceiling rose since the last refusal
+    bool probe_held;           // and that many connections delivered at once
     int64_t next_spare_ns;
     int spares_opened;
     int recover_requests;
@@ -747,7 +748,7 @@ static int origin_connections(struct priv *p, int limit, int64_t now)
         if (limit) {
             if (!entry->connections || limit < entry->connections)
                 entry->connections = limit;
-            entry->probe_ns = now + MP_TIME_S_TO_NS(60);
+            entry->probe_ns = now + MPMAX(MP_TIME_S_TO_NS(60), p->probe_wait_ns);
         } else if (entry->connections && now >= entry->probe_ns) {
             entry->connections++;
             entry->probe_ns = now + MP_TIME_S_TO_NS(60);
@@ -1382,8 +1383,10 @@ static void limit_lanes(struct priv *p, int limit, int64_t now)
         p->recover_requests = p->selected_requests;
     p->lane_limit = MPCLAMP(limit, 1, p->lane_limit);
     p->selected_requests = MPMIN(p->selected_requests, p->lane_limit);
-    p->probe_wait_ns = mp_curl_probe_wait(p->probe_wait_ns, p->lane_probed);
-    p->lane_probed = false;
+    p->probe_wait_ns = mp_curl_probe_wait(p->probe_wait_ns, p->lane_probed, p->probe_held);
+    if (p->probe_held)
+        p->queued_connections = 0;
+    p->lane_probed = p->probe_held = false;
     p->recover_lane_ns = now + p->probe_wait_ns;
     if (p->ctx->stream_id == p->stream_id)
         p->ctx->selected_requests = p->selected_requests;
@@ -1406,6 +1409,8 @@ static void forget_outage(struct priv *p, int64_t now)
     if (!proven && p->restored_ns && now - p->restored_ns < MP_TIME_S_TO_NS(10))
         return;
     p->restored_ns = now;
+    p->probe_wait_ns = 0;
+    p->lane_probed = p->probe_held = false;
     p->lane_limit = retry->lanes;
     if (p->lane_limit == p->opts->parallel_requests)
         p->recover_lane_ns = 0;
@@ -3822,6 +3827,12 @@ static void publish_range(struct priv *p, struct range_desc *range, int64_t now,
     range->complete = range->received == range->end - range->start && (p->etag || finished);
     if (range->complete)
         p->served_ranges++;
+    if (range->complete && p->lane_probed && !p->probe_held) {
+        int serving = 0;
+        for (int n = 0; n < p->num_requests; n++)
+            serving += p->requests[n].range && p->requests[n].ref.first_byte_ns;
+        p->probe_held = serving >= p->lane_limit;
+    }
     uint64_t ordered = advance_ordered(p);
     if (ordered && p->control_started_ns && p->control_phase &&
         p->ordered_pos > p->control_start && p->controller.trial_demand > 0)
@@ -5644,10 +5655,9 @@ static void fill_dynamic(struct priv *p)
         !p->retry.pending && !p->ctx->playback_paused && p->ctx->buffer_seconds >= 8)
     {
         p->lane_limit++;
-        // The previous probe was not refused.
-        if (p->lane_probed)
-            p->probe_wait_ns = mp_curl_probe_wait(0, false);
+        p->probe_wait_ns = mp_curl_probe_wait(p->probe_wait_ns, false, p->probe_held);
         p->lane_probed = true;
+        p->probe_held = false;
         // Spares and a second request after a jump are allowed again at 0.
         p->recover_lane_ns = p->lane_limit < p->opts->parallel_requests
             ? now + p->probe_wait_ns : 0;
@@ -6174,6 +6184,7 @@ static void refresh_link(struct priv *p)
         p->dynamic_supported = true;
         p->lane_limit = p->opts->parallel_requests;
         p->recover_lane_ns = 0;
+        p->lane_probed = p->probe_held = false;
         p->selected_requests = MPMIN(p->requests_before_refusal, p->lane_limit);
         p->requests_before_refusal = 0;
         if (p->ctx->stream_id == p->stream_id)

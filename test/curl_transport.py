@@ -2520,7 +2520,8 @@ class CurlTransport(unittest.TestCase):
             player.play(origin.url, until=observe, timeout=35)
             self.assertEqual(len(late), 3)
             self.assertEqual(copies, set(late))
-            self.assertGreaterEqual(min(busy, default=16), 8)
+            self.assertTrue(busy)
+            self.assertGreaterEqual(min(busy), 8)
 
     def test_sixteen_connections_do_not_wait_for_one_trickling_range(self):
         # One admitted connection takes about two seconds for a piece.

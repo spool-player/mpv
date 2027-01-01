@@ -6495,14 +6495,20 @@ static bool rescue_head(struct priv *p, struct dynamic_request *spare,
         p->ctx->background_network || !serving_http1(&r->ref) ||
         p->lane_limit < p->opts->parallel_requests)
         return false;
-    // A trickle can keep the inactivity clock fresh until the queue
-    // fills. Compare with connections which have already finished a
-    // later piece. Never open another socket on this evidence.
+    // On a long path a replacement has to pay for its own GET.
+    // Compare body rates, without charging the original's handshake
+    // to every remaining byte. Never race a nearly finished reply.
+    double rtt = shortest_rtt_ms(p) / 1000;
     double age = MP_TIME_NS_TO_S(now - r->ref.started_ns);
-    bool behind = head->overtaken_ns && now - head->overtaken_ns >=
-        MP_TIME_MS_TO_NS(1.5 * shortest_rtt_ms(p));
-    bool faster = behind ||
-        (passed && age > 0 && faster_idle_connection(p, now, r->ref.received / age));
+    bool behind = head->overtaken_ns && MP_TIME_NS_TO_S(now - head->overtaken_ns) >= 1.5 * rtt;
+    if (p->range_grant && r->ref.received && r->ref.first_byte_ns) {
+        age = MP_TIME_NS_TO_S(now - r->ref.first_byte_ns);
+        double finish = age * (r->length - r->fetch_pos) / r->ref.received;
+        if (age < .5 * rtt || finish < 1.5 * rtt)
+            return false;
+    }
+    bool faster = behind || (passed && age > 0 && (!p->range_grant || r->ref.received) &&
+        faster_idle_connection(p, now, r->ref.received / age));
     if (!faster && p->served_ranges - r->served_at_start < MPMIN(2, p->selected_requests - 1))
         return false;
     double response = shorter(p->least_ttfb_ms, p->least_ttfb_before_ms);

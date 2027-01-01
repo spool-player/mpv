@@ -174,6 +174,8 @@ if features['libcurl']
     test('curl-budget', curl_budget)
     curl_controller = executable('curl-controller', files('curl_controller.c', '../stream/curl_controller.c'), include_directories: incdir, dependencies: libm)
     test('curl-controller', curl_controller)
+    curl_home = executable('curl-home', files('curl_home.c'), include_directories: incdir)
+    test('curl-home', curl_home)
     curl_policy = executable('curl-policy', files('curl_policy.c', '../stream/curl_policy.c'), include_directories: incdir, dependencies: libm)
     test('curl-policy', curl_policy)
     avio_crypto_objects = libmpv.extract_objects('demux/avio_crypto.c')

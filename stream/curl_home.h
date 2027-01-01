@@ -28,10 +28,15 @@ static inline bool mp_curl_home_address(bool ipv6, const unsigned char *a)
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff,
         };
         static const unsigned char nat64[12] = {0, 0x64, 0xff, 0x9b};
+        static const unsigned char local_nat64[6] = {0, 0x64, 0xff, 0x9b, 0, 1};
+        static const unsigned char translated[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff,
+        };
         static const unsigned char compatible[12] = {0};
         if (a[0] == 0x20 && a[1] == 0x02) // 6to4
             a += 2;
         else if (!memcmp(a, mapped, 12) || !memcmp(a, nat64, 12) ||
+                 !memcmp(a, local_nat64, 6) || !memcmp(a, translated, 12) ||
                  !memcmp(a, compatible, 12))
             a += 12;
         else

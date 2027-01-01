@@ -6784,6 +6784,9 @@ static void refresh_link(struct priv *p)
 {
     if (p->stream_error || atomic_load(&p->aborted))
         return;
+    // Ranges refused just before the opening request met the same old link.
+    if (p->retry.refusal_ns && !p->requests_before_refusal)
+        p->requests_before_refusal = MPMAX(p->recover_requests, p->selected_requests);
     bool queued = p->queue_open;
     stop_stream(p, false);
     mp_mutex_lock(&p->mtx);
@@ -6820,6 +6823,9 @@ static void refresh_link(struct priv *p)
 static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range, CURLcode code)
 {
     struct priv *p = ref->p;
+    // The new link replaces this transfer too. Its failure says nothing.
+    if (p->deferred == refresh_link)
+        return true;
     CURL *curl = ref->handle;
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);

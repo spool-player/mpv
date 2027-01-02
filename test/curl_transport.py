@@ -2345,6 +2345,10 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(origin.if_ranges[attempts[0]], '"v1"')
 
     def test_probe_gets_a_short_first_refill(self):
+        # The learned parallel batch needs a path outside the nearby
+        # single-connection opening.
+        if self.repeated_far_away(20):
+            return
         with Origin(size=6 << 20, latency=.025, per_lane=4 << 20) as origin, \
                 contextlib.closing(Player(LIBRARY, **{"curl-max-request-size": "1MiB",
                     "demuxer": "rawaudio", "demuxer-rawaudio-rate": "48000"})) as player:

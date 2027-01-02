@@ -422,6 +422,7 @@ struct curl_handle_ref {
     bool fresh_connection;
     int64_t last_progress_ns;
     int64_t doubt_ns; // the loop was away, no sign of life has come since
+    int64_t connecting_ns; // since the loop first saw it without an address
     bool asked_anew;  // because of that, and never twice without a byte
     uint64_t pause_serial;
     uint64_t generation;
@@ -1865,7 +1866,7 @@ static CURLMcode start_transfer(struct curl_handle_ref *ref)
     curl_multi_setopt(p->pool, CURLMOPT_MAXCONNECTS, connections);
     curl_easy_setopt(ref->handle, CURLOPT_FRESH_CONNECT, (long)ref->fresh_connection);
     ref->fresh_connection = false;
-    ref->doubt_ns = 0;
+    ref->doubt_ns = ref->connecting_ns = 0;
     ref->asked_anew = false;
     CURLMcode result = curl_multi_add_handle(p->pool, ref->handle);
     if (result != CURLM_OK)
@@ -6624,7 +6625,6 @@ static bool connect_overdue(struct curl_handle_ref *ref, int64_t now)
     struct priv *p = ref->p;
     double rtt_ms = shortest_rtt_ms(p);
     if (!ref->pool || ref->first_byte_ns || !(rtt_ms > 0 && rtt_ms <= 100) ||
-        now - ref->started_ns < MP_TIME_MS_TO_NS(MPMAX(100, 4 * rtt_ms)) ||
         p->requests_before_refusal || p->lane_limit < p->opts->parallel_requests)
         return false;
     // No address yet: the name is looked up, or the request waits for room.
@@ -6632,7 +6632,15 @@ static bool connect_overdue(struct curl_handle_ref *ref, int64_t now)
     curl_off_t resolved = 0;
     curl_easy_getinfo(ref->handle, CURLINFO_LOCAL_IP, &local);
     curl_easy_getinfo(ref->handle, CURLINFO_NAMELOOKUP_TIME_T, &resolved);
-    return resolved > 0 && !(local && local[0]);
+    if (!resolved || (local && local[0]))
+        return false;
+    // A slow machine can be long in starting it. Count from the first look.
+    int64_t wait = MP_TIME_MS_TO_NS(MPMAX(100, 4 * rtt_ms));
+    if (!ref->connecting_ns) {
+        ref->connecting_ns = now;
+        p->next_service_ns = MPMIN(p->next_service_ns, now + wait);
+    }
+    return now - ref->connecting_ns >= wait;
 }
 
 static void rescue_primary(struct priv *p, int64_t now)

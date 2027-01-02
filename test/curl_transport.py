@@ -2563,6 +2563,26 @@ class CurlTransport(unittest.TestCase):
                 tracks = player.get("track-list")
                 self.assertEqual([t["image"] for t in tracks if t["type"] == "video"], [True])
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_a_nearby_film_does_not_seek_to_cues_while_opening(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = pathlib.Path(directory) / "film.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i",
+                            "testsrc2=size=1280x720:rate=6:duration=2,noise=alls=60:allf=t",
+                            "-c:v", "libx264", "-preset", "ultrafast", "-qp", "8", "-g", "2",
+                            "-threads", "1", str(film)], check=True, timeout=30)
+            content = film.read_bytes()
+        cues = content.rfind(bytes.fromhex("1c53bb6b"))
+        self.assertGreater(cues, len(content) - (64 << 10))
+        options = {"vid": "1", "vo": "null", "demuxer": "mkv", "curl-http-mode": "http1",
+                   "curl-buffer-size": "4MiB", "curl-parallel-requests": "8"}
+        with Origin(size=4, latency=.002, per_lane=8 << 20, etag='"film"', nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = content
+            player.configure(1, max_requests=8, http_mode=2, direct_file=True)
+            player.play(origin.url, timeout=20)
+            self.assertNotIn(cues, [start for start, end in origin.requests])
+
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc") and shutil.which("ffmpeg"),
                          "needs ffmpeg and a network of its own")
     def test_a_distant_index_can_replace_a_picture_except_for_x264_444(self):

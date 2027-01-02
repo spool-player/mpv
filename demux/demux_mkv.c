@@ -2619,7 +2619,7 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
             continue;
         }
         only_cue = only_cue < 0 && elem->id == MATROSKA_ID_CUES;
-        if (only_cue && end - elem->pos <= 64 * 1024)
+        if (only_cue && s->distant && end - elem->pos <= 64 * 1024)
             small_cue = elem;
     }
 

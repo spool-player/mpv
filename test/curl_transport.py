@@ -2478,6 +2478,69 @@ class CurlTransport(unittest.TestCase):
             finally:
                 release.set()
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_a_single_picture_with_sound_is_still_an_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = pathlib.Path(directory) / "still.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi",
+                            "-i", "color=size=320x180:rate=1:duration=1", "-f", "lavfi",
+                            "-i", "anullsrc=r=48000:cl=stereo:d=6", "-c:a", "aac",
+                            "-c:v", "libx264", "-threads", "1", str(film)], check=True, timeout=30)
+            with contextlib.closing(Player(LIBRARY, vid="1", vo="null", pause="yes", demuxer="mkv")) as player:
+                player.command("loadfile", str(film))
+                self.wait(lambda: player.get("track-list"), 10)
+                tracks = player.get("track-list")
+                self.assertEqual([t["image"] for t in tracks if t["type"] == "video"], [True])
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc") and shutil.which("ffmpeg"),
+                         "needs ffmpeg and a network of its own")
+    def test_a_distant_index_can_replace_a_picture_except_for_x264_444(self):
+        if self.repeated_far_away(300):
+            return
+        for fmt in ["yuv420p", "yuv444p"]:
+            with self.subTest(fmt=fmt), tempfile.TemporaryDirectory() as directory:
+                film = pathlib.Path(directory) / "film.mkv"
+                subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i",
+                                "testsrc2=size=1280x720:rate=6:duration=2,noise=alls=60:allf=t",
+                                "-pix_fmt", fmt, "-c:v", "libx264", "-preset", "ultrafast", "-qp", "8",
+                                "-g", "2", "-threads", "1", str(film)], check=True, timeout=30)
+                content = film.read_bytes()
+                if fmt == "yuv444p":
+                    # The decoder needs the build number in the first packet for old x264.
+                    content, count = re.subn(rb"x264 - core \d{3}", b"x264 - core 148", content, count=1)
+                    self.assertEqual(count, 1)
+                options = {"vid": "1", "vo": "null", "demuxer": "mkv", "pause": "yes",
+                           "curl-http-mode": "http1", "curl-parallel-requests": "16",
+                           "curl-buffer-size": "4MiB", "curl-max-request-size": "4MiB"}
+                with Origin(size=4, latency=.005, etag='"film"', nagle=False) as origin, \
+                        contextlib.closing(Player(LIBRARY, **options)) as player:
+                    origin.payload = content
+                    release = threading.Event()
+
+                    def hold(start):
+                        if 0 < start < len(content) // 2 and fmt == "yuv420p":
+                            release.wait(20)
+
+                    origin.before_body = hold
+                    player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+                    player.command("loadfile", origin.url)
+                    try:
+                        end = time.monotonic() + 12
+                        while time.monotonic() < end:
+                            event = player.lib.mpv_wait_event(player.handle, .05).contents
+                            self.assertNotEqual(event.id, 7)
+                            if event.id == 8:  # MPV_EVENT_FILE_LOADED
+                                break
+                        else:
+                            self.fail("opening waited for the rest of the first picture")
+                        if fmt == "yuv444p":
+                            metrics = player.get("curl-transport-metrics")
+                            self.assertGreater(metrics["consumer-delivered-bytes"], 256 << 10)
+                        tracks = player.get("track-list")
+                        self.assertEqual([t["image"] for t in tracks if t["type"] == "video"], [False])
+                    finally:
+                        release.set()
+
     def test_sound_alone_still_needs_the_whole_film_file(self):
         if not shutil.which("ffmpeg"):
             self.skipTest("ffmpeg is required for the film")

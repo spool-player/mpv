@@ -169,12 +169,17 @@ struct mp_curl_range_plan mp_curl_playback_range(double demand, double rtt, int 
 struct mp_curl_flight {
     int64_t start_ns, last_ns;
     uint64_t current, previous, older;
+    uint64_t rounds[10]; // the last complete ones
+    unsigned round;
 };
 void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint64_t bytes);
 uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64_t rtt);
 bool mp_curl_near_race(double quiet, double wait, double buffer);
+// What the connection can carry. Small pieces do not fill its window in every
+// round trip, so the best one of the last ten says more than the latest.
+uint64_t mp_curl_flight_best(const struct mp_curl_flight *f, int64_t now, int64_t rtt);
 bool mp_curl_second_way(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
-                        uint64_t remaining, uint64_t idle);
+                        uint64_t remaining, const struct mp_curl_flight *idle);
 bool mp_curl_drain_loser(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
                          uint64_t remaining);
 uint64_t mp_curl_window_piece(uint64_t limit, uint64_t flight, double rounds);
@@ -184,7 +189,8 @@ int mp_curl_restart_guard_ms(int64_t rtt_us, int64_t before, int64_t after);
 uint64_t mp_curl_restart_bytes(double rate, double wait, double fps,
                                uint64_t decoder, uint64_t room);
 uint64_t mp_curl_restart_piece(uint64_t limit, uint64_t left, uint64_t flight, uint64_t sum, int lanes);
-bool mp_curl_drain_tail(const struct mp_curl_flight *flight, int64_t now, int64_t rtt, uint64_t remaining);
+bool mp_curl_drain_tail(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
+                        uint64_t remaining, int64_t asked_ns);
 // The player needs this prefix for the next picture. Start it in offset
 // order as soon as the seek probe validates the new position.
 uint64_t mp_curl_seek_batch(uint64_t size, uint64_t scheduled, int lanes, uint64_t target);

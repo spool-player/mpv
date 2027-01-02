@@ -583,22 +583,26 @@ static void a_faster_idle_connection_alone_does_not_justify_a_race(void)
 static void a_race_goes_to_a_connection_that_has_shown_more(void)
 {
     const int64_t rtt = 2 * SECOND / 5;
-    struct mp_curl_flight grows = {0}, stays = {0};
+    struct mp_curl_flight grows = {0}, stays = {0}, wide = {0}, thin = {0};
     for (int n = 0; n < 4; n++) {
         mp_curl_flight_add(&grows, SECOND + n * rtt, rtt, 14600 << n);
         mp_curl_flight_add(&stays, SECOND + n * rtt, rtt, 60000);
+        mp_curl_flight_add(&wide, SECOND + n * rtt, rtt, MIB);
+        mp_curl_flight_add(&thin, SECOND + n * rtt, rtt, 30000);
     }
     int64_t now = SECOND + 3 * rtt + rtt / 2;
     // None is free, or only one as small as this. Wait for the next.
-    assert(!mp_curl_second_way(&stays, now, rtt, 60000, 0));
-    assert(!mp_curl_second_way(&stays, now, rtt, 3 * 60000, 14600));
+    assert(!mp_curl_second_way(&stays, now, rtt, 60000, NULL));
+    assert(!mp_curl_second_way(&stays, now, rtt, 3 * 60000, &stays));
+    // Half as wide and no longer growing: it would take twice as long.
+    assert(!mp_curl_second_way(&stays, now, rtt, 3 * MIB, &thin));
     // It has lost a packet. A wide one brings the rest in two round trips.
-    assert(mp_curl_second_way(&stays, now, rtt, 2 * MIB, MIB));
-    assert(!mp_curl_second_way(&stays, now, rtt, 60000, MIB));
+    assert(mp_curl_second_way(&stays, now, rtt, 2 * MIB, &wide));
+    assert(!mp_curl_second_way(&stays, now, rtt, 60000, &wide));
     // This one still doubles and is as soon as another.
-    assert(!mp_curl_second_way(&grows, now, rtt, 256 * 1024, 256 * 1024));
+    assert(!mp_curl_second_way(&grows, now, rtt, 256 * 1024, &wide));
     // Nothing for two round trips is no growth.
-    assert(mp_curl_second_way(&grows, now + 2 * rtt, rtt, MIB, MIB));
+    assert(mp_curl_second_way(&grows, now + 2 * rtt, rtt, MIB, &wide));
     // A loser that grows is worth its rest. One that stands still is not.
     assert(mp_curl_drain_loser(&grows, now, rtt, 2 * MIB));
     assert(mp_curl_drain_loser(&stays, now, rtt, 4 * 60000));
@@ -610,7 +614,8 @@ static void a_piece_fits_the_window_of_its_connection(void)
 {
     assert(mp_curl_window_piece(2 * MIB, 0, 9) == MIB / 4);
     assert(mp_curl_window_piece(2 * MIB, 14600, 9) == MIB / 4);
-    assert(mp_curl_window_piece(2 * MIB, 128 * 1024, 9) == 896 * 1024);
+    // Four windows at most: a jump has to wait for what is left of it.
+    assert(mp_curl_window_piece(2 * MIB, 128 * 1024, 9) == 512 * 1024);
     assert(mp_curl_window_piece(2 * MIB, 512 * 1024, 9) == 2 * MIB);
     assert(mp_curl_window_piece(2 * MIB, 2 * MIB, 9) == 4 * MIB);
     assert(mp_curl_window_piece(64 * 1024, 14600, 9) == 64 * 1024);
@@ -735,9 +740,11 @@ static void only_recent_delivery_earns_a_larger_piece(void)
     uint64_t busy = mp_curl_flight_bytes(&flight, SECOND + rtt, rtt);
     uint64_t idle = mp_curl_flight_bytes(NULL, SECOND, rtt);
     assert(busy == 256 * 1024 && idle == 14600);
-    assert(mp_curl_drain_tail(&flight, SECOND + 2 * rtt, rtt, busy * 3));
-    assert(!mp_curl_drain_tail(&flight, SECOND + 2 * rtt, rtt, busy * 3 + 1));
-    assert(!mp_curl_drain_tail(&flight, SECOND + 4 * rtt, rtt, 1024));
+    assert(mp_curl_drain_tail(&flight, SECOND + 2 * rtt, rtt, busy * 4, SECOND));
+    assert(!mp_curl_drain_tail(&flight, SECOND + 2 * rtt, rtt, busy * 4 + 1, SECOND));
+    assert(!mp_curl_drain_tail(&flight, SECOND + 4 * rtt, rtt, 1024, SECOND));
+    // It has rested, and a round trip ago it was asked again.
+    assert(mp_curl_drain_tail(&flight, SECOND + 4 * rtt, rtt, 1024, SECOND + 3 * rtt));
     assert(mp_curl_restart_piece(2 * MIB, MIB, busy, busy + 15 * idle, 16) == 64 * 1024);
     assert(mp_curl_flight_bytes(&flight, SECOND + 2 * rtt, rtt) == busy);
     assert(mp_curl_flight_bytes(&flight, SECOND + 4 * rtt, rtt) == busy / 2);

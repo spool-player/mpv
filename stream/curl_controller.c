@@ -154,6 +154,7 @@ void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint
         *f = (struct mp_curl_flight){.start_ns = now};
     } else if (now - f->start_ns >= rtt) {
         bool next = now - f->start_ns < 2 * rtt;
+        f->rounds[f->round++ % 10] = f->current;
         f->older = next ? f->previous : 0;
         f->previous = next ? f->current : 0;
         f->current = 0;
@@ -163,11 +164,8 @@ void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint
     f->last_ns = now;
 }
 
-uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64_t rtt)
+static uint64_t after_idle(const struct mp_curl_flight *f, uint64_t bytes, int64_t now, int64_t rtt)
 {
-    if (!f || !f->last_ns)
-        return 14600;
-    uint64_t bytes = f->current > f->previous ? f->current : f->previous;
     // The sender's congestion window is unknown. Estimate a halving
     // for each idle retransmission timeout, down to the initial flight.
     int64_t timeout = rtt > SECOND / 10 ? 2 * rtt : SECOND / 5;
@@ -175,6 +173,23 @@ uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64
     while (periods-- > 0 && bytes > 14600)
         bytes /= 2;
     return bytes > 14600 ? bytes : 14600;
+}
+
+uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64_t rtt)
+{
+    if (!f || !f->last_ns)
+        return 14600;
+    return after_idle(f, f->current > f->previous ? f->current : f->previous, now, rtt);
+}
+
+uint64_t mp_curl_flight_best(const struct mp_curl_flight *f, int64_t now, int64_t rtt)
+{
+    if (!f || !f->last_ns)
+        return 14600;
+    uint64_t bytes = f->current;
+    for (int n = 0; n < 10; n++)
+        bytes = f->rounds[n] > bytes ? f->rounds[n] : bytes;
+    return after_idle(f, bytes, now, rtt);
 }
 
 int mp_curl_restart_guard_ms(int64_t rtt_us, int64_t before, int64_t after)
@@ -223,13 +238,13 @@ bool mp_curl_near_race(double quiet, double wait, double buffer)
     return quiet >= wait && quiet >= buffer;
 }
 
-// Whether a part still missing comes earlier over an idle connection, whose
-// last flight is given. That one has to answer a request first.
+// Whether a part still missing comes earlier over an idle connection. That
+// one has to answer a request first, and may be the narrower of the two.
 bool mp_curl_second_way(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
-                        uint64_t remaining, uint64_t idle)
+                        uint64_t remaining, const struct mp_curl_flight *idle)
 {
     return idle && rounds_left(flight, now, rtt, remaining) >
-        1.5 + log2(1 + (double)remaining / idle);
+        1.5 + rounds_left(idle, now, rtt, remaining);
 }
 
 // Another connection has brought the piece. A new one in place of this one
@@ -242,10 +257,10 @@ bool mp_curl_drain_loser(const struct mp_curl_flight *flight, int64_t now, int64
 
 // As much as a connection brings before the film is there, in so many round
 // trips. One that still grows brings seven flights in three of them, one that
-// has stopped needs all seven. A new one always gets a little.
+// has stopped needs all four. A new one always gets a little.
 uint64_t mp_curl_window_piece(uint64_t limit, uint64_t flight, double rounds)
 {
-    uint64_t bytes = fmin(fmax(rounds, 2), 7) * flight;
+    uint64_t bytes = fmin(fmax(rounds, 2), 4) * flight;
     bytes = (bytes + 65535) / 65536 * 65536;
     if (bytes < 256 << 10)
         bytes = 256 << 10;
@@ -277,13 +292,16 @@ uint64_t mp_curl_refill_piece(double rate, double rtt, int lanes, uint64_t limit
     return piece < limit ? (uint64_t)piece : limit;
 }
 
-bool mp_curl_drain_tail(const struct mp_curl_flight *flight, int64_t now, int64_t rtt, uint64_t remaining)
+bool mp_curl_drain_tail(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
+                        uint64_t remaining, int64_t asked_ns)
 {
     // An idle sender may already be back in slow start. Save a busy
-    // connection if its old answer can finish in three recent flights.
+    // connection if its old answer can finish in four of its flights.
     // A new one needs as many round trips for its first, smallest one.
-    return flight && rtt > 0 && !cold(flight, now, rtt) &&
-           remaining <= mp_curl_flight_bytes(flight, now, rtt) * 3;
+    // One that has rested owes nothing before the answer to its last request.
+    return flight && rtt > 0 && flight->last_ns &&
+           (!cold(flight, now, rtt) || now - asked_ns <= 2 * rtt) &&
+           remaining <= mp_curl_flight_best(flight, now, rtt) * 4;
 }
 
 uint64_t mp_curl_restart_piece(uint64_t limit, uint64_t left, uint64_t flight, uint64_t sum, int lanes)

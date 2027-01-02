@@ -3087,7 +3087,9 @@ class CurlTransport(unittest.TestCase):
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.05)
             player.command("playlist-next")
-            while player.get("playlist-pos") != 1 or not player.get("seekable"):
+            # "playlist-pos" says 1 while the first film is still there, and
+            # "seeking" has no value before the film takes a jump.
+            while player.get("playlist-playing-pos") != 1 or player.get("seeking") is None:
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.005)
             player.command("seek", 200, "absolute+exact")

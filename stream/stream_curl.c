@@ -673,6 +673,7 @@ struct priv {
     double connect_rtt_ms;
     bool preconnect_inherited;
     bool opening_planned;
+    bool opening_without_rate;
     int64_t primary_response_ns;
     int phase_completed;
     uint64_t served_ranges;
@@ -7635,7 +7636,14 @@ static void fill_dynamic(struct priv *p)
     int scheduled = probe;
     // The few requests of a quick series of skips are for the last of them.
     // They must not wait until the replies to those before it are drained.
-    scheduled += (scrubbing ? 0 : warm_requests(p)) + tail_running(p);
+    scheduled += scrubbing ? 0 : warm_requests(p);
+    // The first step is the header and one more piece. Send that piece
+    // even if the HEADs are still pending, and keep room for the index
+    // even if they all completed before the header.
+    if (p->opening_without_rate && p->primary_ref.pool && !p->served_ranges &&
+        p->ctx->media_bitrate <= 0 && lanes == 2 && !full)
+        scheduled = 1;
+    scheduled += tail_running(p);
     for (int n = 0; n < p->num_requests; n++) {
         struct dynamic_request *request = &p->requests[n];
         if (request->ref.pool && request->ref.generation != p->generation)
@@ -7990,7 +7998,11 @@ static void warm_opening(struct priv *p)
     if (rtt <= 0)
         return;
     p->opening_planned = true;
-    if (rtt < 100 || demand / 8 * rtt / 1000 < (1 << 20))
+    // Without a rate the first answer still needs the next piece and the
+    // file index. Prepare only the initial step of the ordinary ladder.
+    p->opening_without_rate = demand <= 0 && control->direct_file && rtt >= 250 &&
+                              !p->opts->fixed_requests;
+    if (!p->opening_without_rate && (rtt < 100 || demand / 8 * rtt / 1000 < (1 << 20)))
         return;
     struct mp_curl_startup_input input = {
         .max_requests = p->lane_limit,

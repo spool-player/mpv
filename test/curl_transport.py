@@ -2511,13 +2511,13 @@ class CurlTransport(unittest.TestCase):
         if not shutil.which("ffmpeg"):
             self.skipTest("ffmpeg is required for the film")
         # Make the first picture larger than the opening range. The header
-        # has all the information needed to size the batch without playback.
+        # can size the batch before either the index or the picture arrives.
         with tempfile.TemporaryDirectory() as directory:
             film = pathlib.Path(directory) / "film.mkv"
             subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i",
                             "testsrc2=size=1280x720:rate=6:duration=2,noise=alls=60:allf=t",
                             "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-threads", "1",
-                            "-cues_to_front", "1", str(film)], check=True, timeout=30)
+                            str(film)], check=True, timeout=30)
             content = film.read_bytes()
         options = {"vid": "1", "vo": "null", "demuxer": "mkv",
                    "demuxer-max-bytes": "32MiB", "curl-http-mode": "http1",
@@ -2528,7 +2528,7 @@ class CurlTransport(unittest.TestCase):
             release = threading.Event()
 
             def hold(start):
-                if 0 < start < len(content) // 2:
+                if start > 0:
                     release.wait(20)
 
             origin.before_body = hold
@@ -6104,6 +6104,20 @@ class CurlTransport(unittest.TestCase):
                 player.play(origin.url, timeout=40, until=lambda m: len(origin.peers) >= 9)
                 self.assertGreaterEqual(len(origin.heads), 7)
                 self.assertGreaterEqual(len(set(origin.peers[1:9]) & set(origin.heads)), 7)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc") and shutil.which("openssl"),
+                         "needs TLS and a network of its own")
+    def test_an_unknown_distant_file_warms_only_the_first_step(self):
+        if self.repeated_far_away(300):
+            return
+        with self.distant_tls_film(24 << 20) as (origin, options), \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.head_status = 403
+            player.configure(1, max_requests=8, direct_file=True)
+            player.play(origin.url, timeout=30, until=lambda m: len(origin.peers) >= 4)
+            self.assertTrue(set(origin.heads) & set(origin.peers[1:4]))
+            # One more film request, the index and a spare for the change of protocol.
+            self.assertLessEqual(len(origin.heads), 3)
 
     @contextlib.contextmanager
     def distant_tls_film(self, size, **options):

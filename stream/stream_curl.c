@@ -709,6 +709,7 @@ struct priv {
     size_t opening_size, opening_pos;
     size_t tail_pos;
     bool reading_tail;
+    bool tail_failed; // once is enough, the server may always refuse it
 
     // Shared state, protected by mtx.
     mp_mutex mtx;
@@ -9131,7 +9132,7 @@ static bool seek_beside(struct priv *p, int64_t pos)
         p->tail_pos = pos - p->beside->start;
         return true;
     }
-    if (!p->s->distant)
+    if (!p->s->distant || p->tail_failed)
         return false;
     struct seek_request seek = {p, pos};
     mp_dispatch_run(p->ctx->dispatch, start_tail, &seek);
@@ -9155,9 +9156,11 @@ static int read_tail(struct priv *p, void *buffer, int max_len)
     mp_mutex_unlock(&p->mtx);
     memcpy(buffer, tail->data + p->tail_pos, copy);
     p->tail_pos += copy;
-    if (!failed)
+    if (!failed || atomic_load(&p->aborted))
         return copy;
     // Ask for the rest as for any other place in the film.
+    p->tail_failed = true;
+    p->reading_tail = false;
     uint64_t pos = tail->start + p->tail_pos;
     TA_FREEP(&p->opening);
     p->opening_size = p->opening_pos = 0;

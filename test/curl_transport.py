@@ -2440,13 +2440,13 @@ class CurlTransport(unittest.TestCase):
         if not shutil.which("ffmpeg"):
             self.skipTest("ffmpeg is required for the film")
         # Make the first picture larger than the opening range. The header
-        # has all the information needed to size the batch without playback.
+        # can size the batch before either the index or the picture arrives.
         with tempfile.TemporaryDirectory() as directory:
             film = pathlib.Path(directory) / "film.mkv"
             subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i",
                             "testsrc2=size=1280x720:rate=6:duration=2,noise=alls=60:allf=t",
                             "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-threads", "1",
-                            "-cues_to_front", "1", str(film)], check=True, timeout=30)
+                            str(film)], check=True, timeout=30)
             content = film.read_bytes()
         options = {"vid": "1", "vo": "null", "demuxer": "mkv",
                    "demuxer-max-bytes": "32MiB", "curl-http-mode": "http1",
@@ -2457,7 +2457,7 @@ class CurlTransport(unittest.TestCase):
             release = threading.Event()
 
             def hold(start):
-                if 0 < start < len(content) // 2:
+                if start > 0:
                     release.wait(20)
 
             origin.before_body = hold
@@ -2477,6 +2477,69 @@ class CurlTransport(unittest.TestCase):
                 self.assertFalse(player.get("video-frame-info"))
             finally:
                 release.set()
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_a_single_picture_with_sound_is_still_an_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            film = pathlib.Path(directory) / "still.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi",
+                            "-i", "color=size=320x180:rate=1:duration=1", "-f", "lavfi",
+                            "-i", "anullsrc=r=48000:cl=stereo:d=6", "-c:a", "aac",
+                            "-c:v", "libx264", "-threads", "1", str(film)], check=True, timeout=30)
+            with contextlib.closing(Player(LIBRARY, vid="1", vo="null", pause="yes", demuxer="mkv")) as player:
+                player.command("loadfile", str(film))
+                self.wait(lambda: player.get("track-list"), 10)
+                tracks = player.get("track-list")
+                self.assertEqual([t["image"] for t in tracks if t["type"] == "video"], [True])
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc") and shutil.which("ffmpeg"),
+                         "needs ffmpeg and a network of its own")
+    def test_a_distant_index_can_replace_a_picture_except_for_x264_444(self):
+        if self.repeated_far_away(300):
+            return
+        for fmt in ["yuv420p", "yuv444p"]:
+            with self.subTest(fmt=fmt), tempfile.TemporaryDirectory() as directory:
+                film = pathlib.Path(directory) / "film.mkv"
+                subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i",
+                                "testsrc2=size=1280x720:rate=6:duration=2,noise=alls=60:allf=t",
+                                "-pix_fmt", fmt, "-c:v", "libx264", "-preset", "ultrafast", "-qp", "8",
+                                "-g", "2", "-threads", "1", str(film)], check=True, timeout=30)
+                content = film.read_bytes()
+                if fmt == "yuv444p":
+                    # The decoder needs the build number in the first packet for old x264.
+                    content, count = re.subn(rb"x264 - core \d{3}", b"x264 - core 148", content, count=1)
+                    self.assertEqual(count, 1)
+                options = {"vid": "1", "vo": "null", "demuxer": "mkv", "pause": "yes",
+                           "curl-http-mode": "http1", "curl-parallel-requests": "16",
+                           "curl-buffer-size": "4MiB", "curl-max-request-size": "4MiB"}
+                with Origin(size=4, latency=.005, etag='"film"', nagle=False) as origin, \
+                        contextlib.closing(Player(LIBRARY, **options)) as player:
+                    origin.payload = content
+                    release = threading.Event()
+
+                    def hold(start):
+                        if 0 < start < len(content) // 2 and fmt == "yuv420p":
+                            release.wait(20)
+
+                    origin.before_body = hold
+                    player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
+                    player.command("loadfile", origin.url)
+                    try:
+                        end = time.monotonic() + 12
+                        while time.monotonic() < end:
+                            event = player.lib.mpv_wait_event(player.handle, .05).contents
+                            self.assertNotEqual(event.id, 7)
+                            if event.id == 8:  # MPV_EVENT_FILE_LOADED
+                                break
+                        else:
+                            self.fail("opening waited for the rest of the first picture")
+                        if fmt == "yuv444p":
+                            metrics = player.get("curl-transport-metrics")
+                            self.assertGreater(metrics["consumer-delivered-bytes"], 256 << 10)
+                        tracks = player.get("track-list")
+                        self.assertEqual([t["image"] for t in tracks if t["type"] == "video"], [False])
+                    finally:
+                        release.set()
 
     def test_sound_alone_still_needs_the_whole_film_file(self):
         if not shutil.which("ffmpeg"):
@@ -5968,6 +6031,20 @@ class CurlTransport(unittest.TestCase):
                 player.play(origin.url, timeout=40, until=lambda m: len(origin.peers) >= 9)
                 self.assertGreaterEqual(len(origin.heads), 7)
                 self.assertGreaterEqual(len(set(origin.peers[1:9]) & set(origin.heads)), 7)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc") and shutil.which("openssl"),
+                         "needs TLS and a network of its own")
+    def test_an_unknown_distant_file_warms_only_the_first_step(self):
+        if self.repeated_far_away(300):
+            return
+        with self.distant_tls_film(24 << 20) as (origin, options), \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.head_status = 403
+            player.configure(1, max_requests=8, direct_file=True)
+            player.play(origin.url, timeout=30, until=lambda m: len(origin.peers) >= 4)
+            self.assertTrue(set(origin.heads) & set(origin.peers[1:4]))
+            # One more film request, the index and a spare for the change of protocol.
+            self.assertLessEqual(len(origin.heads), 3)
 
     @contextlib.contextmanager
     def distant_tls_film(self, size, **options):

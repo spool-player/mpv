@@ -426,7 +426,8 @@ struct curl_handle_ref {
 };
 
 struct warm_request {
-    int64_t until_ns;
+    int64_t until_ns, latest_ns; // the second while bytes of the rest arrive
+    int64_t rtt_ns;
     struct curl_slist *headers;
     bool opening;
     size_t left; // of the old reply when it was given up
@@ -642,6 +643,7 @@ struct priv {
     double least_ttfb_ms, least_ttfb_before_ms; // on `path`, in 64 answers each
     double body_rate; // bytes/s after the first byte
     uint64_t range_grant;
+    int64_t jumped_ns; // of the last jump on such a path, or 0
     bool heavy_path; // distant, and the film needs much at once, with a loan or without
     bool nearby;
     int64_t retry_pair_ns;
@@ -2253,6 +2255,7 @@ static void seek_stream(void *arg)
     p->urgency = 1;
     p->generation++;
     int64_t now = mp_time_ns();
+    p->jumped_ns = ahead && p->heavy_path ? now : 0;
     p->hold_front = ahead && p->heavy_path && warm_requests(p);
     if (p->hold_front && p->content_size - p->request_start > 1 << 20 && !connection_idle(p, now)) {
         // Every open connection still has an old reply to finish.
@@ -6597,8 +6600,12 @@ static uint64_t next_flight(struct priv *p, int64_t now, int64_t rtt, int lanes,
     const struct curl_socket_info *free[MP_CURL_MAX_SOCKETS];
     int count = 0;
     int pending = 0;
-    for (struct curl_handle_ref *ref = p->ctx->handles; ref; ref = ref->next)
+    for (struct curl_handle_ref *ref = p->ctx->handles; ref; ref = ref->next) {
+        // One that is still connecting does not take an idle connection.
+        if (ref->pool == p->pool && !ref->connection_id)
+            identify_connection(ref);
         pending += ref->pool == p->pool && !ref->connection_id;
+    }
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *s = &p->ctx->sockets[n];
         if (s->fd == CURL_SOCKET_BAD || s->cut || !s->tcp || !s->connection_id ||
@@ -6615,13 +6622,13 @@ static uint64_t next_flight(struct priv *p, int64_t now, int64_t rtt, int lanes,
         free[at] = s;
     }
     uint64_t cold = mp_curl_flight_bytes(NULL, now, rtt);
-    uint64_t first = pending < count ? mp_curl_flight_bytes(&free[pending]->flight, now, rtt) : 0;
+    uint64_t first = pending < count ? mp_curl_flight_best(&free[pending]->flight, now, rtt) : 0;
     if (idle)
         *idle = first; // 0: the next request has to connect
     if (sum) {
         *sum = 0;
         for (int n = pending; n < pending + lanes; n++)
-            *sum += n < count ? mp_curl_flight_bytes(&free[n]->flight, now, rtt) : cold;
+            *sum += n < count ? mp_curl_flight_best(&free[n]->flight, now, rtt) : cold;
     }
     return first ? first : cold;
 }
@@ -6890,11 +6897,10 @@ static struct range_desc *held_range(struct priv *p, int64_t now, bool *holding)
     *holding = range;
     if (!range || !hold_ends(p, range->held_ns, now))
         return NULL;
-    // Twice its last flight. One that has stopped growing needs two round
-    // trips for that, and the picture waits for the last of these pieces.
+    // What it carries at once. The picture waits for the last of these pieces.
     uint64_t flight = next_flight(p, now, MP_TIME_MS_TO_NS(MPMAX(1, shortest_rtt_ms(p))), 1, NULL, NULL);
-    uint64_t bytes = (2 * flight + 65535) / 65536 * 65536;
-    split_range(p, range, MPCLAMP(bytes, 128 << 10, p->opts->max_request_size));
+    uint64_t bytes = (flight + 65535) / 65536 * 65536;
+    split_range(p, range, MPCLAMP(bytes, 64 << 10, p->opts->max_request_size));
     return range;
 }
 
@@ -6907,10 +6913,10 @@ static void hold_front(struct priv *p, int64_t now)
     uint64_t sum = 0;
     for (struct warm_request *w = p->ctx->warm; w; w = w->next) {
         if (w->ref.p == p && !w->opening && w->ref.pool == p->pool)
-            sum += mp_curl_flight_bytes(flight_of(p, &w->ref), now, rtt);
+            sum += mp_curl_flight_best(flight_of(p, &w->ref), now, rtt);
     }
     // One piece for each. What is left over would wait behind the next ones.
-    uint64_t end = MPMIN(p->restart_end, p->next_schedule + 2 * sum);
+    uint64_t end = MPMIN(p->restart_end, p->next_schedule + sum);
     struct range_desc *range = end > p->next_schedule
         ? queue_next_range(p, end - p->next_schedule) : NULL;
     if (range)
@@ -7252,11 +7258,24 @@ static void fill_dynamic(struct priv *p)
             // How long the film takes to get there, in round trips.
             double due = (p->next_schedule - p->ordered_pos) * 8.0 / MPMAX(1, p->ctx->media_bitrate) +
                          p->ctx->buffer_seconds;
-            // A new connection takes three round trips to its first bytes and
-            // brings few of them. The next one to get free is sooner.
-            if (!idle && !fresh && due < 5 * MP_TIME_NS_TO_S(rtt) &&
-                open_connections(p) >= p->selected_requests / 2)
-                break;
+            // After a jump some connections are missing. A new one takes three
+            // round trips to its first bytes and brings few of them. Give it
+            // film behind the front, and keep that for those that are open.
+            double reach = 3 * MP_TIME_NS_TO_S(rtt);
+            if (p->jumped_ns && now - p->jumped_ns < 3 * rtt && !idle && !fresh &&
+                due < reach && open_connections(p))
+            {
+                struct range_desc *front =
+                    queue_next_range(p, (reach - due) * p->ctx->media_bitrate / 8 + 1);
+                if (!front)
+                    break;
+                front->held_ns = now;
+                due = reach;
+            }
+            // Until the film moves again it is not read, and near a peak all
+            // of this has to be there first.
+            if (p->jumped_ns && opening)
+                due = MPMIN(due, 2 * MP_TIME_NS_TO_S(rtt));
             bytes = MPMIN(mp_curl_window_piece(bytes, fresh ? 0 : flight, due / MP_TIME_NS_TO_S(rtt)),
                           (uint64_t)p->opts->max_request_size);
         }
@@ -7325,7 +7344,9 @@ static size_t discard_warm_bytes(char *data, size_t size, size_t count, void *op
 static size_t drain_warm_bytes(char *data, size_t size, size_t count, void *opaque)
 {
     struct warm_request *warm = opaque;
-    record_flight(&warm->ref, mp_time_ns(), size * count);
+    int64_t now = mp_time_ns();
+    record_flight(&warm->ref, now, size * count);
+    warm->until_ns = MPCLAMP(now + warm->rtt_ns * 3 / 2, warm->until_ns, warm->latest_ns);
     warm->left -= MPMIN(warm->left, size * count);
     return size * count;
 }
@@ -7548,7 +7569,10 @@ static bool retain_warm_request(struct dynamic_request *request)
         }
         warm->headers = next;
     }
-    warm->until_ns = mp_time_ns() + MP_TIME_S_TO_NS((request->range ? 3 : 6) * rtt);
+    warm->rtt_ns = MP_TIME_S_TO_NS(rtt);
+    warm->until_ns = warm->latest_ns = mp_time_ns() + (request->range ? 3 : 6) * warm->rtt_ns;
+    if (p->heavy_path && request->range)
+        warm->latest_ns += 3 * warm->rtt_ns;
     warm->left = remaining;
     warm->ref = request->ref;
     warm->ref.kind = CURL_HANDLE_WARM;

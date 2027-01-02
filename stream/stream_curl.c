@@ -711,6 +711,7 @@ struct priv {
     size_t tail_pos;
     bool reading_tail;
     bool tail_failed; // once is enough, the server may always refuse it
+    bool leaving; // a jump waits for the end of the first reply, under mtx
 
     // Shared state, protected by mtx.
     mp_mutex mtx;
@@ -2353,6 +2354,7 @@ static void seek_stream(void *arg)
         atomic_store(&p->ctx->restart_guard_ms, 0);
     stop_stream(p, p->lane_limit > 1);
     mp_mutex_lock(&p->mtx);
+    p->leaving = false;
     p->seek_reader_start = p->delivered_bytes;
     p->head = p->tail = p->count = 0;
     p->paused = false;
@@ -7403,6 +7405,8 @@ static void hold_front(struct priv *p, int64_t now)
 
 static void fill_dynamic(struct priv *p)
 {
+    if (p->leaving)
+        return;
     // Several replies can end at once. Until all are handled curl has more
     // idle connections than is known here, and takes another than expected.
     if (p->ctx->in_completions && p->heavy_path) {
@@ -8788,6 +8792,13 @@ static void on_done(struct priv *p, CURLcode code)
             // still without an answer now may be waiting for its connection.
             if (p->dynamic_started && p->primary_done)
                 p->served_ranges++;
+            if (p->leaving && p->primary_done) {
+                mp_mutex_lock(&p->mtx);
+                p->leaving = false;
+                mp_cond_broadcast(&p->cond);
+                mp_mutex_unlock(&p->mtx);
+                return;
+            }
             if (!p->dynamic_started)
                 start_dynamic(p);
             if (p->dynamic_started) {
@@ -9168,6 +9179,34 @@ static bool seek_beside(struct priv *p, int64_t pos)
 
 static int curl_seek(struct stream *s, int64_t pos);
 
+// Whether a jump should let the reply end that uses the only connection.
+static void leave_reply(void *arg)
+{
+    struct priv *p = arg;
+    double rtt_ms = shortest_rtt_ms(p);
+    uint64_t left = p->primary_end - p->request_start - p->request_received;
+    bool alone = p->primary_ref.pool && p->response_ok;
+    for (struct curl_handle_ref *ref = p->ctx->handles; ref; ref = ref->next)
+        alone &= ref->p != p || ref == &p->primary_ref;
+    mp_mutex_lock(&p->mtx);
+    p->leaving = alone && p->main_playback && p->dynamic_supported && !p->paused && !p->stream_error &&
+        p->primary_ref.http_version == 11 && rtt_ms > 0 && rtt_ms <= 10 &&
+        left <= 256 << 10 && left <= p->buffer_size - p->count;
+    mp_mutex_unlock(&p->mtx);
+}
+
+// Nearby these bytes are here sooner than a new connection. Its first packet
+// could also get lost behind them, and that costs a second.
+static void finish_reply(struct priv *p)
+{
+    mp_dispatch_run(p->ctx->dispatch, leave_reply, p);
+    int64_t until = mp_time_ns() + MP_TIME_MS_TO_NS(50);
+    mp_mutex_lock(&p->mtx);
+    while (p->leaving && !atomic_load(&p->aborted) && mp_time_ns() < until)
+        mp_cond_timedwait_until(&p->cond, &p->mtx, until);
+    mp_mutex_unlock(&p->mtx);
+}
+
 static int read_tail(struct priv *p, void *buffer, int max_len)
 {
     struct tail_request *tail = p->beside;
@@ -9314,6 +9353,7 @@ static int curl_seek(struct stream *s, int64_t pos)
     s->read_error = 0;
     if (seek_beside(p, pos))
         return 1;
+    finish_reply(p);
     TA_FREEP(&p->opening);
     p->opening_size = p->opening_pos = 0;
     p->reading_tail = false;

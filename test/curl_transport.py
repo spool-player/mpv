@@ -2192,6 +2192,31 @@ class CurlTransport(unittest.TestCase):
             self.assertGreaterEqual(during[1], 4)
             self.assertLessEqual(during[2], 2)
 
+    def test_a_nearby_jump_waits_for_the_rest_of_the_first_reply(self):
+        # A start elsewhere leaves the beginning after its head, as does an
+        # index at the end. Closing the connection would cost a new one.
+        options = {"curl-http-mode": "http1", "curl-max-request-size": "1MiB", "curl-parallel-requests": "8",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000, "start": "60"}
+        with Origin(size=24 << 20, per_lane=16 << 20, latency=.001, etag='"v1"', nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            place = 60 * 48000 * 4
+            there = []
+
+            def note(handler, start, end):
+                if start >= place // 2:
+                    there.append(origin.connections)
+                return False
+
+            origin.range_response = note
+            player.configure(1, max_requests=8, http_mode=2, direct_file=True, delivery_bitrate=150e6)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 20
+            while not there:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            self.assertEqual(there[0], 1, origin.requests)
+
     def test_a_film_goes_on_without_its_index_request(self):
         # The one request beside the film fails. Its bytes are then asked for
         # like any other place, however often the server refuses the first way.

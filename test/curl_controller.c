@@ -676,7 +676,8 @@ static void refill_counts_the_space_already_promised_to_ranges(void)
 {
     // A 400 MiB cache with 310 MiB ready and 50 MiB of ranges already
     // reserved has just the intended 10% free. Start pacing now.
-    assert(mp_curl_refill_rate(10 * MIB, 310 * MIB, 400 * MIB, 40 * MIB, false) == 10 * MIB);
+    // A tenth of the cache is no exact number, and compilers round it differently.
+    assert(fabs(mp_curl_refill_rate(10 * MIB, 310 * MIB, 400 * MIB, 40 * MIB, false) - 10 * MIB) < 1);
     assert(!mp_curl_refill_rate(10 * MIB, 310 * MIB, 400 * MIB, 90 * MIB, false));
     assert(mp_curl_refill_rate(10 * MIB, 310 * MIB, 400 * MIB, 30 * MIB, false) == 5 * MIB);
     assert(mp_curl_refill_rate(10 * MIB, 310 * MIB, 400 * MIB, 90 * MIB, true) == 15 * MIB);

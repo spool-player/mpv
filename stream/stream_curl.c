@@ -9169,8 +9169,9 @@ static int read_tail(struct priv *p, void *buffer, int max_len)
 
 static void keep_opening(struct priv *p, const uint8_t *data, size_t bytes)
 {
-    if (p->read_pos - p->start_offset == p->opening_size && p->s->distant) {
-        if (p->opening_size + bytes <= 512 << 10) {
+    if (p->read_pos - p->start_offset == p->opening_size) {
+        // The distance can change. Without a gap or not at all.
+        if (p->s->distant && p->opening_size + bytes <= 512 << 10) {
             if (!p->opening)
                 p->opening = talloc_size(NULL, 512 << 10);
             memcpy(p->opening + p->opening_size, data, bytes);

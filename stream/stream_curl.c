@@ -212,6 +212,7 @@ struct curl_socket_info {
     bool tcp;
     CURL *opener; // the request that opened it, maybe gone by now
     int64_t opened_ns;
+    int64_t unconnected_ns; // when the loop first saw it so
     uint64_t charge;
     uint64_t inode;
     int64_t udp_drops;
@@ -667,6 +668,7 @@ struct priv {
     int64_t rejoined;           // the same, when the film went back to it alone
     bool unanswered;            // and the others had given no sign at all
     CURL *reconnected; // a second try for a lost connect, until it answers
+    int64_t connect_due_ns; // when to look at a connection under way, or 0
     bool check_due;             // see struct preconnect
     int64_t checked_ns;         // the last one
     int busy, busy_lanes;       // see busy_wait()
@@ -1203,6 +1205,7 @@ static void fail_tail(struct priv *p);
 static void warm_opening(struct priv *p);
 static bool opening_refused(struct priv *p, bool remember);
 static void rescue_primary(struct priv *p, int64_t now);
+static void look_at_connects(struct priv *p, int64_t now);
 static void rescue_stalled_range(struct priv *p, int64_t now);
 static uint64_t next_connection(struct priv *p);
 static uint64_t next_flight(struct priv *p, int64_t now, int64_t rtt, int lanes,
@@ -2899,6 +2902,9 @@ static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
             info->opened_ns = mp_time_ns();
         }
     }
+    double rtt_ms = shortest_rtt_ms(p);
+    if (rtt_ms > 0 && rtt_ms <= 100)
+        p->connect_due_ns = mp_time_ns() + MP_TIME_MS_TO_NS(1);
     return fd;
 #else
     return socket(address->family, address->socktype, address->protocol);
@@ -3470,8 +3476,12 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 warm_opening(p);
             if (p->beside && p->beside->waiting)
                 transfer_tail(p);
-            if (service_now >= p->next_service_ns) {
+            bool look = p->connect_due_ns && service_now >= p->connect_due_ns;
+            if (look || service_now >= p->next_service_ns) {
                 p->next_service_ns = service_now + RATE_BUCKET_NS;
+                p->connect_due_ns = 0;
+                if (look)
+                    look_at_connects(p, service_now);
                 bool doubt = ask_silent_anew(p, service_now);
                 if (!doubt)
                     rescue_primary(p, service_now);
@@ -3491,6 +3501,8 @@ static MP_THREAD_VOID curl_thread(void *arg)
                     fill_dynamic(p);
                 }
             }
+            if (p->connect_due_ns > service_now)
+                next_retry = MPMIN(next_retry, p->connect_due_ns);
             if (p->spread_next_ns > service_now) {
                 p->next_service_ns = MPMIN(p->next_service_ns, p->spread_next_ns);
                 next_retry = MPMIN(next_retry, p->spread_next_ns);
@@ -6610,10 +6622,40 @@ static bool silent_reuse(struct curl_handle_ref *ref, int64_t now)
     return !status && ready > 0;
 }
 
+#if HAVE_SOCKET_PROBES
+// Curl tells nothing of a connection until TLS is through as well, and the
+// server may take its time for that. So ask the system about the socket.
+static bool connected(const struct curl_socket_info *socket)
+{
+    struct sockaddr_storage peer;
+    socklen_t length = sizeof(peer);
+    return !getpeername(socket->fd, (struct sockaddr *)&peer, &length);
+}
+
+static int64_t connect_wait(struct priv *p)
+{
+    return MP_TIME_MS_TO_NS(MPMAX(100, 4 * shortest_rtt_ms(p)));
+}
+#endif
+
+// A slow machine can be long in sending the first packet after the socket is
+// open. Count from the first look after that, whoever needs the piece.
+static void look_at_connects(struct priv *p, int64_t now)
+{
+#if HAVE_SOCKET_PROBES
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        struct curl_socket_info *socket = &p->ctx->sockets[n];
+        if (socket->fd == CURL_SOCKET_BAD || !socket->opener || socket->unconnected_ns || connected(socket))
+            continue;
+        socket->unconnected_ns = now;
+        p->connect_due_ns = now + connect_wait(p);
+    }
+#endif
+}
+
 // TCP waits a whole second before it repeats the first packet of a
 // connection. On a short path ask elsewhere long before that, but not for a
-// third time. Curl tells nothing until TLS is through as well, and the server
-// may take its time for that. So ask the system about the socket.
+// third time.
 static bool connect_overdue(struct curl_handle_ref *ref, int64_t now)
 {
 #if HAVE_SOCKET_PROBES
@@ -6623,23 +6665,21 @@ static bool connect_overdue(struct curl_handle_ref *ref, int64_t now)
         p->reconnected || p->requests_before_refusal || p->lane_limit < p->opts->parallel_requests)
         return false;
     // None yet: the name is looked up, or the request waits for room.
-    int64_t opened = 0;
+    int64_t since = 0;
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
         const struct curl_socket_info *socket = &p->ctx->sockets[n];
         if (socket->fd == CURL_SOCKET_BAD || !socket->tcp || socket->opener != ref->handle ||
             socket->opened_ns < ref->started_ns)
             continue;
-        struct sockaddr_storage peer;
-        socklen_t length = sizeof(peer);
-        if (!getpeername(socket->fd, (struct sockaddr *)&peer, &length))
+        if (!socket->unconnected_ns || connected(socket))
             return false;
-        opened = MPMAX(opened, socket->opened_ns);
+        since = MPMAX(since, socket->unconnected_ns);
     }
-    if (!opened)
+    if (!since)
         return false;
-    int64_t due = opened + MP_TIME_MS_TO_NS(MPMAX(100, 4 * rtt_ms));
+    int64_t due = since + connect_wait(p);
     if (now < due)
-        p->next_service_ns = MPMIN(p->next_service_ns, due);
+        p->connect_due_ns = due;
     return now >= due;
 #else
     return false;

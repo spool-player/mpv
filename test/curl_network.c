@@ -99,19 +99,21 @@ void switch_after(int connections)
     atomic_store(&remaining, connections);
 }
 
-static atomic_int lost_after = -1, lost_port;
+static atomic_int lost_after = -1, lost_port, lose, lost;
 
-// The first packet of one connection gets lost: after this many others it
-// goes to a port that never answers.
-void lose_connect(int others, int port)
+// The first packets of some connections get lost: after this many others they
+// go to a port that never answers.
+void lose_connects(int others, int port, int count)
 {
     atomic_store(&lost_port, port);
+    atomic_store(&lose, count);
+    atomic_store(&lost, 0);
     atomic_store(&lost_after, others);
 }
 
-int connect_lost(void)
+int connects_lost(void)
 {
-    return atomic_load(&lost_after) == -2;
+    return atomic_load(&lost);
 }
 
 int connect(int fd, const struct sockaddr *dest, socklen_t len)
@@ -120,8 +122,10 @@ int connect(int fd, const struct sockaddr *dest, socklen_t len)
         dlsym(RTLD_NEXT, "connect");
     if (dest && dest->sa_family == AF_INET && on_curl_thread() && atomic_load(&lost_after) >= 0) {
         int others = atomic_load(&lost_after);
-        atomic_store(&lost_after, others ? others - 1 : -2);
-        if (!others) {
+        if (others)
+            atomic_store(&lost_after, others - 1);
+        if (!others && atomic_load(&lost) < atomic_load(&lose)) {
+            atomic_fetch_add(&lost, 1);
             struct sockaddr_in addr = *(const struct sockaddr_in *)dest;
             addr.sin_port = htons(atomic_load(&lost_port));
             return real_connect(fd, (struct sockaddr *)&addr, sizeof(addr));

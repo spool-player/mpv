@@ -5696,6 +5696,40 @@ class CurlTransport(unittest.TestCase):
                     process.kill()
                     process.wait()
 
+    def test_a_slow_tls_handshake_is_not_a_lost_connect(self):
+        # Curl says nothing of a connection until TLS is through as well. The
+        # early one tells how near the server is, and is no use to the film.
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            make_certificate(tls)
+            with Origin(size=1 << 20, tls=tls, handshake_delay=.5, head_delay=math.inf) as origin, \
+                    contextlib.closing(Player(LIBRARY, **{
+                        "tls-ca-file": tls / "cert.pem", "tls-verify": "yes",
+                        "curl-fixed-requests": 1, "curl-parallel-requests": 1})) as player:
+                player.command("curl-preconnect", origin.url)
+                result = player.play(origin.url)
+                self.assertEqual(result["metrics"]["retry-attempts"], 0)
+                self.assertLessEqual(origin.connections, 3)
+
+    def test_a_slow_machine_opens_tls_connections_once(self):
+        if self.run_with_network_hook():
+            return
+        ctypes.CDLL(None).hold_each_connect(1)
+        with tempfile.TemporaryDirectory() as directory:
+            tls = pathlib.Path(directory)
+            make_certificate(tls)
+            options = {"curl-fixed-requests": 6, "curl-parallel-requests": 8, "curl-http-mode": "http1",
+                       "curl-spare-connections": 0, "curl-max-request-size": "256KiB",
+                       "demuxer": "rawaudio", "demuxer-rawaudio-rate": 192000, "demuxer-rawaudio-channels": "7.1",
+                       "tls-ca-file": tls / "cert.pem", "tls-verify": "yes"}
+            with Origin(size=12 << 20, tls=tls, latency=.002, per_lane=0, handshake_delay=.3, etag='"film"',
+                        nagle=False) as origin, \
+                    contextlib.closing(Player(LIBRARY, **options)) as player:
+                origin.payload = origin.pcm
+                result = player.play(origin.url, timeout=30)
+                self.assertEqual(result["metrics"]["retry-attempts"], 0)
+                self.assertLessEqual(origin.connections, 7)
+
     def test_a_slow_machine_opens_a_film(self):
         # Each connection holds up the network thread for so long that it looks
         # like a freeze, and the server takes more than a second to answer.

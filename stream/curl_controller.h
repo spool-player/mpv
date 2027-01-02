@@ -171,8 +171,12 @@ struct mp_curl_flight {
     uint64_t current, previous, older;
     uint64_t rounds[10]; // the last complete ones
     unsigned round;
+    int64_t lost_ns; // when a packet was last missing
 };
 void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint64_t bytes);
+// A packet is missing. The sender now takes its window down to 70 percent, and
+// what it sent before that still arrives for one more round trip.
+void mp_curl_flight_lost(struct mp_curl_flight *f, int64_t now, int64_t rtt);
 uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64_t rtt);
 bool mp_curl_near_race(double quiet, double wait, double buffer);
 // What the connection can carry. Small pieces do not fill its window in every

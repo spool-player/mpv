@@ -610,6 +610,35 @@ static void a_race_goes_to_a_connection_that_has_shown_more(void)
     assert(!mp_curl_drain_loser(NULL, now, rtt, 1024));
 }
 
+static void a_lost_packet_makes_the_next_pieces_smaller(void)
+{
+    const int64_t rtt = 2 * SECOND / 5;
+    struct mp_curl_flight flight = {0}, moved = {0};
+    for (int n = 0; n < 4; n++) {
+        mp_curl_flight_add(&flight, SECOND + n * rtt, rtt, MIB);
+        mp_curl_flight_add(&moved, SECOND + n * rtt, rtt, MIB);
+    }
+    int64_t now = SECOND + 3 * rtt + rtt / 2;
+    assert(mp_curl_flight_best(&flight, now, rtt) == MIB);
+    // Once for all the packets missing in one round trip.
+    mp_curl_flight_lost(&flight, now, rtt);
+    mp_curl_flight_lost(&flight, now + rtt / 4, rtt);
+    assert(mp_curl_flight_best(&flight, now + rtt / 4, rtt) == MIB * 7 / 10);
+    // What was sent before the sender knew does not bring the old window back.
+    mp_curl_flight_add(&flight, SECOND + 4 * rtt, rtt, MIB);
+    mp_curl_flight_add(&flight, SECOND + 5 * rtt, rtt, MIB * 7 / 10);
+    assert(mp_curl_flight_best(&flight, SECOND + 5 * rtt + rtt / 2, rtt) == MIB * 7 / 10);
+    // And it can grow again.
+    mp_curl_flight_add(&flight, SECOND + 6 * rtt, rtt, MIB * 9 / 10);
+    assert(mp_curl_flight_best(&flight, SECOND + 6 * rtt + rtt / 2, rtt) == MIB * 9 / 10);
+    // Packets that only change places look the same. Each round counts once.
+    for (int n = 4; n < 40; n++) {
+        mp_curl_flight_add(&moved, SECOND + n * rtt, rtt, MIB);
+        mp_curl_flight_lost(&moved, SECOND + n * rtt + rtt / 2, rtt);
+    }
+    assert(mp_curl_flight_best(&moved, SECOND + 39 * rtt + rtt / 2, rtt) >= MIB * 7 / 10);
+}
+
 static void a_piece_fits_the_window_of_its_connection(void)
 {
     assert(mp_curl_window_piece(2 * MIB, 0, 9) == MIB / 4);
@@ -1824,6 +1853,7 @@ int main(void)
     widen_only_for_independent_sockets_on_a_distant_path();
     a_faster_idle_connection_alone_does_not_justify_a_race();
     a_race_goes_to_a_connection_that_has_shown_more();
+    a_lost_packet_makes_the_next_pieces_smaller();
     a_piece_fits_the_window_of_its_connection();
     refill_counts_the_space_already_promised_to_ranges();
     the_count_covers_the_densest_scenes();

@@ -224,6 +224,7 @@ struct curl_socket_info {
     struct mp_curl_link_reading *readings;
     int num_readings, next_reading;
     struct mp_curl_flight flight;
+    int64_t out_of_order; // the count that the flight knows about
     int64_t last_rate; // bytes/s on the last measured request, including setup
     int64_t body_bytes; // our own count, where the kernel keeps none
     int64_t traced_ns; // when the last arrival trace began
@@ -1699,16 +1700,19 @@ static void retry_succeeded(struct priv *p, bool *pending)
     }
 }
 
+static int64_t round_trip(const struct priv *p, const struct curl_socket_info *socket)
+{
+    int64_t rtt = socket->state.link.base_delay_us * 1000;
+    return rtt > 0 ? rtt : MP_TIME_MS_TO_NS(MPMAX(1, p->connect_rtt_ms));
+}
+
 static void record_flight(struct curl_handle_ref *ref, int64_t now, size_t bytes)
 {
     struct curl_socket_info *socket = ref->socket;
     if (!socket || socket->connection_id != ref->connection_id)
         return;
     socket->body_bytes += bytes;
-    int64_t rtt = socket->state.link.base_delay_us * 1000;
-    if (rtt <= 0)
-        rtt = MP_TIME_MS_TO_NS(MPMAX(1, ref->p->connect_rtt_ms));
-    mp_curl_flight_add(&socket->flight, now, rtt, bytes);
+    mp_curl_flight_add(&socket->flight, now, round_trip(ref->p, socket), bytes);
 }
 
 static int64_t record_received_bytes(struct curl_handle_ref *ref, size_t bytes)
@@ -2612,6 +2616,9 @@ static void record_link(struct curl_ctx *ctx, struct curl_socket_info *info,
 #endif
         info->max_window = MPMAX(info->max_window, window);
         info->window_exercised = mp_curl_window_exercised(info->max_window, info->body_bytes);
+        if (info->state.link.out_of_order > info->out_of_order && ctx->streams)
+            mp_curl_flight_lost(&info->flight, now, round_trip(ctx->streams, info));
+        info->out_of_order = MPMAX(info->out_of_order, info->state.link.out_of_order);
     } else {
         info->state.link.rcvbuf = info->receive_buffer;
     }
@@ -6917,6 +6924,25 @@ static uint64_t next_connection(struct priv *p)
     return pending < count ? free[pending]->connection_id : 0;
 }
 
+// What the connection in the middle carries.
+static uint64_t middle_flight(struct priv *p, int64_t now, int64_t rtt)
+{
+    uint64_t best[MP_CURL_MAX_SOCKETS];
+    int count = 0;
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        const struct curl_socket_info *s = &p->ctx->sockets[n];
+        if (s->fd == CURL_SOCKET_BAD || s->cut || !s->tcp || !s->connection_id ||
+            (s->connection_id >> 32) != p->pool_id || elsewhere(p, s))
+            continue;
+        uint64_t bytes = mp_curl_flight_best(&s->flight, now, rtt);
+        int at = count++;
+        for (; at > 0 && best[at - 1] > bytes; at--)
+            best[at] = best[at - 1];
+        best[at] = bytes;
+    }
+    return count ? best[count / 2] : 0;
+}
+
 static uint64_t next_flight(struct priv *p, int64_t now, int64_t rtt, int lanes,
                             uint64_t *sum, const struct mp_curl_flight **idle)
 {
@@ -7609,6 +7635,10 @@ static void fill_dynamic(struct priv *p)
                 due = MPMIN(due, 2 * MP_TIME_NS_TO_S(rtt));
             bytes = MPMIN(mp_curl_window_piece(bytes, fresh ? 0 : flight, due / MP_TIME_NS_TO_S(rtt)),
                           (uint64_t)p->opts->max_request_size);
+            // One that gets free in the meantime can take the piece meant for
+            // a wide one. The film must not wait for that after a jump.
+            if (p->jumped_ns && !p->played)
+                bytes = MPMIN(bytes, MPMAX(4 * middle_flight(p, now, rtt), 256 << 10));
         }
         bool restart = p->restart_end && !p->retry.pending && !p->control_phase &&
                        (p->primary_ref.http_version == 11 || p->primary_ref.http_version == 20);

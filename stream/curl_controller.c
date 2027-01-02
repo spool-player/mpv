@@ -148,13 +148,28 @@ static bool cold(const struct mp_curl_flight *f, int64_t now, int64_t rtt)
     return !f->last_ns || (now - f->last_ns > SECOND / 5 && now - f->last_ns > 2 * rtt);
 }
 
+// What the round under way says about the next ones.
+static uint64_t current_round(const struct mp_curl_flight *f, int64_t rtt)
+{
+    return f->lost_ns && f->start_ns < f->lost_ns + rtt ? f->current * 7 / 10 : f->current;
+}
+
+void mp_curl_flight_lost(struct mp_curl_flight *f, int64_t now, int64_t rtt)
+{
+    if (!f->last_ns || (f->lost_ns && now - f->lost_ns < rtt))
+        return;
+    f->lost_ns = now;
+    for (int n = 0; n < 10; n++)
+        f->rounds[n] = f->rounds[n] * 7 / 10;
+}
+
 void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint64_t bytes)
 {
     if (cold(f, now, rtt)) {
         *f = (struct mp_curl_flight){.start_ns = now};
     } else if (now - f->start_ns >= rtt) {
         bool next = now - f->start_ns < 2 * rtt;
-        f->rounds[f->round++ % 10] = f->current;
+        f->rounds[f->round++ % 10] = current_round(f, rtt);
         f->older = next ? f->previous : 0;
         f->previous = next ? f->current : 0;
         f->current = 0;
@@ -186,7 +201,7 @@ uint64_t mp_curl_flight_best(const struct mp_curl_flight *f, int64_t now, int64_
 {
     if (!f || !f->last_ns)
         return 14600;
-    uint64_t bytes = f->current;
+    uint64_t bytes = current_round(f, rtt);
     for (int n = 0; n < 10; n++)
         bytes = f->rounds[n] > bytes ? f->rounds[n] : bytes;
     return after_idle(f, bytes, now, rtt);

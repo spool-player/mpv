@@ -2902,8 +2902,8 @@ static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
             info->opened_ns = mp_time_ns();
         }
     }
-    double rtt_ms = shortest_rtt_ms(p);
-    if (rtt_ms > 0 && rtt_ms <= 100)
+    // At the very start the distance is not known yet.
+    if (shortest_rtt_ms(p) <= 100)
         p->connect_due_ns = mp_time_ns() + MP_TIME_MS_TO_NS(1);
     return fd;
 #else
@@ -6667,12 +6667,14 @@ static bool connect_overdue(struct curl_handle_ref *ref, int64_t now)
     // None yet: the name is looked up, or the request waits for room.
     int64_t since = 0;
     for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
-        const struct curl_socket_info *socket = &p->ctx->sockets[n];
+        struct curl_socket_info *socket = &p->ctx->sockets[n];
         if (socket->fd == CURL_SOCKET_BAD || !socket->tcp || socket->opener != ref->handle ||
             socket->opened_ns < ref->started_ns)
             continue;
-        if (!socket->unconnected_ns || connected(socket))
+        if (connected(socket))
             return false;
+        if (!socket->unconnected_ns)
+            socket->unconnected_ns = now;
         since = MPMAX(since, socket->unconnected_ns);
     }
     if (!since)

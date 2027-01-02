@@ -1285,7 +1285,8 @@ class CurlTransport(unittest.TestCase):
                     place = 256 << 10
                     if not jump:
                         network.lose_connects(1, deaf.getsockname()[1], 1)
-                    player.configure(1, max_requests=4, http_mode=2, direct_file=True)
+                    player.configure(1, max_requests=4, fixed_requests=1 if jump else 4, http_mode=2,
+                                     direct_file=True)
                     player.command("loadfile", origin.url)
                     deadline = time.monotonic() + 10
                     if jump:
@@ -5767,7 +5768,8 @@ class CurlTransport(unittest.TestCase):
                 contextlib.closing(Player(LIBRARY, **options)) as player:
             origin.payload = origin.pcm
             origin.single_use = True
-            player.configure(1, max_requests=4, http_mode=2, direct_file=True)
+            player.configure(1, max_requests=4, fixed_requests=1, http_mode=2,
+                             direct_file=True)
             player.command("loadfile", origin.url)
             deadline = time.monotonic() + 20
             while not (player.get("time-pos") or 0) > 0:

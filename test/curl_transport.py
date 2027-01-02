@@ -1257,6 +1257,52 @@ class CurlTransport(unittest.TestCase):
                            check=True, timeout=40)
         return True
 
+    def test_a_lost_connect_gets_a_second_try(self):
+        # TCP repeats a lost first packet after a whole second. Nearby the
+        # piece behind it is there long before that by another connection.
+        if self.run_with_network_hook():
+            return
+        network = ctypes.CDLL(None)
+        with contextlib.ExitStack() as stack:
+            # A full waiting queue drops the packet without a word.
+            deaf = stack.enter_context(socket.socket())
+            deaf.bind(("127.0.0.1", 0))
+            deaf.listen(0)
+            for _ in range(2):
+                waiting = stack.enter_context(socket.socket())
+                waiting.setblocking(False)
+                waiting.connect_ex(deaf.getsockname())
+            for jump in (False, True):
+                options = {"curl-fixed-requests": 1 if jump else 4, "curl-http-mode": "http1",
+                           "curl-max-request-size": "1MiB", "demuxer": "rawaudio",
+                           "demuxer-rawaudio-rate": 48000, "demuxer-max-bytes": "1MiB"}
+                with self.subTest(jump=jump), \
+                        Origin(size=24 << 20, latency=.002, per_lane=4 << 20, etag='"file"', nagle=False) as origin, \
+                        contextlib.closing(Player(LIBRARY, **options)) as player:
+                    origin.payload = origin.pcm
+                    origin.single_use = jump
+                    place = 256 << 10
+                    if not jump:
+                        network.lose_connect(1, deaf.getsockname()[1])
+                    player.configure(1, max_requests=4, http_mode=2, direct_file=True)
+                    player.command("loadfile", origin.url)
+                    deadline = time.monotonic() + 10
+                    if jump:
+                        while not (player.get("time-pos") or 0) > 0:
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(.01)
+                        place = 20 << 20
+                        network.lose_connect(0, deaf.getsockname()[1])
+                        player.command("seek", place / (48000 * 4), "absolute+exact")
+                    while not network.connect_lost():
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.002)
+                    lost = time.monotonic()
+                    while not any(start <= place < end for start, end in list(origin.requests)):
+                        self.assertLess(time.monotonic(), lost + 8)
+                        time.sleep(.002)
+                    self.assertLess(time.monotonic() - lost, 1)
+
     def test_old_path_closes_while_the_new_one_serves(self):
         if self.run_with_network_hook():
             return

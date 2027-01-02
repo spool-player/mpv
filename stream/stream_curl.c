@@ -665,6 +665,7 @@ struct priv {
     int64_t serving_connection; // newest curl connection that delivered a body
     int64_t rejoined;           // the same, when the film went back to it alone
     bool unanswered;            // and the others had given no sign at all
+    bool reconnected; // the first request got a second connection, one is enough
     bool check_due;             // see struct preconnect
     int64_t checked_ns;         // the last one
     int busy, busy_lanes;       // see busy_wait()
@@ -2367,7 +2368,7 @@ static void seek_stream(void *arg)
         p->refreshing = false;
     p->retry_count = 0;
     p->rejoined = 0;
-    p->unanswered = false;
+    p->unanswered = p->reconnected = false;
     p->retry = (struct server_retry) {
         .deadline_ns = deadline, .pending = !!deadline, .primary = !!deadline,
     };
@@ -6614,14 +6615,36 @@ static bool silent_reuse(struct curl_handle_ref *ref, int64_t now)
     return !status && ready > 0;
 }
 
+// TCP waits a whole second before it repeats the first packet of a
+// connection. On a short path ask elsewhere long before that.
+static bool connect_overdue(struct curl_handle_ref *ref, int64_t now)
+{
+    struct priv *p = ref->p;
+    double rtt_ms = shortest_rtt_ms(p);
+    if (!ref->pool || ref->first_byte_ns || !(rtt_ms > 0 && rtt_ms <= 100) ||
+        now - ref->started_ns < MP_TIME_MS_TO_NS(MPMAX(100, 4 * rtt_ms)) ||
+        p->requests_before_refusal || p->lane_limit < p->opts->parallel_requests)
+        return false;
+    // No address yet: the name is looked up, or the request waits for room.
+    char *local = NULL;
+    curl_off_t resolved = 0;
+    curl_easy_getinfo(ref->handle, CURLINFO_LOCAL_IP, &local);
+    curl_easy_getinfo(ref->handle, CURLINFO_NAMELOOKUP_TIME_T, &resolved);
+    return resolved > 0 && !(local && local[0]);
+}
+
 static void rescue_primary(struct priv *p, int64_t now)
 {
-    if (p->stream_error || atomic_load(&p->aborted) ||
-        (p->probed && !p->seekable) || !silent_reuse(&p->primary_ref, now))
+    if (p->stream_error || atomic_load(&p->aborted) || (p->probed && !p->seekable))
         return;
-    retire_stale_batch(&p->primary_ref);
+    bool overdue = !p->reconnected && connect_overdue(&p->primary_ref, now);
+    if (!overdue && !silent_reuse(&p->primary_ref, now))
+        return;
+    if (!overdue)
+        retire_stale_batch(&p->primary_ref);
+    p->reconnected = overdue;
     cut_transfer(&p->primary_ref);
-    p->primary_ref.fresh_connection = true;
+    p->primary_ref.fresh_connection = !overdue;
     p->ctx->retry_attempts++;
     start_request(p);
 }
@@ -6681,11 +6704,13 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     // evidence that other ranges finished while this one was waiting.
     // One that has served before is admitted. A router may have dropped
     // it while it was idle, so replace it well before that timeout.
-    if (silent_reuse(&request->ref, now)) {
-        retire_stale_batch(&request->ref);
+    bool overdue = connect_overdue(&request->ref, now);
+    if (overdue || silent_reuse(&request->ref, now)) {
+        if (!overdue)
+            retire_stale_batch(&request->ref);
         head->rescued = true;
         cut_transfer(&request->ref);
-        request->ref.fresh_connection = true;
+        request->ref.fresh_connection = !overdue;
         p->ctx->retry_attempts++;
         start_range_transfer(request, head);
         return;

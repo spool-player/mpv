@@ -633,6 +633,7 @@ struct priv {
     char *validator;           // strong ETag or Last-Modified for If-Range
     bool validator_is_date;
     uint64_t primary_end;
+    struct range_desc primary_suffix; // a second way to finish the opening ring
     uint64_t next_schedule;
     bool dynamic_started;
     void (*deferred)(struct priv *p); // outside callbacks, before the next dispatch
@@ -4554,14 +4555,17 @@ static bool is_http_success(long resp)
     return resp >= 200 && resp < 300;
 }
 
-// Append `len` bytes to the ring buffer. Caller must hold p->mtx and have
-// verified that there is enough free space.
-static void ring_write(void *ctx, const char *data, size_t len)
+// The curl thread writes only to free ring space. A staged suffix stays
+// invisible until ring_commit advances the tail under p->mtx.
+static void ring_store(struct priv *p, size_t at, const char *data, size_t len)
 {
-    struct priv *p = ctx;
-    size_t tail_chunk = MPMIN(p->buffer_size - p->tail, len);
-    memcpy(p->buffer + p->tail, data, tail_chunk);
+    size_t tail_chunk = MPMIN(p->buffer_size - at, len);
+    memcpy(p->buffer + at, data, tail_chunk);
     memcpy(p->buffer, data + tail_chunk, len - tail_chunk);
+}
+
+static void ring_commit(struct priv *p, size_t len)
+{
     p->tail = (p->tail + len) % p->buffer_size;
     p->count += len;
     p->ctx->copy_in_bytes += len;
@@ -4570,6 +4574,12 @@ static void ring_write(void *ctx, const char *data, size_t len)
     p->ctx->protocol_ordered[protocol_index(p->primary_ref.http_version)] += len;
 }
 
+static void ring_write(void *ctx, const char *data, size_t len)
+{
+    struct priv *p = ctx;
+    ring_store(p, p->tail, data, len);
+    ring_commit(p, len);
+}
 
 // Called per chunk of body data.
 static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdata)
@@ -4777,6 +4787,20 @@ static size_t dynamic_write_callback(char *ptr, size_t size, size_t nmemb,
     }
     int64_t now = record_received_bytes(&request->ref, bytes);
     p->target_reused = true;
+
+    // The primary still feeds the ring. Stage its missing suffix only in
+    // the free part, beyond the advancing tail, until the reply is whole.
+    if (range == &p->primary_suffix) {
+        uint64_t start = range->start + request->fetch_pos;
+        uint64_t next = p->request_start + p->request_received;
+        if (start + bytes > next) {
+            size_t skip = start < next ? next - start : 0;
+            size_t at = (p->tail + (start + skip - next)) % p->buffer_size;
+            ring_store(p, at, ptr + skip, bytes - skip);
+        }
+        request->fetch_pos += bytes;
+        return bytes;
+    }
 
     // A retry without a strong validator re-reads the unpublished prefix.
     // A racing suffix may also overlap. Both must reproduce the same bytes.
@@ -5494,8 +5518,20 @@ static void request_failed(struct priv *p, int error)
     mp_mutex_unlock(&p->mtx);
 }
 
+static void cancel_primary_suffix(struct priv *p)
+{
+    if (p->primary_suffix.request) {
+        struct dynamic_request *other = p->primary_suffix.request;
+        other->range = NULL;
+        p->primary_suffix.request = NULL;
+        cut_transfer(&other->ref);
+        p->ctx->rescues_lost++;
+    }
+}
+
 static void start_request(struct priv *p)
 {
+    cancel_primary_suffix(p);
     p->held_primary_ns = 0;
     if (atomic_load_explicit(&p->ctx->failed, memory_order_relaxed)) {
         request_failed(p, MPV_ERROR_LOADING_FAILED);
@@ -6738,6 +6774,83 @@ static bool faster_idle_connection(struct priv *p, int64_t now, double rate)
     return idle;
 }
 
+static bool race_head(struct priv *p, struct dynamic_request *spare, struct range_desc *head)
+{
+    spare->ref.fresh_connection = false;
+    if (!start_range_transfer(spare, head))
+        return false;
+    head->rescued = true;
+    p->phase_raced = true;
+    p->last_reason = MP_CURL_REASON_HOL;
+    p->ctx->competing_requests++;
+    return true;
+}
+
+// A single nearby connection cannot be overtaken. Give it a quarter
+// second without progress, or a body too slow to finish on the reserve.
+static bool rescue_nearby(struct priv *p, struct range_desc *head, int64_t now)
+{
+    if (!p->nearby || p->selected_requests != 1 || p->lane_limit < 2 ||
+        p->lane_limit < p->opts->parallel_requests || p->retry.pending ||
+        p->ctx->background_network || p->ctx->configured.app_hidden ||
+        p->control_phase || p->transitioning || p->pool_transition ||
+        film_version(p) != 11 || p->paused || tail_running(p))
+        return false;
+    const struct mp_curl_playback_state *state = &p->ctx->playback_state;
+    if (state->max_fw_bytes > 0 && state->fw_bytes >= .9 * state->max_fw_bytes)
+        return false;
+    struct dynamic_request *r = head ? head->request : NULL;
+    const struct curl_handle_ref *ref = r ? &r->ref : &p->primary_ref;
+    if (!ref->pool || ref->blocked || (!r && (!p->response_ok || p->primary_suffix.rescued)))
+        return false;
+    uint64_t left = r ? r->length - r->fetch_pos
+                      : p->primary_end - p->request_start - p->request_received;
+    double body = MP_TIME_NS_TO_S(now - ref->first_byte_ns);
+    double demand = p->ctx->media_bitrate / 8;
+    // An unvalidated queue entry must start over. Spend that extra
+    // traffic only when there is less than a second left to play.
+    // The ordinary unknown-rate ramp needs its slots for distinct pieces.
+    if (!p->validator && (r ? p->ctx->buffer_seconds >= 1 : !p->played && demand <= 0))
+        return false;
+    bool trickle = ref->first_byte_ns && body >= .25 && demand > 0 &&
+                   left * body > ref->received * (p->ctx->buffer_seconds + left / demand);
+    // A disk waking up before the first headers says nothing about the
+    // connection carrying the body. Start the clock at that reply.
+    int64_t progress = r ? ref->last_progress_ns
+                         : MPMAX(ref->last_progress_ns, p->primary_response_ns);
+    if (!left || (!trickle && now - progress < MP_TIME_MS_TO_NS(250)))
+        return false;
+#if HAVE_SOCKET_PROBES
+    // A busy receiver may simply not have read what has arrived.
+    if (ref->socket && ref->socket->fd != CURL_SOCKET_BAD &&
+        ref->socket->connection_id == ref->connection_id) {
+        struct mp_curl_tcp_state tcp = {0};
+        mp_curl_read_tcp(ref->socket->fd, &tcp);
+        if (tcp.link.unread > 0)
+            return false;
+    }
+#endif
+    // The primary feeds the ring, not a queue entry. The reader only
+    // frees more space here. No other writer can overtake this suffix.
+    if (!r) {
+        mp_mutex_lock(&p->mtx);
+        bool fits = left <= p->buffer_size - p->count;
+        mp_mutex_unlock(&p->mtx);
+        if (!fits)
+            return false;
+        head = &p->primary_suffix;
+        head->start = p->primary_end - left;
+        head->end = p->primary_end;
+    }
+    for (int n = 0; n < p->num_requests; n++) {
+        struct dynamic_request *spare = &p->requests[n];
+        if (spare->ref.pool || (!n && p->primary_ref.pool))
+            continue;
+        return race_head(p, spare, head);
+    }
+    return false;
+}
+
 // Rescue only the required prefix, once per range. Existing validator and
 // prefix verification rules still govern the suffix. Never publish a duplicate.
 static void rescue_stalled_range(struct priv *p, int64_t now)
@@ -6751,7 +6864,12 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     bool overtaken = needed && stream_reorder(p) > 0;
     uint64_t readable = stream_readable(p);
     mp_mutex_unlock(&p->mtx);
-    if (!needed || !head->request || !head->request->ref.pool)
+    if (!needed || !head->request || !head->request->ref.pool) {
+        if (!p->primary_done)
+            rescue_nearby(p, NULL, now);
+        return;
+    }
+    if (rescue_nearby(p, head, now))
         return;
     struct dynamic_request *request = head->request;
     // A new HTTP/1.1 connection can be waiting for admission. Leave
@@ -6831,13 +6949,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
                 struct dynamic_request *spare = &p->requests[n];
                 if (spare->ref.pool || (n == 0 && p->primary_ref.pool))
                     continue;
-                spare->ref.fresh_connection = false;
-                if (start_range_transfer(spare, head)) {
-                    head->rescued = true;
-                    p->phase_raced = true;
-                    p->last_reason = MP_CURL_REASON_HOL;
-                    p->ctx->competing_requests++;
-                }
+                race_head(p, spare, head);
                 return;
             }
         }
@@ -7282,15 +7394,10 @@ static bool rescue_head(struct priv *p, struct dynamic_request *spare,
     } else if (!faster && quiet < MP_TIME_MS_TO_NS(wait)) {
         return false;
     }
-    spare->ref.fresh_connection = false;
-    if (!start_range_transfer(spare, head))
+    if (!race_head(p, spare, head))
         return false;
-    head->rescued = true;
     if (head->start < p->restart_end)
         p->restart_rescued = true;
-    p->phase_raced = true;
-    p->last_reason = MP_CURL_REASON_HOL;
-    p->ctx->competing_requests++;
     return true;
 }
 
@@ -8293,6 +8400,7 @@ static void stop_dynamic(struct priv *p)
     }
     p->ranges = NULL;
     p->requests = NULL;
+    p->primary_suffix = (struct range_desc){0};
     p->num_ranges = 0;
     p->num_requests = 0;
     p->dynamic_started = false;
@@ -8733,6 +8841,22 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
     struct range_desc *range = request->range;
     bool aborted = atomic_load_explicit(&p->aborted, memory_order_relaxed);
     request->range = NULL;
+    if (range == &p->primary_suffix) {
+        range->request = NULL;
+        if (code == CURLE_OK && request->response_ok && request->fetch_pos == request->length &&
+            !aborted && !p->stream_error && p->primary_ref.pool) {
+            cut_transfer(&p->primary_ref);
+            mp_mutex_lock(&p->mtx);
+            size_t left = range->end - p->request_start - p->request_received;
+            ring_commit(p, left);
+            p->request_received += left;
+            mp_cond_broadcast(&p->cond);
+            mp_mutex_unlock(&p->mtx);
+            p->ctx->rescues_won++;
+            on_done(p, CURLE_OK);
+        }
+        return;
+    }
     if (!range || p->stream_error)
         return;
     if (range->challenger && (range->challenger == request || range->request == request)) {
@@ -8846,6 +8970,7 @@ static void log_curl_error(struct priv *p, const char *what, CURLcode code)
 
 static void on_done(struct priv *p, CURLcode code)
 {
+    cancel_primary_suffix(p);
     bool aborted = atomic_load_explicit(&p->aborted, memory_order_relaxed);
 
     char *redirect = p->redirect;

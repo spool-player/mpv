@@ -1814,7 +1814,10 @@ class CurlTransport(unittest.TestCase):
     def test_fixed_count_protects_the_opening_batch_too(self):
         self.assertLessEqual(len(self.opening_requests_during_pause(256 << 10, fixed=True)), 4)
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_one_late_range_does_not_idle_every_other_lane(self):
+        if self.repeated_far_away(20):
+            return
         # Once playback is running, one lane can help the delayed head.
         # The other lanes must be able to start the following batch.
         offset = 3 << 20
@@ -2778,6 +2781,43 @@ class CurlTransport(unittest.TestCase):
                 # A busy machine may need another count, but never out of curiosity.
                 self.assertNotIn(5, reasons)  # MP_CURL_REASON_EXPLORE
 
+    def test_one_nearby_connection_gets_help_only_for_the_missing_suffix(self):
+        # Try both the ring at the opening and a later queue entry. A
+        # refusal of the second request must leave the first one alive.
+        for first in (0, 1 << 20):
+            for refuse in (False, True):
+                with self.subTest(first=first, refuse=refuse), tempfile.TemporaryDirectory() as tmp, \
+                        Origin(size=3 << 20, latency=.002, per_lane=16 << 20, etag='"film"') as origin:
+                    origin.payload = origin.pcm
+                    offset = first + (64 << 10)
+                    origin.pause = (offset, 1.5)
+                    attempts = []
+
+                    def second(path, start):
+                        if first < start < first + (256 << 10):
+                            attempts.append(start)
+                            # Only the first connection is stalled.
+                            origin.pause = None
+                            if refuse:
+                                return 503, 10
+
+                    origin.reject = second
+                    output = pathlib.Path(tmp) / "actual.pcm"
+                    options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "65536",
+                               "ao": "pcm", "ao-pcm-file": output, "ao-pcm-waveheader": "no",
+                               "audio-format": "s16"}
+                    with contextlib.closing(Player(LIBRARY, **options)) as player:
+                        player.configure(1, max_requests=4, delivery_bitrate=2097152.)
+                        result = player.play(origin.url, timeout=12)
+                    self.assertTrue(origin.pause_started.is_set())
+                    self.assertEqual(attempts, [offset])
+                    self.assertEqual(result["metrics"]["competing-requests"], 1)
+                    self.assertEqual(result["metrics"]["peak-active-requests"], 2)
+                    self.assertTrue(output.read_bytes() == origin.pcm)
+                    if not refuse:
+                        index = origin.requests.index((offset, first + (256 << 10)))
+                        self.assertEqual(origin.if_ranges[index], '"film"')
+
     def test_a_learned_single_connection_does_not_wait_out_a_stall(self):
         # The count and the waiting time come from another evening.
         sample = {"requests": 1, "http-version": 11, "range-bytes": 256 << 10,
@@ -2904,7 +2944,10 @@ class CurlTransport(unittest.TestCase):
                         self.assertTrue(any(start >= 9 << 20 for start, _ in origin.requests))
                 self.assertLess(time.monotonic() - t, 2)
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_refused_second_copy_does_not_delay_another_range(self):
+        if self.repeated_far_away(20):
+            return
         # The second copy of a slow range is refused for ten seconds, while
         # another range waits a quarter of a second after a failure.
         with Origin(size=16 << 20, latency=.005, per_lane=16 << 20, etag='"v1"',
@@ -3929,7 +3972,10 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(sum(start < a < b == end for a, b in origin.requests), 1)
             self.assertEqual(result["metrics"]["competing-requests"], 1)
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_trickling_head_resumes_only_its_validated_suffix(self):
+        if self.repeated_far_away(20):
+            return
         # An occasional block resets an inactivity timeout. Playback needs
         # the rest of this range while later requests are already complete.
         for refuse, after in (None, None), (429, None), (503, None), (429, 10):

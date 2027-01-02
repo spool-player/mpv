@@ -1214,7 +1214,8 @@ class CurlTransport(unittest.TestCase):
                     result = player.play(origin.url, timeout=12)
                     counts.append(result["metrics"]["selected-requests"])
             self.assertTrue(silent)
-            self.assertEqual(counts, [3, 4])
+            # Nor for this one: every jump would open new connections again.
+            self.assertEqual(counts, [4, 4])
 
     def run_with_network_hook(self):
         if not sys.platform.startswith("linux") or not shutil.which("cc"):
@@ -2520,9 +2521,11 @@ class CurlTransport(unittest.TestCase):
             origin.payload = origin.pcm
             outage = []
             silent = []
+            asked = []
 
             def reject(path, start):
                 now = time.monotonic()
+                asked.append(start)
                 if start >= 256 << 10 and (not outage or now - outage[0] < 3):
                     outage.append(now)
                     return 500, None
@@ -2536,8 +2539,10 @@ class CurlTransport(unittest.TestCase):
             origin.reject = reject
             result = player.play(origin.url, timeout=40)
             self.assertEqual(len(silent), 1)
-            # It was taken for a queue, which makes its range pending.
-            self.assertEqual(result["metrics"]["selected-requests"], 1)
+            # It was taken for a queue, which makes its range pending. That
+            # alone is no lesson.
+            self.assertEqual(asked.count(silent[0]), 2)
+            self.assertEqual(result["metrics"]["selected-requests"], 2)
 
     def test_seek_stop_and_quit_interrupt_retry_after(self):
         for command in ("seek", "stop", "quit"):

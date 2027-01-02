@@ -2969,14 +2969,56 @@ class CurlTransport(unittest.TestCase):
                 self.assertEqual(result["metrics"]["peak-active-requests"], 1)
                 self.assertIn(1 << 20, [b - a for a, b in origin.requests])
 
-    def check_nearby_playback(self, bitrate, latency, per_lane):
+    def test_a_light_film_nearby_plays_what_has_arrived(self):
+        # Without an ETag or a date a piece only plays once it is complete.
+        # The server goes quiet after 6 s of a film of 1.5 Mbit/s. Later it
+        # sends 3 s more, by then to more than one connection.
+        options = {"curl-buffer-size": "8MiB", "curl-max-request-size": "4MiB",
+                   "curl-parallel-requests": "16", "ao-null-untimed": "no",
+                   "demuxer-max-bytes": "32MiB", "demuxer-readahead-secs": "20"}
+        for rate in (0., 1536000.):
+            with self.subTest(rate=rate), Origin(size=4 << 20, latency=.002) as origin, \
+                    contextlib.closing(Player(LIBRARY, **options)) as player:
+                sent = [1200 << 10]
+
+                def send(handler, start, end):
+                    handler.send_response(206)
+                    handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                    handler.send_header("Content-Length", str(end - start))
+                    handler.end_headers()
+                    while start < end:
+                        block = origin.payload[start:min(end, sent[0])]
+                        handler.wfile.write(block)
+                        start += len(block)
+                        time.sleep(0 if block else .02)
+                    return True
+
+                def wait(done):
+                    deadline = time.monotonic() + 12
+                    while not done():
+                        self.assertLess(time.monotonic(), deadline, origin.requests)
+                        time.sleep(.05)
+
+                origin.range_response = send
+                player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=rate)
+                player.command("loadfile", origin.url)
+                wait(lambda: (player.get("time-pos") or 0) > 3)
+                self.assertEqual(player.get("curl-transport-metrics")["peak-active-requests"], 1)
+                wait(lambda: player.get("paused-for-cache"))
+                stopped = player.get("time-pos")
+                time.sleep(1)
+                sent[0] += 560 << 10
+                wait(lambda: player.get("time-pos") > stopped + 1.5)
+                sent[0] = len(origin.payload)
+
+    def check_nearby_playback(self, bitrate, latency, per_lane, shared=50000000, etag='"film"'):
         options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": str(round(bitrate / (16 * 32))),
                    "demuxer-rawaudio-channels": "16", "demuxer-rawaudio-format": "s32le",
                    "ao-null-untimed": "no", "cache-pause-initial": "no", "cache-pause-wait": "1",
                    "demuxer-max-bytes": "32MiB", "demuxer-readahead-secs": "6",
                    "curl-buffer-size": "4MiB", "curl-max-request-size": "4MiB", "curl-parallel-requests": "16"}
-        with Origin(size=4, latency=latency, per_lane=per_lane, shared=50000000,
-                    nagle=False, etag='"film"') as origin, \
+        with Origin(size=4, latency=latency, per_lane=per_lane, shared=shared,
+                    nagle=False, etag=etag) as origin, \
                 contextlib.closing(Player(LIBRARY, **options)) as player:
             origin.payload = bytes(64 << 20)
             player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=bitrate)
@@ -2987,6 +3029,11 @@ class CurlTransport(unittest.TestCase):
 
             result = player.play(origin.url, progress=check_playback, timeout=15)
             return result["metrics"]["peak-active-requests"]
+
+    def test_dense_film_nearby_without_a_validator_keeps_one_connection(self):
+        for bitrate in (60000000., 150000000.):
+            with self.subTest(bitrate=bitrate):
+                self.assertEqual(self.check_nearby_playback(bitrate, .003, 0, 33000000, None), 1)
 
     def test_nearby_film_with_slow_replies_keeps_playing(self):
         # A 400 Mbit/s link can carry 150 Mbit/s of PCM, but a single

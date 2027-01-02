@@ -7862,6 +7862,13 @@ static void fill_dynamic(struct priv *p)
             request->ref.fresh_connection = false;
         }
         uint64_t bytes = p->segment_size;
+        // Without a validator a piece plays only once it is complete. Near by
+        // ask for about a second of a light film, or what arrives before a
+        // stall stays hidden.
+        if (!p->validator && (p->nearby || p->nearby_requests)) {
+            double second = p->ctx->media_bitrate > 0 ? p->ctx->media_bitrate / 8 : 256 << 10;
+            bytes = MPMIN(bytes, (uint64_t)MPCLAMP(second, 64 << 10, 1 << 20));
+        }
         if (p->range_grant && p->next_schedule - p->primary_end < (uint64_t)lanes * (1 << 20))
             bytes = MPMIN(bytes, 1 << 20);
         // A late piece on a new connection stays late, and its race closes one

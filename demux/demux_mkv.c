@@ -1510,6 +1510,9 @@ static int read_deferred_element(struct demuxer *demuxer,
         MP_WARN(demuxer, "Failed to seek when reading header element.\n");
         return 0;
     }
+    // Start filling the film while the index is on its way.
+    if (demuxer->params && elem->id == MATROSKA_ID_CUES)
+        demux_report_file_bitrate(demuxer);
     if (ebml_read_id(s) != elem->id) {
         MP_ERR(demuxer, "Expected element 0x%"PRIx32" not found\n",
                elem->id);

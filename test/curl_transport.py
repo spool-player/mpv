@@ -2440,13 +2440,13 @@ class CurlTransport(unittest.TestCase):
         if not shutil.which("ffmpeg"):
             self.skipTest("ffmpeg is required for the film")
         # Make the first picture larger than the opening range. The header
-        # has all the information needed to size the batch without playback.
+        # can size the batch before either the index or the picture arrives.
         with tempfile.TemporaryDirectory() as directory:
             film = pathlib.Path(directory) / "film.mkv"
             subprocess.run(["ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i",
                             "testsrc2=size=1280x720:rate=6:duration=2,noise=alls=60:allf=t",
                             "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-threads", "1",
-                            "-cues_to_front", "1", str(film)], check=True, timeout=30)
+                            str(film)], check=True, timeout=30)
             content = film.read_bytes()
         options = {"vid": "1", "vo": "null", "demuxer": "mkv",
                    "demuxer-max-bytes": "32MiB", "curl-http-mode": "http1",
@@ -2457,7 +2457,7 @@ class CurlTransport(unittest.TestCase):
             release = threading.Event()
 
             def hold(start):
-                if 0 < start < len(content) // 2:
+                if start > 0:
                     release.wait(20)
 
             origin.before_body = hold

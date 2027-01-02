@@ -2785,9 +2785,22 @@ class CurlTransport(unittest.TestCase):
             origin.payload = origin.pcm
             target = 200 * 192000 * 4 - (1 << 20)
             grown, jumped, waiting = threading.Event(), threading.Event(), set()
+            together = threading.Event()
+            previous = set()
 
             def late(handler, start, end):
                 if grown.is_set() and not jumped.is_set():
+                    # Finish a batch together before holding its next replies.
+                    # Otherwise the first requests can already be two round
+                    # trips old by the time twelve connections are waiting.
+                    if not together.is_set():
+                        previous.add(handler.client_address)
+                        if len(previous) >= 12:
+                            together.set()
+                        together.wait(10)
+                        return False
+                    if handler.client_address not in previous:
+                        return False
                     waiting.add(handler.client_address)
                     jumped.wait(20)
                 return False
@@ -3289,6 +3302,9 @@ class CurlTransport(unittest.TestCase):
                    "curl-parallel-requests": "16", "curl-buffer-size": "8MiB"}
         with Origin(size=24 << 20, latency=.025, etag='"film"', per_lane=4 << 20,
                     nagle=False) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
+            # A full listen queue can delay an earlier range by a TCP
+            # retransmission, hiding the trickle behind a different gap.
+            origin.server.socket.listen(16)
             origin.payload = origin.pcm
             late = []
             copies = []

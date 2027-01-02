@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+enum starfish_preroll { SF_PREROLL_OFF, SF_PREROLL_PLAY, SF_PREROLL_SEEK };
 enum starfish_cache_action { SF_RUN, SF_CHECK_OUTPUT, SF_REFILL };
 
 // The demux reader can advance by 1.6 s while the picture is stopped.
@@ -95,22 +96,28 @@ static inline double starfish_refill(double minimum, double speed, double rate)
 // A distant opening can have the same first half-second and then stall.
 // Keep the normal refill rule once we can measure delivery, and on replays.
 static inline double starfish_wait_seconds(const struct starfish_delivery *d,
-                                           double minimum, double speed, bool opening)
+                                           double minimum, double speed,
+                                           enum starfish_preroll preroll)
 {
-    if (opening && d->nearby && d->rate < 0 && minimum > 0.5 * speed)
+    if (preroll && d->nearby && d->rate < 0 && minimum > 0.5 * speed)
         return 0.5 * speed;
+    if (!preroll || d->nearby || minimum <= 0)
+        return starfish_refill(minimum, speed, d->rate);
+
     // A late piece can release a whole second in one burst. If another
     // second is still stuck behind the front, bank two playable seconds
     // unless the last window delivered both playback and a second spare.
-    if (opening && !d->nearby && minimum > 0 && d->reordered >= speed &&
-        (d->rate < 2 * speed || d->received_rate < 1.2 * speed)) {
-        // A growing queue also makes the ordered deficit look too large.
-        // Allow for that only while the front is still making progress.
-        double rate = d->rate > 0 && d->received_rate > d->rate ? d->received_rate : d->rate;
-        double target = starfish_refill(minimum, speed, rate);
-        return target > 2 * speed ? target : 2 * speed;
-    }
-    return starfish_refill(minimum, speed, d->rate);
+    bool gap = d->reordered >= speed &&
+               (d->rate < 2 * speed || d->received_rate < 1.2 * speed);
+    // A growing queue also makes the ordered deficit look too large.
+    // Allow for that only while the front is still making progress.
+    double rate = gap && d->rate > 0 && d->received_rate > d->rate ? d->received_rate : d->rate;
+    double target = starfish_refill(minimum, speed, rate);
+    // After a distant seek, one fast window can hide the next shortfall
+    // even when the queue behind the missing piece has already drained.
+    if ((preroll == SF_PREROLL_SEEK || gap) && target < 2 * speed)
+        return 2 * speed;
+    return target;
 }
 
 // A long refill after repeated starvation must not turn into a high entry

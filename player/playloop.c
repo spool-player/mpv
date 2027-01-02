@@ -289,16 +289,17 @@ void step_frame_mute(struct MPContext *mpctx, bool mute)
 
 // Arm before feeding a new segment. The SDK can decode the first frame
 // while stationary. Pausing mpv itself here would stop feeding the SDK.
-void set_starfish_preroll(struct MPContext *mpctx, bool enable)
+void set_starfish_preroll(struct MPContext *mpctx, enum starfish_preroll mode)
 {
     bool sf = is_starfish_video_out(mpctx);
-    mpctx->starfish_preroll = enable && sf && mpctx->demuxer &&
+    bool enable = mode && sf && mpctx->demuxer &&
         mpctx->demuxer->is_network && mpctx->opts->cache_pause &&
         mpctx->play_dir > 0 && mpctx->opts->cache_pause_wait > 0;
-    if (enable && sf && mpctx->demuxer)
-        demux_set_replay_anchor(mpctx->demuxer, mpctx->starfish_preroll, MP_NOPTS_VALUE);
+    mpctx->starfish_preroll = enable ? mode : SF_PREROLL_OFF;
+    if (mode && sf && mpctx->demuxer)
+        demux_set_replay_anchor(mpctx->demuxer, enable, MP_NOPTS_VALUE);
     if (sf)
-        vo_control(mpctx->video_out, VOCTRL_SET_STARFISH_PREROLL, &mpctx->starfish_preroll);
+        vo_control(mpctx->video_out, VOCTRL_SET_STARFISH_PREROLL, &enable);
     if (mpctx->starfish_preroll_wait) {
         mpctx->starfish_preroll_wait = false;
         mp_notify(mpctx, MP_EVENT_CACHE_UPDATE, NULL);
@@ -513,7 +514,9 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek, bool replay)
     // During cache recovery, keep both outputs paused until the video
     // decoder has received the flush and its exact segment target.
     reset_playback(mpctx, replay);
-    set_starfish_preroll(mpctx, !replay);
+    // The initial --start seek runs before entering the playloop.
+    enum starfish_preroll mode = mpctx->in_playloop ? SF_PREROLL_SEEK : SF_PREROLL_PLAY;
+    set_starfish_preroll(mpctx, replay ? SF_PREROLL_OFF : mode);
 
     demux_block_reading(mpctx->demuxer, false);
     for (int t = 0; t < mpctx->num_tracks; t++) {
@@ -938,7 +941,7 @@ static void handle_update_cache(struct MPContext *mpctx)
     }
     if (mpctx->starfish_preroll && (!starfish || !opts->cache_pause || target <= 0 ||
                                    mpctx->play_dir < 0 || mpctx->video_status >= STATUS_DRAINING))
-        set_starfish_preroll(mpctx, false);
+        set_starfish_preroll(mpctx, SF_PREROLL_OFF);
 
     if (mpctx->starfish_preroll) {
         need_wait = false;
@@ -963,7 +966,7 @@ static void handle_update_cache(struct MPContext *mpctx)
                 mpctx->starfish_cache_pts = pts;
                 // The AO may still be opening. Check its type at audio start.
                 mpctx->starfish_trimmed_start = true;
-                set_starfish_preroll(mpctx, false);
+                set_starfish_preroll(mpctx, SF_PREROLL_OFF);
             } else if (!mpctx->starfish_preroll_wait) {
                 vo_control(mpctx->video_out, VOCTRL_SHOW_STARFISH_PREROLL, NULL);
                 mpctx->starfish_preroll_wait = true;

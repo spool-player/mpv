@@ -7420,6 +7420,25 @@ static void hold_front(struct priv *p, int64_t now)
         range->held_ns = now;
 }
 
+// Before the demuxer knows the film's rate, give one connection a second
+// per piece. Measure just this body, so a small header or index that took
+// a while to arrive does not prejudice the next request.
+static bool slow_opening_body(const struct priv *p, int64_t now)
+{
+    for (int n = -1; n < p->num_requests; n++) {
+        const struct dynamic_request *r = n < 0 ? NULL : &p->requests[n];
+        const struct curl_handle_ref *ref = r ? &r->ref : &p->primary_ref;
+        if (!ref->pool || !ref->first_byte_ns || ref->blocked || (r && !r->range))
+            continue;
+        int64_t age = now - ref->first_byte_ns;
+        uint64_t size = r ? ref->received + (r->length - r->fetch_pos)
+                          : p->primary_end - p->request_start;
+        return age >= MP_TIME_MS_TO_NS(250) && ref->received < size &&
+               ref->received < MP_TIME_NS_TO_S(age) * size;
+    }
+    return false;
+}
+
 static void fill_dynamic(struct priv *p)
 {
     if (p->leaving)
@@ -7523,18 +7542,22 @@ static void fill_dynamic(struct priv *p)
     // The opening 256 KiB includes TCP slow start. Give the body a
     // quarter second and leave a single socket alone if it builds reserve.
     int64_t age = now - p->primary_ref.first_byte_ns;
+    bool unknown = !p->played && p->ctx->media_bitrate <= 0;
     if (p->nearby && p->lane_limit > 1 && !p->ctx->playback_paused &&
         !p->ctx->background_network && !p->ctx->configured.app_hidden &&
         atomic_load_explicit(&p->ctx->active_streams, memory_order_relaxed) == 1 &&
         ((p->played && p->ctx->playback_state.paused_for_cache) ||
+         (unknown && slow_opening_body(p, now)) ||
          (age >= MP_TIME_MS_TO_NS(250) && age <= MP_TIME_S_TO_NS(1) &&
           p->ctx->buffer_seconds < .25 && p->body_rate > 0 &&
           p->body_rate < 1.3 * p->ctx->media_bitrate / 8)))
     {
         // Size the first batch from the measured lane. If the whole
         // line is slow, opening eight sockets at once only adds load.
-        p->nearby_requests = MPMAX(2, mp_curl_connection_count(p->lane_limit,
-            p->ctx->media_bitrate, shortest_rtt_ms(p), p->ttfb_ms, 0, p->body_rate));
+        // With no demand estimate, let the ordinary startup ramp run.
+        p->nearby_requests = unknown ? p->lane_limit :
+            MPMAX(2, mp_curl_connection_count(p->lane_limit, p->ctx->media_bitrate,
+                                             shortest_rtt_ms(p), p->ttfb_ms, 0, p->body_rate));
         p->startup = true;
         p->startup_ns = now;
     }

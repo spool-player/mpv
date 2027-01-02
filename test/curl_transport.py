@@ -2914,6 +2914,18 @@ class CurlTransport(unittest.TestCase):
             # One connection is left, and the slow range needs it for 3 s.
             self.assertLess(again[0] - failed[0][1], 6)
 
+    def test_slow_nearby_body_before_the_film_rate_is_known(self):
+        # The header alone takes eight seconds. Start the next piece
+        # alongside it, before a completed request or a picture can help.
+        with Origin(size=8 << 20, latency=.003, per_lane=32 << 10) as origin, \
+                contextlib.closing(Player(LIBRARY)) as player:
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 5
+            while not any(start == origin.requests[0][1] for start, end in origin.requests):
+                self.assertLess(time.monotonic(), deadline, origin.requests)
+                time.sleep(.02)
+            self.assertEqual(player.get("curl-transport-metrics")["finished-requests"], 0)
+
     def test_fast_nearby_film_starts_on_one_connection(self):
         options = {"curl-buffer-size": "4MiB", "curl-max-request-size": "1MiB",
                    "curl-parallel-requests": "16"}
@@ -4830,7 +4842,9 @@ class CurlTransport(unittest.TestCase):
             subtitle.payload = b"".join(b"%d\n00:%02d:%02d,000 --> 00:%02d:%02d,500\n%s\n\n" %
                                         (n + 1, n // 60, n % 60, n // 60, n % 60, b"line " * 400) for n in range(2000))
             player.command("loadfile", film.url)
-            player.wait_for_connection()
+            # At 32 KiB/s the opening MiB takes eight seconds even on four
+            # sockets, plus the initial single request and the seek back.
+            player.wait_for_connection(timeout=15)
             playing = player.get("curl-transport-metrics")["stream-id"]
             player.command_async(1, "sub-add", subtitle.url)
             measured = set()

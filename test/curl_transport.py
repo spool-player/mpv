@@ -1272,18 +1272,19 @@ class CurlTransport(unittest.TestCase):
                 waiting = stack.enter_context(socket.socket())
                 waiting.setblocking(False)
                 waiting.connect_ex(deaf.getsockname())
-            for jump in (False, True):
+            for jump, dead in ((False, False), (True, False), (True, True)):
                 options = {"curl-fixed-requests": 1 if jump else 4, "curl-http-mode": "http1",
                            "curl-max-request-size": "1MiB", "demuxer": "rawaudio",
-                           "demuxer-rawaudio-rate": 48000, "demuxer-max-bytes": "1MiB"}
-                with self.subTest(jump=jump), \
+                           "demuxer-rawaudio-rate": 48000, "demuxer-max-bytes": "1MiB",
+                           "ao-null-untimed": "no"}
+                with self.subTest(jump=jump, dead=dead), \
                         Origin(size=24 << 20, latency=.002, per_lane=4 << 20, etag='"file"', nagle=False) as origin, \
                         contextlib.closing(Player(LIBRARY, **options)) as player:
                     origin.payload = origin.pcm
                     origin.single_use = jump
                     place = 256 << 10
                     if not jump:
-                        network.lose_connect(1, deaf.getsockname()[1])
+                        network.lose_connects(1, deaf.getsockname()[1], 1)
                     player.configure(1, max_requests=4, http_mode=2, direct_file=True)
                     player.command("loadfile", origin.url)
                     deadline = time.monotonic() + 10
@@ -1291,17 +1292,26 @@ class CurlTransport(unittest.TestCase):
                         while not (player.get("time-pos") or 0) > 0:
                             self.assertLess(time.monotonic(), deadline)
                             time.sleep(.01)
+                        # What is asked for before the jump must not count.
+                        while (player.get("curl-transport-metrics") or {}).get("active-requests"):
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(.002)
                         place = 20 << 20
-                        network.lose_connect(0, deaf.getsockname()[1])
+                        network.lose_connects(0, deaf.getsockname()[1], 9 if dead else 1)
                         player.command("seek", place / (48000 * 4), "absolute+exact")
-                    while not network.connect_lost():
+                    while not network.connects_lost():
                         self.assertLess(time.monotonic(), deadline)
                         time.sleep(.002)
                     lost = time.monotonic()
+                    if dead:
+                        time.sleep(.9)
+                        self.assertEqual(network.connects_lost(), 2)
+                        network.lose_connects(0, 0, 0)
+                        continue
                     while not any(start <= place < end for start, end in list(origin.requests)):
                         self.assertLess(time.monotonic(), lost + 8)
                         time.sleep(.002)
-                    self.assertLess(time.monotonic() - lost, 1)
+                    self.assertLess(time.monotonic() - lost, .9)
 
     def test_old_path_closes_while_the_new_one_serves(self):
         if self.run_with_network_hook():
@@ -5583,24 +5593,30 @@ class CurlTransport(unittest.TestCase):
                 self.assertEqual(result["metrics"]["retry-attempts"], 0)
                 self.assertLessEqual(origin.connections, 3)
 
-    def test_a_slow_machine_opens_tls_connections_once(self):
-        if self.run_with_network_hook():
+    def test_a_connect_sent_late_is_not_a_lost_one(self):
+        # The network thread is held for a second between opening the socket
+        # and connecting it. The server answers in time after that.
+        if self.repeated_far_away(50) or self.run_with_network_hook():
             return
-        ctypes.CDLL(None).hold_each_connect(1)
-        with tempfile.TemporaryDirectory() as directory:
-            tls = pathlib.Path(directory)
-            make_certificate(tls)
-            options = {"curl-fixed-requests": 6, "curl-parallel-requests": 8, "curl-http-mode": "http1",
-                       "curl-spare-connections": 0, "curl-max-request-size": "256KiB",
-                       "demuxer": "rawaudio", "demuxer-rawaudio-rate": 192000, "demuxer-rawaudio-channels": "7.1",
-                       "tls-ca-file": tls / "cert.pem", "tls-verify": "yes"}
-            with Origin(size=12 << 20, tls=tls, latency=.002, per_lane=0, handshake_delay=.3, etag='"film"',
-                        nagle=False) as origin, \
-                    contextlib.closing(Player(LIBRARY, **options)) as player:
-                origin.payload = origin.pcm
-                result = player.play(origin.url, timeout=30)
-                self.assertEqual(result["metrics"]["retry-attempts"], 0)
-                self.assertLessEqual(origin.connections, 7)
+        options = {"curl-fixed-requests": 1, "curl-http-mode": "http1", "curl-max-request-size": "1MiB",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000, "demuxer-max-bytes": "1MiB"}
+        with Origin(size=24 << 20, latency=0, per_lane=4 << 20, etag='"film"', nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            origin.single_use = True
+            player.configure(1, max_requests=4, http_mode=2, direct_file=True)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 20
+            while not (player.get("time-pos") or 0) > 0:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            ctypes.CDLL(None).hold_each_connect(1)
+            player.command("seek", 100, "absolute+exact")
+            place = 100 * 48000 * 4
+            while not any(start <= place < end for start, end in list(origin.requests)):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            self.assertEqual(player.get("curl-transport-metrics")["retry-attempts"], 0)
 
     def test_a_slow_machine_opens_a_film(self):
         # Each connection holds up the network thread for so long that it looks

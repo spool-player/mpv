@@ -3465,12 +3465,16 @@ class CurlTransport(unittest.TestCase):
                     nagle=False) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
             origin.payload = origin.pcm
             target = 200 * 192000 * 4 - (1 << 20)
-            dead, fresh = set(), []
+            # Not by the port: a new connection can get that of a dead one.
+            old, fresh, jumped = set(), [], threading.Event()
 
             def silent(handler, start):
-                if dead and start >= target and handler.client_address not in dead:
+                if not jumped.is_set():
+                    old.add(handler)
+                    return False
+                if start >= target and handler not in old:
                     fresh.append(start)
-                return handler.client_address in dead
+                return handler in old
 
             origin.silent = silent
             player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=90000000.)
@@ -3481,8 +3485,7 @@ class CurlTransport(unittest.TestCase):
             while sum(origin.peers.count(peer) >= 3 for peer in set(origin.peers)) < 12:
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.02)
-            with origin.lock:
-                dead.update(origin.peers)
+            jumped.set()
             player.command("seek", 200, "absolute+exact")
             while len(fresh) < 4:
                 self.assertLess(time.monotonic(), deadline)

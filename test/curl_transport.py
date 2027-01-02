@@ -2344,6 +2344,7 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(origin.requests[attempts[0]], (tail, tail + (16 << 10)))
             self.assertEqual(origin.if_ranges[attempts[0]], '"v1"')
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_probe_gets_a_short_first_refill(self):
         # The learned parallel batch needs a path outside the nearby
         # single-connection opening.
@@ -2821,6 +2822,180 @@ class CurlTransport(unittest.TestCase):
                     if not refuse:
                         index = origin.requests.index((offset, first + (256 << 10)))
                         self.assertEqual(origin.if_ranges[index], '"film"')
+
+    def partial_reply(self, origin, handler, start, end, sent=0):
+        # The headers of a whole reply, and only the first bytes of its body.
+        handler.send_response(206)
+        handler.send_header("ETag", origin.etag)
+        handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+        handler.send_header("Content-Length", str(end - start))
+        handler.end_headers()
+        handler.wfile.write(origin.payload[start:start + sent])
+        handler.wfile.flush()
+
+    def play_to_file(self, origin, timeout=20, **options):
+        # Every byte in order, not just as many of them.
+        with tempfile.TemporaryDirectory() as tmp:
+            output = pathlib.Path(tmp) / "actual.pcm"
+            options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "65536", "ao": "pcm",
+                       "ao-pcm-file": output, "ao-pcm-waveheader": "no", "audio-format": "s16",
+                       **options}
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.configure(1, max_requests=4, http_mode=2, direct_file=True,
+                                 delivery_bitrate=2097152.)
+                result = player.play(origin.url, timeout=timeout)
+            self.assertTrue(output.read_bytes() == origin.payload, origin.requests)
+            return result
+
+    def test_slow_nearby_answers_are_not_asked_for_twice(self):
+        # A busy server takes time to find each piece, then sends it all.
+        with Origin(size=8 << 20, latency=.002, per_lane=0, etag='"film"') as origin:
+            origin.payload = origin.pcm
+
+            def lookup(handler, start, end):
+                if start >= 1 << 20:
+                    time.sleep(.5)
+
+            origin.range_response = lookup
+            result = self.play_to_file(origin, **{"curl-max-request-size": "4MiB"})
+            self.assertEqual(result["metrics"]["competing-requests"], 0, origin.requests)
+            self.assertEqual(sum(end - start for start, end in origin.requests), len(origin.payload))
+
+    def test_a_waking_disk_nearby_costs_one_more_request(self):
+        # It falls asleep twice. Nobody else has the piece any sooner.
+        with Origin(size=6 << 20, latency=.002, per_lane=0, etag='"film"') as origin:
+            origin.payload = origin.pcm
+            asleep = {1 << 20, 4 << 20}
+            awake = {}
+
+            def disk(handler, start, end):
+                for place in asleep:
+                    if start <= place < end:
+                        ready = awake.setdefault(place, time.monotonic() + 2)
+                        time.sleep(max(0, ready - time.monotonic()))
+
+            origin.range_response = disk
+            self.play_to_file(origin)
+            for place in asleep:
+                self.assertLessEqual(sum(a <= place < b for a, b in origin.requests), 2, origin.requests)
+            self.assertLessEqual(sum(b - a for a, b in origin.requests), len(origin.payload) + (512 << 10))
+
+    def play_nearby(self, origin, timeout=30, progress=None, **options):
+        # In real time, with room for most of the film.
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "65536", "ao-null-untimed": "no",
+                   "demuxer-max-bytes": "8MiB", "demuxer-readahead-secs": "60", "speed": "4",
+                   "audio-pitch-correction": "no", **options}
+        with contextlib.closing(Player(LIBRARY, **options)) as player:
+            player.configure(1, max_requests=4, http_mode=2, direct_file=True, delivery_bitrate=2097152.)
+            result = player.play(origin.url, timeout=timeout, progress=progress)
+        self.assertEqual(result["metrics"]["consumer-delivered-bytes"], len(origin.payload))
+        return result
+
+    def test_a_nearby_film_that_ran_dry_moves_as_soon_as_its_opening_is_there(self):
+        # Of a light film the beginning of the opening is enough to play. It
+        # stands while both replies pause, and never again after them.
+        with Origin(size=1 << 20, latency=.002, per_lane=0, etag='"film"') as origin:
+            origin.payload = origin.pcm
+            complete, stood = [], []
+
+            def stalled(handler, start, end):
+                if start >= 256 << 10:
+                    return False
+                sent = 0 if start else 192 << 10
+                self.partial_reply(origin, handler, start, end, sent)
+                time.sleep(3)
+                complete.append(time.monotonic())
+                handler.wfile.write(origin.payload[start + sent:end])
+                return True
+
+            origin.range_response = stalled
+            result = self.play_nearby(origin, speed=1, progress=lambda player, position: stood.append(
+                (time.monotonic(), player.get("paused-for-cache"))))
+            self.assertEqual(sum(a < 256 << 10 for a, _ in origin.requests), 2, origin.requests)
+            dry = [when for when, paused in stood if paused]
+            self.assertTrue(dry and dry[0] < complete[0], stood)
+            self.assertLess(dry[-1] - complete[0], 1)
+
+    def play_without_a_rate(self, origin, **options):
+        # The opening stops within the header. Until it goes on nobody knows
+        # the rate of the film, and the other connections fill the queue.
+        with tempfile.TemporaryDirectory() as tmp:
+            output = pathlib.Path(tmp) / "actual.pcm"
+            options = {"ao": "pcm", "ao-pcm-file": output, "ao-pcm-waveheader": "no",
+                       "audio-format": "s16", **options}
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.configure(1, max_requests=4, http_mode=2, direct_file=True)
+                result = player.play(origin.url, timeout=25)
+            self.assertTrue(output.read_bytes() == origin.pcm, origin.requests)
+        self.assertEqual(result["metrics"]["competing-requests"], 1)
+        self.assertGreaterEqual(result["metrics"]["peak-active-requests"], 3)
+        return result["seconds"]
+
+    def test_an_unanswered_copy_of_the_opening_does_not_end_the_film(self):
+        # Others are served meanwhile. That must not look like a connection
+        # which the server keeps waiting: nobody takes up a retry of a copy.
+        with Origin(size=8 << 20, latency=.002, per_lane=0, etag='"film"') as origin:
+            copied, done = threading.Event(), threading.Event()
+            self.addCleanup(done.set)
+
+            def reply(handler, start, end):
+                if start == 20:
+                    copied.set()
+                    done.wait(25)
+                    handler.close_connection = True
+                    return True
+                if start:
+                    return False
+                self.partial_reply(origin, handler, start, end, 20)
+                copied.wait(10)
+                time.sleep(3)
+                handler.wfile.write(origin.payload[20:end])
+                return True
+
+            origin.range_response = reply
+            # Too little for the header and what the demuxer reads with it.
+            seconds = self.play_without_a_rate(origin, **{"curl-buffer-size": "1MiB"})
+            self.assertTrue(copied.is_set())
+            self.assertLess(seconds, 10)
+
+    def test_the_copy_of_the_opening_outlives_the_first_reply(self):
+        # The first connection breaks while the second one already delivers.
+        # Nothing is asked for a third time unless that one breaks as well.
+        for both in False, True:
+            with self.subTest(both=both), \
+                    Origin(size=3 << 20, latency=.002, per_lane=0, etag='"film"') as origin:
+                origin.payload = origin.pcm
+                delivering = threading.Event()
+
+                def reply(handler, start, end):
+                    if start >= 256 << 10 or len([r for r in origin.requests if r[0] < 256 << 10]) > 2:
+                        return False
+                    self.partial_reply(origin, handler, start, end, 16384 if start else 65536)
+                    if start:
+                        delivering.set()
+                        time.sleep(.15)
+                        if not both:
+                            handler.wfile.write(origin.payload[start + 16384:end])
+                        handler.close_connection = both
+                    else:
+                        delivering.wait(4)
+                        time.sleep(.075)
+                        handler.close_connection = True
+                    return True
+
+                origin.range_response = reply
+                self.play_to_file(origin)
+                opening = [r for r in origin.requests if r[0] < 256 << 10]
+                self.assertEqual(len(opening), 3 if both else 2, origin.requests)
+
+    def test_a_nearby_film_that_ran_dry_goes_on_with_several_connections(self):
+        # One connection carries a third of the film. Near by it starts alone.
+        with Origin(size=6 << 20, latency=.002, per_lane=350 << 10, etag='"film"', nagle=False) as origin:
+            origin.payload = origin.pcm
+            result = self.play_nearby(origin, timeout=40, **{"curl-buffer-size": "4MiB"})
+            metrics = result["metrics"]
+            self.assertGreaterEqual(metrics["peak-active-requests"], 3)
+            self.assertEqual(origin.active, 0)
 
     def test_a_learned_single_connection_does_not_wait_out_a_stall(self):
         # The count and the waiting time come from another evening.

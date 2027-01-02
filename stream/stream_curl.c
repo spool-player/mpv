@@ -5529,6 +5529,12 @@ static void cancel_primary_suffix(struct priv *p)
     }
 }
 
+// The first reply broke off while its copy had the rest on the way.
+static bool copy_goes_on(const struct priv *p)
+{
+    return p->primary_suffix.request && !p->primary_ref.pool;
+}
+
 static void start_request(struct priv *p)
 {
     cancel_primary_suffix(p);
@@ -6391,6 +6397,15 @@ static bool ask_anew(struct curl_handle_ref *ref)
     if (ref->kind == CURL_HANDLE_DYNAMIC) {
         struct dynamic_request *request = (struct dynamic_request *)ref;
         struct range_desc *range = request->range;
+        if (range == &p->primary_suffix) {
+            bool alone = copy_goes_on(p);
+            cancel_primary_suffix(p);
+            if (alone) {
+                p->request_start += p->request_received;
+                start_request(p);
+            }
+            return true;
+        }
         cut_transfer(ref);
         request->range = NULL;
         if (range && range->challenger && (range->challenger == request || range->request == request)) {
@@ -6528,7 +6543,7 @@ static void leave_unanswered_connections(struct priv *p, int64_t now)
     for (int n = -1; n < p->num_requests; n++) {
         struct dynamic_request *r = n < 0 ? NULL : &p->requests[n];
         struct curl_handle_ref *ref = r ? &r->ref : &p->primary_ref;
-        if (!ref->pool)
+        if (!ref->pool || (r && r->range == &p->primary_suffix))
             continue;
         if ((r && (!r->range || r->range->challenger)) || ref->first_byte_ns)
             return;
@@ -6548,7 +6563,7 @@ static void leave_unanswered_connections(struct priv *p, int64_t now)
     for (int n = 0; n < p->num_requests; n++) {
         struct dynamic_request *r = &p->requests[n];
         struct range_desc *range = r->range;
-        if (!r->ref.pool)
+        if (!r->ref.pool || range == &p->primary_suffix)
             continue;
         cut_transfer(&r->ref);
         r->range = NULL;
@@ -6588,7 +6603,8 @@ static void release_queued_connections(struct priv *p, int64_t now)
     for (int n = 0; n < p->num_requests; n++) {
         struct dynamic_request *r = &p->requests[n];
         struct range_desc *range = r->range;
-        if (!r->ref.pool || !range || range->challenger || r->ref.first_byte_ns ||
+        if (!r->ref.pool || !range || range == &p->primary_suffix || range->challenger ||
+            r->ref.first_byte_ns ||
             p->served_ranges - r->served_at_start < served || now - r->ref.started_ns < wait)
             continue;
         // A delayed reply on an admitted connection is not a server
@@ -6638,13 +6654,16 @@ static bool reused_connection(CURL *curl)
 
 // A router may silently forget every idle connection together. A seek or
 // a single lane has no competing request to tell us the route still works.
-// Give the server at least three seconds. Never interrupt a new handshake.
+// Keep the longer grace unless the only nearby lane is about to run
+// dry. Never interrupt a new handshake.
 static bool silent_reuse(struct curl_handle_ref *ref, int64_t now)
 {
     struct priv *p = ref->p;
     double usual = MPMAX(p->ttfb_ms, p->connect_rtt_ms);
+    bool urgent = ref->kind == CURL_HANDLE_DYNAMIC && p->nearby &&
+                  p->selected_requests == 1 && p->ctx->buffer_seconds < 1;
     if (!ref->pool || ref->first_byte_ns ||
-        now - ref->started_ns < MP_TIME_MS_TO_NS(MPMAX(3000, 6 * usual)) ||
+        now - ref->started_ns < MP_TIME_MS_TO_NS(MPMAX(urgent ? 800 : 3000, 6 * usual)) ||
         !reused_connection(ref->handle))
         return false;
     // A slow stream on a busy multiplexed socket says nothing about
@@ -6801,7 +6820,10 @@ static bool rescue_nearby(struct priv *p, struct range_desc *head, int64_t now)
         return false;
     struct dynamic_request *r = head ? head->request : NULL;
     const struct curl_handle_ref *ref = r ? &r->ref : &p->primary_ref;
-    if (!ref->pool || ref->blocked || (!r && (!p->response_ok || p->primary_suffix.rescued)))
+    // A queued GET can wait for the disk. Until its first byte only
+    // the normal connection and unanswered-request timers apply.
+    if (!ref->pool || ref->blocked || (r && !ref->first_byte_ns) ||
+        (!r && (!p->response_ok || p->primary_suffix.rescued)))
         return false;
     uint64_t left = r ? r->length - r->fetch_pos
                       : p->primary_end - p->request_start - p->request_received;
@@ -6818,7 +6840,8 @@ static bool rescue_nearby(struct priv *p, struct range_desc *head, int64_t now)
     // connection carrying the body. Start the clock at that reply.
     int64_t progress = r ? ref->last_progress_ns
                          : MPMAX(ref->last_progress_ns, p->primary_response_ns);
-    if (!left || (!trickle && now - progress < MP_TIME_MS_TO_NS(250)))
+    if (!left || (!trickle && (p->ctx->buffer_seconds >= 1 ||
+                               now - progress < MP_TIME_MS_TO_NS(250))))
         return false;
 #if HAVE_SOCKET_PROBES
     // A busy receiver may simply not have read what has arrived.
@@ -6981,7 +7004,7 @@ static void grow_ranges(struct priv *p)
         ranges[n] = p->ranges[(p->range_head + n) % count];
     for (int n = 0; n < p->num_requests; n++) {
         struct dynamic_request *request = &p->requests[n];
-        if (request->range) {
+        if (request->range && request->range != &p->primary_suffix) {
             int index = request->range - p->ranges;
             request->range = &ranges[(index + count - p->range_head) % count];
         }
@@ -8576,7 +8599,9 @@ static void fallback_dynamic(struct priv *p)
 {
     if (!p->dynamic_started)
         return;
-    if (p->held_primary_ns)
+    if (copy_goes_on(p))
+        p->request_start += p->request_received;
+    if (p->held_primary_ns || copy_goes_on(p))
         start_request(p);
     bool resume_primary =
         p->primary_done &&
@@ -8846,9 +8871,11 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
     request->range = NULL;
     if (range == &p->primary_suffix) {
         range->request = NULL;
-        if (code == CURLE_OK && request->response_ok && request->fetch_pos == request->length &&
-            !aborted && !p->stream_error && p->primary_ref.pool) {
-            cut_transfer(&p->primary_ref);
+        if (aborted || p->stream_error)
+            return;
+        if (code == CURLE_OK && request->response_ok && request->fetch_pos == request->length) {
+            if (p->primary_ref.pool)
+                cut_transfer(&p->primary_ref);
             mp_mutex_lock(&p->mtx);
             size_t left = range->end - p->request_start - p->request_received;
             ring_commit(p, left);
@@ -8857,6 +8884,9 @@ static void on_dynamic_done(struct dynamic_request *request, CURLcode code)
             mp_mutex_unlock(&p->mtx);
             p->ctx->rescues_won++;
             on_done(p, CURLE_OK);
+        } else if (!p->primary_ref.pool) {
+            p->request_start += p->request_received;
+            start_request(p);
         }
         return;
     }
@@ -8973,8 +9003,12 @@ static void log_curl_error(struct priv *p, const char *what, CURLcode code)
 
 static void on_done(struct priv *p, CURLcode code)
 {
-    cancel_primary_suffix(p);
     bool aborted = atomic_load_explicit(&p->aborted, memory_order_relaxed);
+    // Its copy is already receiving the rest. on_dynamic_done() goes on.
+    if (code != CURLE_OK && !aborted && copy_goes_on(p) && p->primary_suffix.request->response_ok &&
+        p->request_start + p->request_received < p->primary_end)
+        return;
+    cancel_primary_suffix(p);
 
     char *redirect = p->redirect;
     p->redirect = NULL;

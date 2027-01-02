@@ -2298,7 +2298,10 @@ class CurlTransport(unittest.TestCase):
                 closing.join(10)
                 self.assertFalse(closing.is_alive(), "closing hangs")
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_missing_seek_tail_gets_the_next_free_lane(self):
+        if self.repeated_far_away(20):
+            return
         # After the probe the first three ranges are 64 KiB each. Hold
         # the last 16 KiB of the third while the earlier lanes finish.
         tail = None
@@ -4969,7 +4972,10 @@ class CurlTransport(unittest.TestCase):
             self.assertTrue(versions[-1][0].startswith("1.1"), versions)
             self.assertEqual(second["metrics"]["selected-requests"], 1)
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_http2_failure_during_a_jump_starts_http1_with_its_own_count(self):
+        if self.repeated_far_away(20):
+            return
         if not shutil.which("nghttpx") or not shutil.which("openssl"):
             self.skipTest("nghttpx and openssl are required to serve HTTP/2")
         for learned in (3, None):
@@ -4994,7 +5000,9 @@ class CurlTransport(unittest.TestCase):
                       "demand-bps": 1536000, "winner": 1}
             prior = {**sample, "requests": learned, "http-version": 11,
                      "updated-at-ms": sample["updated-at-ms"] - 1000}
-            player.configure(1, max_requests=12, delivery_bitrate=1536000.,
+            # Configure TCP here since configure also sets the HTTP mode.
+            # The two delayed hops would otherwise trigger automatic slow-origin handling.
+            player.configure(1, max_requests=12, http_mode=1, delivery_bitrate=1536000.,
                              primary_origin=url.rsplit("/", 1)[0],
                              transport_samples=[sample, prior] if learned else [sample])
             via = threading.local()
@@ -5019,6 +5027,9 @@ class CurlTransport(unittest.TestCase):
                 fallback.wait(8)
 
             def jump(current):
+                # At 20 ms the file can load before the probe finishes.
+                # Jump from an established batch, after the probe and two ranges.
+                self.wait(lambda: current.get("curl-transport-metrics")["finished-requests"] >= 3, 3)
                 self.assertEqual(current.get("curl-transport-metrics")["selected-requests"], 12)
                 current.command("seek", 100, "absolute+exact")
                 self.assertTrue(fallback.wait(10), held)
@@ -5078,7 +5089,10 @@ class CurlTransport(unittest.TestCase):
             counts = [m["selected-requests"] for _, m in player.play(origin.url)["samples"]]
             self.assertLess(next((n for n in counts if n > 1), 1), 16)
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_an_http2_answer_keeps_the_count_http1_learned(self):
+        if self.repeated_far_away(20):
+            return
         # Automatic begins with HTTP/2. The server answers late and its first
         # piece is too slow for the film, so it goes on with HTTP/1.1.
         if not shutil.which("nghttpx") or not shutil.which("openssl"):

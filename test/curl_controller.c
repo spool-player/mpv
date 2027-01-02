@@ -794,6 +794,8 @@ static void only_recent_delivery_earns_a_larger_piece(void)
     assert(!mp_curl_drain_tail(&flight, SECOND + 4 * rtt, rtt, 1024, SECOND));
     // It has rested, and a round trip ago it was asked again.
     assert(mp_curl_drain_tail(&flight, SECOND + 4 * rtt, rtt, 1024, SECOND + 3 * rtt));
+    // The server may think for more than a round trip before it answers.
+    assert(mp_curl_drain_tail(&flight, SECOND + 4 * rtt, rtt, 1024, SECOND + 3 * rtt / 2));
     assert(mp_curl_restart_piece(2 * MIB, MIB, busy, busy + 15 * idle, 16) == 64 * 1024);
     assert(mp_curl_flight_bytes(&flight, SECOND + 2 * rtt, rtt) == busy);
     assert(mp_curl_flight_bytes(&flight, SECOND + 4 * rtt, rtt) == busy / 2);

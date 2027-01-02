@@ -314,8 +314,9 @@ bool mp_curl_drain_tail(const struct mp_curl_flight *flight, int64_t now, int64_
     // connection if its old answer can finish in four of its flights.
     // A new one needs as many round trips for its first, smallest one.
     // One that has rested owes nothing before the answer to its last request.
+    // That may take a slow server one round trip, and a new connection three.
     return flight && rtt > 0 && flight->last_ns &&
-           (!cold(flight, now, rtt) || now - asked_ns <= 2 * rtt) &&
+           (!cold(flight, now, rtt) || now - asked_ns <= 3 * rtt) &&
            remaining <= mp_curl_flight_best(flight, now, rtt) * 4;
 }
 

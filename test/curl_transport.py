@@ -3223,8 +3223,9 @@ class CurlTransport(unittest.TestCase):
                 {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
             player.command("loadfile", origin.url)
             deadline = time.monotonic() + 30
+            # One or two small pieces at a time replace what is played.
             while ((player.get("demuxer-cache-state") or {}).get("fw-bytes") or 0) < 31 << 20 or \
-                    player.get("curl-transport-metrics")["active-requests"]:
+                    player.get("curl-transport-metrics")["active-requests"] > 2:
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.05)
             player.command("seek", 200, "absolute+exact")

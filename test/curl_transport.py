@@ -1762,12 +1762,19 @@ class CurlTransport(unittest.TestCase):
             player.play(origin.url, loaded=pause, timeout=26)
 
     def opening_requests_during_pause(self, offset, fixed=False):
+        # The automatic cases use a 20 ms round trip. On a nearby path
+        # one connection is enough and there is no batch to exercise.
         options = {"initial_requests": 4, "delivery_bitrate": 6144000,
                    "cache-pause-initial": "yes", "cache-pause-wait": "1",
                    "demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
                    "demuxer-max-bytes": "4MiB", "demuxer-readahead-secs": "5"}
         if fixed:
             del options["initial_requests"], options["delivery_bitrate"]
+        else:
+            # Keep the three 64 KiB ranges after the probe the same size
+            # as the reserve grows. Otherwise a larger batch can hide a
+            # failure to refill after the first range reaches the reader.
+            options["curl-buffer-size"] = "1MiB"
         with Origin(size=4 << 20, latency=.01, per_lane=4 << 20,
                     pause=(offset, .6)) as origin, \
                 contextlib.closing(Player(LIBRARY, **options)) as player:
@@ -1787,7 +1794,10 @@ class CurlTransport(unittest.TestCase):
             self.assertTrue(any(offset > 256 << 10 for offset in early))
             return set(early)
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_opening_batch_waits_for_the_missing_head(self):
+        if self.repeated_far_away(20):
+            return
         self.assertLessEqual(len(self.opening_requests_during_pause(256 << 10)), 4)
 
     def test_fixed_count_protects_the_opening_batch_too(self):
@@ -2052,7 +2062,10 @@ class CurlTransport(unittest.TestCase):
                 origin.reject = hold
                 player.play(origin.url, loaded=resize, timeout=15)
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_opening_refills_after_the_first_range(self):
+        if self.repeated_far_away(20):
+            return
         # A late tail must not idle the lanes that delivered the head.
         self.assertGreater(len(self.opening_requests_during_pause(384 << 10)), 4)
 

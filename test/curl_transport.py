@@ -1108,11 +1108,13 @@ class CurlTransport(unittest.TestCase):
     def test_a_server_busy_for_a_moment_keeps_its_connections(self):
         # 503 can mean one connection too many, or just now. The film asks
         # again beside what was let in, and then it and the next one have all.
+        # It does so only with film in hand, so this one plays in real time.
         options = {"curl-fixed-requests": "4", "curl-http-mode": "http1", "demuxer": "rawaudio",
-                   "demuxer-rawaudio-rate": "192000"}
+                   "demuxer-rawaudio-rate": "384000", "ao-null-untimed": "no",
+                   "demuxer-max-bytes": "8MiB", "demuxer-readahead-secs": "5"}
         for closed_early in (False, True):
             with self.subTest(closed_early=closed_early), \
-                    Origin(size=12 << 20, latency=.02, per_lane=2 << 20, etag='"film"') as origin:
+                    Origin(size=12 << 20, latency=.02, per_lane=5 << 19, etag='"film"') as origin:
                 origin.payload = origin.pcm
                 refused, counts = [], []
 
@@ -1149,6 +1151,28 @@ class CurlTransport(unittest.TestCase):
             with contextlib.closing(Player(LIBRARY, **options)) as player:
                 player.play(origin.url, timeout=10, until=lambda metrics: metrics["received-bytes"] > 8 << 20)
             self.assertEqual(origin.excess_connections, tried)
+
+    def test_no_try_at_a_busy_server_without_film_in_hand(self):
+        # A refused one costs time. The film gains a third of a second per
+        # second here, and after the jump it begins with nothing.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "192000", "ao-null-untimed": "no",
+                   "demuxer-max-bytes": "8MiB", "demuxer-readahead-secs": "5"}
+        with Origin(size=64 << 20, latency=.02, per_lane=1 << 20, etag='"film"',
+                    connection_limit=1, excess=503) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            player.command("loadfile", origin.url)
+            self.wait(lambda: origin.excess_connections >= 3, 5)
+            time.sleep(1)
+            player.command("seek", 40, "absolute+exact")
+            jumped = time.monotonic()
+            # Its new connection can be refused while the old one closes.
+            time.sleep(.4)
+            opening = origin.excess_connections
+            self.wait(lambda: origin.excess_connections > opening, 12)
+            in_hand = player.get("demuxer-cache-duration") or 0
+            self.assertTrue(in_hand > .8 or time.monotonic() - jumped > 5, in_hand)
 
     def test_a_try_that_costs_the_connection_in_use_is_the_last(self):
         # Busy at first. Later a newer connection ends the older one, which

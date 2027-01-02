@@ -2774,25 +2774,34 @@ class CurlTransport(unittest.TestCase):
                 self.assertEqual(result["metrics"]["peak-active-requests"], 1)
                 self.assertGreaterEqual(max(b - a for a, b in origin.requests), 256 << 10)
 
-    def test_nearby_film_with_slow_replies_keeps_playing(self):
-        # A 400 Mbit/s link can carry 150 Mbit/s of PCM, but a single
-        # 1 MiB request every 60 ms cannot, even before sending the body.
-        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "292969",
+    def check_nearby_playback(self, bitrate, latency, per_lane):
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": str(round(bitrate / (16 * 32))),
                    "demuxer-rawaudio-channels": "16", "demuxer-rawaudio-format": "s32le",
                    "ao-null-untimed": "no", "cache-pause-initial": "no", "cache-pause-wait": "1",
                    "demuxer-max-bytes": "32MiB", "demuxer-readahead-secs": "6",
                    "curl-buffer-size": "4MiB", "curl-max-request-size": "4MiB", "curl-parallel-requests": "16"}
-        with Origin(size=4, latency=.06, per_lane=0, shared=50000000, nagle=False, etag='"film"') as origin, \
+        with Origin(size=4, latency=latency, per_lane=per_lane, shared=50000000,
+                    nagle=False, etag='"film"') as origin, \
                 contextlib.closing(Player(LIBRARY, **options)) as player:
             origin.payload = bytes(64 << 20)
-            player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=150000000.)
+            player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=bitrate)
 
             def check_playback(p, position):
                 if position > 0:
                     self.assertFalse(p.get("paused-for-cache"))
 
             result = player.play(origin.url, progress=check_playback, timeout=15)
-            self.assertGreater(result["metrics"]["peak-active-requests"], 1)
+            return result["metrics"]["peak-active-requests"]
+
+    def test_nearby_film_with_slow_replies_keeps_playing(self):
+        # A 400 Mbit/s link can carry 150 Mbit/s of PCM, but a single
+        # 1 MiB request every 60 ms cannot, even before sending the body.
+        self.assertGreater(self.check_nearby_playback(150000000., .06, 0), 1)
+
+    def test_nearby_film_outgrows_two_limited_connections(self):
+        # First bytes arrive quickly, but two 30 Mbit/s connections
+        # cannot supply 90 Mbit/s of film.
+        self.assertGreater(self.check_nearby_playback(90000000., .002, 3750000), 2)
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_distant_batch_keeps_working_behind_three_slow_pieces(self):

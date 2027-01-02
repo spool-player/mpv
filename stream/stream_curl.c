@@ -653,8 +653,7 @@ struct priv {
     int64_t jumped_ns; // of the last jump on such a path, or 0
     bool heavy_path; // distant, and the film needs much at once, with a loan or without
     bool nearby;
-    int64_t retry_pair_ns;
-    double single_rate;
+    int nearby_requests; // initial count after one connection fell short
     bool played, cache_full;
     double refill_rate;
     int64_t refill_ns;
@@ -1291,7 +1290,6 @@ static void follow_path(struct priv *p, const struct curl_socket_info *socket)
         p->body_rate = 0;
         p->range_grant = 0;
         p->heavy_path = p->nearby = false;
-        p->retry_pair_ns = 0;
     }
     p->path = socket->path;
     p->connection = socket->generation;
@@ -6132,26 +6130,8 @@ static void update_adaptation(struct priv *p)
         reset_phase(p, now);
     struct mp_curl_observation o = stream_observation(p, now);
     if (p->nearby) {
-        // Measure the ordered prefix even when the reader is starving.
-        // A second connection must improve it within two seconds.
-        int count = p->selected_requests;
-        if (now - p->phase_wall_ns < MP_TIME_S_TO_NS(count == 1 ? 1 : 2))
+        if (now - p->phase_wall_ns < MP_TIME_S_TO_NS(1))
             return;
-        if (!o.paused && !o.seeking && !o.foreign && !o.retrying && !o.eof &&
-            !o.blocked && o.buffer_valid && o.buffer_seconds < 2 && o.storage_ratio < .1)
-        {
-            if (count == 1 && p->lane_limit > 1 && now >= p->retry_pair_ns &&
-                o.capacity < o.demand_bps / 8 && !ctx->configured.app_hidden &&
-                atomic_load_explicit(&ctx->active_streams, memory_order_relaxed) == 1)
-            {
-                p->single_rate = o.capacity;
-                p->selected_requests = 2;
-            } else if (count > 1 && (o.capacity < o.demand_bps / 8 ||
-                       o.capacity <= p->single_rate * 1.1)) {
-                p->selected_requests = 1;
-                p->retry_pair_ns = now + MP_TIME_S_TO_NS(600);
-            }
-        }
         if (ctx->stream_id == p->stream_id) {
             ctx->selected_requests = p->selected_requests;
             if (p->phase_active_ns && !o.blocked) {
@@ -6431,7 +6411,6 @@ static void resume_network(struct curl_ctx *ctx, int64_t now)
         p->connect_rtt_ms = p->body_rate = 0;
         p->range_grant = 0;
         p->heavy_path = p->nearby = false;
-        p->retry_pair_ns = 0;
         p->primary_response_ns = 0;
         p->startup_ns = now;
         if (ctx->stream_id == p->stream_id)
@@ -7471,6 +7450,23 @@ static void fill_dynamic(struct priv *p)
             p->phase_invalid = true;
         }
     }
+    // Even a server that answers immediately can limit each connection.
+    // If one falls short, let the ordinary startup controller choose how
+    // many to use. A seek on the same stream must not retry the same limit.
+    if (p->nearby && p->lane_limit > 1 && !p->ctx->playback_paused &&
+        !p->ctx->background_network && !p->ctx->configured.app_hidden &&
+        atomic_load_explicit(&p->ctx->active_streams, memory_order_relaxed) == 1 &&
+        ((p->played && p->ctx->playback_state.paused_for_cache) ||
+         (now - p->startup_ns <= MP_TIME_S_TO_NS(1) && p->body_rate > 0 &&
+          p->body_rate < 1.3 * p->ctx->media_bitrate / 8)))
+    {
+        // Size the first batch from the measured lane. If the whole
+        // line is slow, opening eight sockets at once only adds load.
+        p->nearby_requests = MPMAX(2, mp_curl_connection_count(p->lane_limit,
+            p->ctx->media_bitrate, shortest_rtt_ms(p), p->ttfb_ms, 0, p->body_rate));
+        p->startup = true;
+        p->startup_ns = now;
+    }
     if (p->startup) {
         // The controller follows the film only once the start is over.
         if (p->startup_ordered != p->total_ordered) {
@@ -7514,9 +7510,12 @@ static void fill_dynamic(struct priv *p)
         // adapter even when a single socket easily carries the film.
         // A short TCP path can still pay a long wait on every range.
         // Allow two answers so a cold connection alone cannot rule it out.
-        p->nearby = !sin.secondary && !sin.fixed_requests && sin.independent &&
+        bool nearby = !sin.secondary && !sin.fixed_requests && sin.independent &&
             measured_rtt_ms > 0 && measured_rtt_ms <= 10 && sin.demand_bps >= 75e6 &&
             sin.response_ms <= 20;
+        if (nearby && p->nearby_requests)
+            sin.max_requests = MPMIN(sin.max_requests, p->nearby_requests);
+        p->nearby = nearby && !p->nearby_requests;
         p->selected_requests = p->nearby ? 1 : mp_curl_controller_startup_requests(&p->controller, &sin);
         if (overlap && p->next_schedule == p->primary_end && p->selected_requests > 1 &&
             !p->controller.preferred && p->ctx->media_bitrate > 0)

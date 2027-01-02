@@ -2146,6 +2146,64 @@ class CurlTransport(unittest.TestCase):
             self.assertGreaterEqual(during[1], 4)
             self.assertLessEqual(during[2], 2)
 
+    def test_a_film_goes_on_without_its_index_request(self):
+        # The one request beside the film fails. Its bytes are then asked for
+        # like any other place, however often the server refuses the first way.
+        if self.repeated_far_away(150):
+            return
+        options = {"vid": "1", "vo": "null", "ao-null-untimed": "no", "curl-http-mode": "http1",
+                   "demuxer-max-bytes": "48MiB", "curl-max-request-size": "1MiB",
+                   "curl-buffer-size": "4MiB", "curl-parallel-requests": "8"}
+        film = self.film_with_its_index_at_the_end()
+        for fault in ("refused", "silent", "cut", "closed"):
+            with self.subTest(fault), \
+                    Origin(size=4, per_lane=256 << 10, etag='"v1"', nagle=False) as origin:
+                origin.payload = film
+                player = Player(LIBRARY, **options)
+                index, given_up = [], threading.Event()
+
+                def reject(path, start):
+                    if start >= len(film) * .98:
+                        index.append(start)
+                        if len(index) == 1 and fault in ("refused", "closed"):
+                            return 503, None
+                    return None
+
+                def reply(handler, start, end):
+                    if start < len(film) * .98 or len(index) > 1:
+                        return False
+                    if fault == "silent":
+                        given_up.wait(20)
+                        handler.close_connection = True
+                        return True
+                    handler.send_response(206)
+                    handler.send_header("ETag", origin.etag)
+                    handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(film)}")
+                    handler.send_header("Content-Length", str(end - start))
+                    handler.end_headers()
+                    handler.wfile.write(film[start:start + 500])
+                    handler.close_connection = True
+                    return True
+
+                origin.reject, origin.range_response = reject, reply
+                player.configure(1, max_requests=8, delivery_bitrate=6144000)
+                player.command("loadfile", origin.url)
+                deadline = time.monotonic() + 20
+                while (player.get("time-pos") or 0) < 2:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                player.command("seek", 80, "absolute+exact")
+                while not index or (fault != "closed" and (player.get("time-pos") or 0) < 80.2):
+                    self.assertLess(time.monotonic(), deadline + 20, index)
+                    time.sleep(.02)
+                given_up.set()
+                if fault == "closed":
+                    time.sleep(.5) # the refusal is there
+                closing = threading.Thread(target=player.close, daemon=True)
+                closing.start()
+                closing.join(10)
+                self.assertFalse(closing.is_alive(), "closing hangs")
+
     def test_missing_seek_tail_gets_the_next_free_lane(self):
         # After the probe the first three ranges are 64 KiB each. Hold
         # the last 16 KiB of the third while the earlier lanes finish.

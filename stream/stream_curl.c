@@ -7519,7 +7519,7 @@ static void fill_dynamic(struct priv *p)
         // A short TCP path can still pay a long wait on every range.
         // Allow two answers so a cold connection alone cannot rule it out.
         bool nearby = !sin.secondary && !sin.fixed_requests && sin.independent &&
-            measured_rtt_ms > 0 && measured_rtt_ms <= 10 && sin.demand_bps >= 75e6 &&
+            measured_rtt_ms > 0 && measured_rtt_ms <= 10 &&
             sin.response_ms <= 20;
         if (nearby && p->nearby_requests)
             sin.max_requests = MPMIN(sin.max_requests, p->nearby_requests);

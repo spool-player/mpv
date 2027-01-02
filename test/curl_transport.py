@@ -2799,8 +2799,6 @@ class CurlTransport(unittest.TestCase):
                             together.set()
                         together.wait(10)
                         return False
-                    if handler.client_address not in previous:
-                        return False
                     waiting.add(handler.client_address)
                     jumped.wait(20)
                 return False

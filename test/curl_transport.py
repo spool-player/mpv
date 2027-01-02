@@ -1105,6 +1105,82 @@ class CurlTransport(unittest.TestCase):
                     self.assertEqual(result["metrics"]["selected-requests"], limit)
                     self.assertEqual(origin.excess_connections, refused)
 
+    def test_a_server_busy_for_a_moment_keeps_its_connections(self):
+        # 503 can mean one connection too many, or just now. The film asks
+        # again beside what was let in, and then it and the next one have all.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "192000"}
+        for closed_early in (False, True):
+            with self.subTest(closed_early=closed_early), \
+                    Origin(size=12 << 20, latency=.02, per_lane=2 << 20, etag='"film"') as origin:
+                origin.payload = origin.pcm
+                refused, counts = [], []
+
+                def reject(path, start):
+                    if start and len(refused) < 3:
+                        refused.append(start)
+                        return 503, None
+
+                origin.reject = reject
+                for film in range(2):
+                    with contextlib.closing(Player(LIBRARY, **options)) as player:
+                        early = closed_early and not film
+                        result = player.play(origin.url, timeout=20, until=(
+                            lambda metrics: len(refused) == 3 and metrics["received-bytes"] > 1 << 20) if early else None)
+                        counts.append(result["metrics"]["selected-requests"])
+                self.assertEqual(len(refused), 3)
+                self.assertEqual(counts, [1 if closed_early else 4, 4])
+
+    def test_a_connection_limit_told_by_503_is_soon_believed(self):
+        # Two tries, and nothing more for the rest of the film and the next.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "192000"}
+        with Origin(size=34 << 20, latency=.02, per_lane=2 << 20, etag='"film"',
+                    connection_limit=1, excess=503) as origin:
+            origin.payload = origin.pcm
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                result = player.play(origin.url, timeout=40)
+            self.assertEqual(result["metrics"]["selected-requests"], 1)
+            tried = origin.excess_connections
+            self.assertGreaterEqual(tried, 4)
+            self.assertLessEqual(tried, 6)
+            with origin.admission:
+                self.assertTrue(origin.admission.wait_for(lambda: not origin.open_connections, timeout=3))
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.play(origin.url, timeout=10, until=lambda metrics: metrics["received-bytes"] > 8 << 20)
+            self.assertEqual(origin.excess_connections, tried)
+
+    def test_a_try_that_costs_the_connection_in_use_is_the_last(self):
+        # Busy at first. Later a newer connection ends the older one, which
+        # only the first try can show.
+        options = {"curl-fixed-requests": "4", "curl-http-mode": "http1", "demuxer": "rawaudio",
+                   "demuxer-rawaudio-rate": "192000"}
+        with Origin(size=28 << 20, latency=.02, per_lane=2 << 20, etag='"film"') as origin:
+            origin.payload = origin.pcm
+            refused = []
+            extra = self.serve_one_connection(origin, "older", lambda: len(refused) == 3)
+
+            def busy(handler, start, end):
+                with origin.lock:
+                    if not start or len(refused) == 3:
+                        return False
+                    refused.append(start)
+                handler.close_connection = True
+                handler.send_response(503)
+                handler.send_header("Content-Length", "0")
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                return True
+
+            origin.range_response = busy
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                result = player.play(origin.url, timeout=30)
+            self.assertGreater(result["seconds"], 12)
+            self.assertEqual(result["metrics"]["selected-requests"], 1)
+            # The try, and a new connection for the reply that it cut.
+            self.assertLessEqual(len(extra), 2)
+            self.assertLess(extra[-1] - extra[0], 1)
+
     def test_a_queueing_server_does_not_hold_up_the_first_picture(self):
         # One connection is served. Playback needs more than the first
         # request brings, and that arrives after the batch has been opened.
@@ -1138,7 +1214,8 @@ class CurlTransport(unittest.TestCase):
                     result = player.play(origin.url, timeout=12)
                     counts.append(result["metrics"]["selected-requests"])
             self.assertTrue(silent)
-            self.assertEqual(counts, [3, 4])
+            # Nor for this one: every jump would open new connections again.
+            self.assertEqual(counts, [4, 4])
 
     def run_with_network_hook(self):
         if not sys.platform.startswith("linux") or not shutil.which("cc"):
@@ -1559,12 +1636,13 @@ class CurlTransport(unittest.TestCase):
                 self.assertEqual(result["metrics"]["selected-requests"], 1)
                 self.assertGreaterEqual(result["metrics"]["consumer-delivered-bytes"], len(media.payload))
 
-    def test_busy_lanes_do_not_probe_again_during_a_short_play(self):
+    def test_busy_lanes_do_not_probe_again_at_once(self):
         with Origin(size=12 << 20, latency=.04, per_lane=2 << 20) as origin, \
                 contextlib.closing(Player(LIBRARY, **{"curl-fixed-requests": "4",
                     "curl-buffer-size": "1MiB"})) as player:
             # Both refusals belong to the same burst. No fresh probes
-            # should arrive immediately after those ranges recover.
+            # should arrive immediately after those ranges recover. One
+            # does after two seconds, and then the server has time again.
             burst = threading.Condition(origin.lock)
             limited = []
 
@@ -1578,11 +1656,12 @@ class CurlTransport(unittest.TestCase):
             origin.reject = reject
             result = player.play(origin.url, timeout=12)
             self.assertEqual(len(limited), 2)
-            lanes = [m["selected-requests"] for _, m in result["samples"]]
+            lanes = [(at, m["selected-requests"]) for at, m in result["samples"]]
             # Two stay, or one if another was between two ranges just then.
-            after = lanes[lanes.index(4):]
-            first = next(n for n, count in enumerate(after) if count < 4)
-            self.assertLessEqual(max(after[first:]), 2)
+            full = next(at for at, count in lanes if count == 4)
+            first = next(at for at, count in lanes if at > full and count < 4)
+            soon = [count for at, count in lanes if first <= at < first + 1.8]
+            self.assertLessEqual(max(soon), 2)
 
     def test_pause_does_not_consume_the_outage_limit(self):
         with Origin(size=5 << 20, latency=.005, per_lane=8 << 20) as origin, \
@@ -2506,9 +2585,11 @@ class CurlTransport(unittest.TestCase):
             origin.payload = origin.pcm
             outage = []
             silent = []
+            asked = []
 
             def reject(path, start):
                 now = time.monotonic()
+                asked.append(start)
                 if start >= 256 << 10 and (not outage or now - outage[0] < 3):
                     outage.append(now)
                     return 500, None
@@ -2522,8 +2603,10 @@ class CurlTransport(unittest.TestCase):
             origin.reject = reject
             result = player.play(origin.url, timeout=40)
             self.assertEqual(len(silent), 1)
-            # It was taken for a queue, which makes its range pending.
-            self.assertEqual(result["metrics"]["selected-requests"], 1)
+            # It was taken for a queue, which makes its range pending. That
+            # alone is no lesson.
+            self.assertEqual(asked.count(silent[0]), 2)
+            self.assertEqual(result["metrics"]["selected-requests"], 2)
 
     def test_seek_stop_and_quit_interrupt_retry_after(self):
         for command in ("seek", "stop", "quit"):
@@ -5762,7 +5845,13 @@ class CurlTransport(unittest.TestCase):
         with contextlib.suppress(OSError, ValueError):
             connection.shutdown(socket.SHUT_RDWR)
 
-    def serve_one_connection(self, origin, way):
+    def wait(self, condition, seconds):
+        end = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), end, "nothing happened in time")
+            time.sleep(.02)
+
+    def serve_one_connection(self, origin, way, now=lambda: True):
         """Let in one connection at a time. Returns when each other one came."""
         lock, inside, kept, extra = threading.Lock(), [], [], []
         serve = origin.server.process_request
@@ -5770,7 +5859,7 @@ class CurlTransport(unittest.TestCase):
         def process(request, address):
             with lock:
                 inside[:] = [s for s in inside if s.fileno() >= 0]
-                if inside:
+                if inside and now():
                     extra.append(time.monotonic())
                     if way == "silent":
                         kept.append(request)
@@ -5820,6 +5909,63 @@ class CurlTransport(unittest.TestCase):
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_server_that_ignores_other_connections_plays_over_the_first(self):
         self.check_one_connection_server("silent", 5)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_jump_while_the_other_connections_are_silent(self):
+        # Before the film is back on the first one. The request at the new
+        # place joins the silent ones and needs the same way back.
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        if self.repeated_far_away(120):
+            return
+        with self.distant_tls_film(60 << 20, **{"ao-null-untimed": "no"}) as (origin, options):
+            extra = self.serve_one_connection(origin, "silent")
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.configure(1, max_requests=8, delivery_bitrate=60000000.)
+                player.command("loadfile", origin.url)
+                self.wait(lambda: extra, 10)
+                time.sleep(.3)
+                player.command("seek", 40, "absolute+exact")
+                self.wait(lambda: (player.get("time-pos") or 0) > 40.2, 6)
+
+    def check_unanswered_connections(self, head_delay, most):
+        # Only the first one is served. That the others finish their
+        # handshake says nothing, so they are not all tried again and again.
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        if self.repeated_far_away(120):
+            return
+        with self.distant_tls_film(64 << 20) as (origin, options):
+            origin.server.handle_error = lambda *_: None
+            origin.head_delay = head_delay
+            served, unanswered = [], []
+
+            def silent(handler, start):
+                with origin.lock:
+                    if not served or served[0] not in origin.sockets:
+                        served[:] = [handler.request]
+                    if handler.request is served[0]:
+                        return False
+                    unanswered.append(start)
+                    return True
+
+            origin.silent = silent
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.configure(1, max_requests=8, delivery_bitrate=60000000.)
+                result = player.play(origin.url, timeout=45)
+            self.assertLess(result["first-progress-seconds"], 7)
+            self.assertGreater(result["seconds"], 15)
+            self.assertEqual(result["metrics"]["selected-requests"], 1)
+            self.assertLessEqual(len(unanswered), most)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_connections_let_in_but_never_answered(self):
+        self.check_unanswered_connections(math.inf, 9)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_connections_let_in_and_answered_only_the_check(self):
+        # The check brings all of them back once, and then not again.
+        self.check_unanswered_connections(0, 18)
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_server_that_drops_the_older_connection_plays_over_one(self):
@@ -5950,7 +6096,7 @@ class CurlTransport(unittest.TestCase):
                     self.drop(end)
                     end.close()
 
-    def check_one_http2_connection(self, way, seconds):
+    def check_one_http2_connection(self, way, seconds, later=0):
         # The film begins over HTTP/2 and would move to several HTTP/1.1
         # connections. All requests can share the one that is let in.
         if not shutil.which("nghttpx") or not shutil.which("openssl"):
@@ -5973,13 +6119,16 @@ class CurlTransport(unittest.TestCase):
                 self.assertLess(result["first-progress-seconds"], seconds)
                 self.assertLessEqual(len(extra), 24)
                 tried = len(extra)
+                time.sleep(later)
                 player.configure(2, max_requests=8, delivery_bitrate=60000000.)
                 player.play(url, timeout=40)
                 self.assertLessEqual(len(extra) - tried, 1)
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_an_http2_server_that_resets_other_connections_plays_over_the_first(self):
-        self.check_one_http2_connection("reset", 5)
+        # A film over HTTP/1.1 tries one more connection after a minute. From
+        # HTTP/2 all requests would leave, and all but one be refused again.
+        self.check_one_http2_connection("reset", 5, later=61)
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_an_http2_server_that_ignores_other_connections_plays_over_the_first(self):
@@ -7038,7 +7187,7 @@ SECONDS = {
     "a_server_that_drops_the_older_connection_plays_over_one": 14,
     "an_http2_server_that_drops_the_older_connection_plays_over_one": 27,
     "an_http2_server_that_ignores_other_connections_plays_over_the_first": 13,
-    "an_http2_server_that_resets_other_connections_plays_over_the_first": 13,
+    "an_http2_server_that_resets_other_connections_plays_over_the_first": 74,
     "a_film_closed_early_still_teaches_the_next_one": 9,
 }
 # On a busy machine a fast server looks slow, and the player is right to open

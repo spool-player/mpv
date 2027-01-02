@@ -7456,11 +7456,15 @@ static void fill_dynamic(struct priv *p)
     // Even a server that answers immediately can limit each connection.
     // If one falls short, let the ordinary startup controller choose how
     // many to use. A seek on the same stream must not retry the same limit.
+    // The opening 256 KiB includes TCP slow start. Give the body a
+    // quarter second and leave a single socket alone if it builds reserve.
+    int64_t age = now - p->primary_ref.first_byte_ns;
     if (p->nearby && p->lane_limit > 1 && !p->ctx->playback_paused &&
         !p->ctx->background_network && !p->ctx->configured.app_hidden &&
         atomic_load_explicit(&p->ctx->active_streams, memory_order_relaxed) == 1 &&
         ((p->played && p->ctx->playback_state.paused_for_cache) ||
-         (now - p->startup_ns <= MP_TIME_S_TO_NS(1) && p->body_rate > 0 &&
+         (age >= MP_TIME_MS_TO_NS(250) && age <= MP_TIME_S_TO_NS(1) &&
+          p->ctx->buffer_seconds < .25 && p->body_rate > 0 &&
           p->body_rate < 1.3 * p->ctx->media_bitrate / 8)))
     {
         // Size the first batch from the measured lane. If the whole

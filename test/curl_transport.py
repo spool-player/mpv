@@ -2597,12 +2597,17 @@ class CurlTransport(unittest.TestCase):
 
     def test_fast_nearby_film_starts_on_one_connection(self):
         options = {"curl-buffer-size": "4MiB", "curl-parallel-requests": "16"}
-        with Origin(size=16 << 20, latency=.003, etag='"film"', per_lane=30 << 20,
-                    nagle=False, wav=HEAVY_WAV) as origin, contextlib.closing(Player(LIBRARY, **options)) as player:
-            player.configure(1, max_requests=16, http_mode=2, delivery_bitrate=90000000.)
-            result = player.play(origin.url)
-            self.assertEqual(result["metrics"]["peak-active-requests"], 1)
-            self.assertGreaterEqual(max(b - a for a, b in origin.requests), 256 << 10)
+        # The WAV header reports only 49 Mbit/s. It must not undo the
+        # nearby rule during a conversion's first two measured seconds.
+        for direct in (False, True):
+            with self.subTest(direct=direct), Origin(size=16 << 20, latency=.003, etag='"film"',
+                    per_lane=30 << 20, nagle=False, wav=HEAVY_WAV) as origin, \
+                    contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.configure(1, max_requests=16, http_mode=2, direct_file=direct,
+                                 delivery_bitrate=90000000.)
+                result = player.play(origin.url)
+                self.assertEqual(result["metrics"]["peak-active-requests"], 1)
+                self.assertGreaterEqual(max(b - a for a, b in origin.requests), 256 << 10)
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_distant_batch_keeps_working_behind_three_slow_pieces(self):

@@ -4089,6 +4089,19 @@ static double file_average(const struct curl_ctx *ctx)
     return ctx->file_bitrate;
 }
 
+// A demuxer can report a lower rate before the first picture. For a
+// conversion with only a declared ceiling, keep the opening plan until
+// two seconds of observed demand are available, even if a header arrived.
+static double demand_floor(const struct curl_ctx *ctx, int64_t now)
+{
+    const struct mp_curl_control *c = &ctx->configured;
+    double average = file_average(ctx);
+    if (!c->direct_file && !(c->delivery_size > 0 && c->delivery_duration > 0) &&
+        (!ctx->demand_started_ns || now - ctx->demand_started_ns < MP_TIME_S_TO_NS(2)))
+        return MPMAX(average, ctx->declared_bitrate);
+    return average;
+}
+
 // Only the host knows when unrelated traffic should invalidate a sample.
 // Another core may be paused with a full ring, or on a different link.
 static void set_background_network(struct curl_ctx *ctx, bool active)
@@ -4208,10 +4221,8 @@ static void apply_playback_state(struct curl_ctx *ctx)
     // Keyframe intervals measure media time even during a cache pause.
     // Use the first one immediately. A quiet scene must not erase the
     // average demand known from the host or the file header.
-    double average = file_average(ctx);
-    if (!average && (!ctx->demand_started_ns || now - ctx->demand_started_ns < MP_TIME_S_TO_NS(2)))
-        average = ctx->declared_bitrate;
-    ctx->media_bitrate = MPMAX(average * speed, MPMAX(ctx->demand_ewma, ctx->recent_demand));
+    double floor_rate = demand_floor(ctx, now) * (speed > 0 ? speed : 1);
+    ctx->media_bitrate = MPMAX(floor_rate, MPMAX(ctx->demand_ewma, ctx->recent_demand));
 }
 
 void mp_curl_set_playback_state(struct mpv_global *global,
@@ -5688,7 +5699,7 @@ static void size_ranges(struct priv *p)
     const struct mp_curl_budget *b = &ctx->budget;
     uint64_t budget = b->baseline + b->desired_extra;
     double path_rtt_ms = shortest_rtt_ms(p);
-    double demand = MPMAX(ctx->media_bitrate, file_average(ctx)) / 8.0;
+    double demand = MPMAX(ctx->media_bitrate, demand_floor(ctx, mp_time_ns())) / 8.0;
     // A seek briefly has neither a socket nor a new reply. Keep the
     // previous loan until we know the path of the new connection.
     if (p->heavy_path && (p->seek_pending || ctx->playback_state.seeking) && path_rtt_ms <= 0)

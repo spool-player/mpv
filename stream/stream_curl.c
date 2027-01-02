@@ -210,6 +210,8 @@ struct curl_rate {
 struct curl_socket_info {
     curl_socket_t fd; // CURL_SOCKET_BAD when the entry is free
     bool tcp;
+    CURL *opener; // the request that opened it, maybe gone by now
+    int64_t opened_ns;
     uint64_t charge;
     uint64_t inode;
     int64_t udp_drops;
@@ -422,7 +424,6 @@ struct curl_handle_ref {
     bool fresh_connection;
     int64_t last_progress_ns;
     int64_t doubt_ns; // the loop was away, no sign of life has come since
-    int64_t connecting_ns; // since the loop first saw it without an address
     bool asked_anew;  // because of that, and never twice without a byte
     uint64_t pause_serial;
     uint64_t generation;
@@ -666,7 +667,7 @@ struct priv {
     int64_t serving_connection; // newest curl connection that delivered a body
     int64_t rejoined;           // the same, when the film went back to it alone
     bool unanswered;            // and the others had given no sign at all
-    bool reconnected; // the first request got a second connection, one is enough
+    CURL *reconnected; // a second try for a lost connect, until it answers
     bool check_due;             // see struct preconnect
     int64_t checked_ns;         // the last one
     int busy, busy_lanes;       // see busy_wait()
@@ -1782,6 +1783,8 @@ static int64_t record_received_bytes(struct curl_handle_ref *ref, size_t bytes)
     if (!ref->first_byte_ns) {
         refresh_handle(ref);
         ref->first_byte_ns = now;
+        if (p->reconnected == ref->handle)
+            p->reconnected = NULL;
         if (p->busy)
             admitted_beside_others(ref);
         if (ref->connection_id && (ref->pool_id != (p->serving_connection >> 32) ||
@@ -1866,7 +1869,7 @@ static CURLMcode start_transfer(struct curl_handle_ref *ref)
     curl_multi_setopt(p->pool, CURLMOPT_MAXCONNECTS, connections);
     curl_easy_setopt(ref->handle, CURLOPT_FRESH_CONNECT, (long)ref->fresh_connection);
     ref->fresh_connection = false;
-    ref->doubt_ns = ref->connecting_ns = 0;
+    ref->doubt_ns = 0;
     ref->asked_anew = false;
     CURLMcode result = curl_multi_add_handle(p->pool, ref->handle);
     if (result != CURLM_OK)
@@ -2371,7 +2374,8 @@ static void seek_stream(void *arg)
         p->refreshing = false;
     p->retry_count = 0;
     p->rejoined = 0;
-    p->unanswered = p->reconnected = false;
+    p->unanswered = false;
+    p->reconnected = NULL;
     p->retry = (struct server_retry) {
         .deadline_ns = deadline, .pending = !!deadline, .primary = !!deadline,
     };
@@ -2888,7 +2892,15 @@ static curl_socket_t open_socket_cb(void *clientp, curlsocktype purpose,
     if (!p->opts->allow_home && deny_home_socket(c, address))
         return CURL_SOCKET_BAD;
 #if HAVE_SOCKET_PROBES
-    return open_socket(p->ctx, p, address);
+    curl_socket_t fd = open_socket(p->ctx, p, address);
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS && fd != CURL_SOCKET_BAD; n++) {
+        struct curl_socket_info *info = &p->ctx->sockets[n];
+        if (info->fd == fd) {
+            info->opener = c;
+            info->opened_ns = mp_time_ns();
+        }
+    }
+    return fd;
 #else
     return socket(address->family, address->socktype, address->protocol);
 #endif
@@ -6619,40 +6631,52 @@ static bool silent_reuse(struct curl_handle_ref *ref, int64_t now)
 }
 
 // TCP waits a whole second before it repeats the first packet of a
-// connection. On a short path ask elsewhere long before that.
+// connection. On a short path ask elsewhere long before that, but not for a
+// third time. Curl tells nothing until TLS is through as well, and the server
+// may take its time for that. So ask the system about the socket.
 static bool connect_overdue(struct curl_handle_ref *ref, int64_t now)
 {
+#if HAVE_SOCKET_PROBES
     struct priv *p = ref->p;
     double rtt_ms = shortest_rtt_ms(p);
     if (!ref->pool || ref->first_byte_ns || !(rtt_ms > 0 && rtt_ms <= 100) ||
-        p->requests_before_refusal || p->lane_limit < p->opts->parallel_requests)
+        p->reconnected || p->requests_before_refusal || p->lane_limit < p->opts->parallel_requests)
         return false;
-    // No address yet: the name is looked up, or the request waits for room.
-    char *local = NULL;
-    curl_off_t resolved = 0;
-    curl_easy_getinfo(ref->handle, CURLINFO_LOCAL_IP, &local);
-    curl_easy_getinfo(ref->handle, CURLINFO_NAMELOOKUP_TIME_T, &resolved);
-    if (!resolved || (local && local[0]))
-        return false;
-    // A slow machine can be long in starting it. Count from the first look.
-    int64_t wait = MP_TIME_MS_TO_NS(MPMAX(100, 4 * rtt_ms));
-    if (!ref->connecting_ns) {
-        ref->connecting_ns = now;
-        p->next_service_ns = MPMIN(p->next_service_ns, now + wait);
+    // None yet: the name is looked up, or the request waits for room.
+    int64_t opened = 0;
+    for (int n = 0; n < MP_CURL_MAX_SOCKETS; n++) {
+        const struct curl_socket_info *socket = &p->ctx->sockets[n];
+        if (socket->fd == CURL_SOCKET_BAD || !socket->tcp || socket->opener != ref->handle ||
+            socket->opened_ns < ref->started_ns)
+            continue;
+        struct sockaddr_storage peer;
+        socklen_t length = sizeof(peer);
+        if (!getpeername(socket->fd, (struct sockaddr *)&peer, &length))
+            return false;
+        opened = MPMAX(opened, socket->opened_ns);
     }
-    return now - ref->connecting_ns >= wait;
+    if (!opened)
+        return false;
+    int64_t due = opened + MP_TIME_MS_TO_NS(MPMAX(100, 4 * rtt_ms));
+    if (now < due)
+        p->next_service_ns = MPMIN(p->next_service_ns, due);
+    return now >= due;
+#else
+    return false;
+#endif
 }
 
 static void rescue_primary(struct priv *p, int64_t now)
 {
     if (p->stream_error || atomic_load(&p->aborted) || (p->probed && !p->seekable))
         return;
-    bool overdue = !p->reconnected && connect_overdue(&p->primary_ref, now);
+    bool overdue = connect_overdue(&p->primary_ref, now);
     if (!overdue && !silent_reuse(&p->primary_ref, now))
         return;
     if (!overdue)
         retire_stale_batch(&p->primary_ref);
-    p->reconnected = overdue;
+    else
+        p->reconnected = p->primary_ref.handle;
     cut_transfer(&p->primary_ref);
     p->primary_ref.fresh_connection = !overdue;
     p->ctx->retry_attempts++;
@@ -6718,6 +6742,8 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     if (overdue || silent_reuse(&request->ref, now)) {
         if (!overdue)
             retire_stale_batch(&request->ref);
+        else
+            p->reconnected = request->ref.handle;
         head->rescued = true;
         cut_transfer(&request->ref);
         request->ref.fresh_connection = !overdue;

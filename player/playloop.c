@@ -471,6 +471,11 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek, bool replay)
         // If a track changed or lost its anchor, resume the existing queues.
         if (!demux_replay_cached(mpctx->demuxer, demux_pts)) {
             MP_INFO(mpctx, "Starfish cache resume in place at %.3f\n", seek_pts);
+            // Neither decoder was reset. Use the ordinary live resume path
+            // for a separate AO and trim it to the first moving picture.
+            mpctx->starfish_cache_hold = false;
+            mpctx->starfish_audio_replay = starfish_split_clock(mpctx);
+            mpctx->starfish_trimmed_start = mpctx->starfish_audio_replay;
             return;
         }
         MP_INFO(mpctx, "Starfish cache replay all at %.3f\n", seek_pts);

@@ -42,7 +42,7 @@ def wait_for(log, pattern):
     raise AssertionError(f"Missing {pattern}")
 
 
-def check(libmpv, film, log):
+def check(libmpv, film, log, split_ao):
     options = {
         "vid": "auto", "vo": "starfish", "vo-starfish-window-id": "window",
         "vd": "starfish", "cache": "yes", "cache-pause": "yes", "cache-pause-initial": "no",
@@ -52,6 +52,12 @@ def check(libmpv, film, log):
         "curl-parallel-requests": "1", "curl-max-request-size": "0", "curl-buffer-size": "4MiB",
         "curl-read-size": "128KiB", "log-file": str(log), "msg-level": "all=v", "http-proxy": "",
     }
+    if split_ao:
+        # Ask for a keyframe before the file starts. This makes replay miss
+        # without modifying the demuxer or taking the network away again.
+        options.update({"ao": split_ao, "ao-null-untimed": "no", "audio-delay": "0.097",
+                        "vo-starfish-audio-hint": "no", "initial-audio-sync": "no",
+                        "audio-buffer": "0.05", "hr-seek-demuxer-offset": "10"})
     with Origin(size=0, latency=0, per_lane=0, etag='"film"', nagle=False) as origin, \
             contextlib.closing(Player(libmpv, **options)) as player:
         origin.payload = StalledFilm(film)
@@ -63,6 +69,12 @@ def check(libmpv, film, log):
             time.sleep(.35)
         finally:
             origin.payload.resume.set()
+        if split_ao:
+            diff = wait_for(log, r"Starfish cache resume in place .*?Starfish cache audio release .*?diff=([-.0-9]+)")
+            print(f"Audio minus picture after missing anchor {diff * 1000:.2f} ms")
+            assert abs(diff) <= .040, diff
+            assert len(origin.requests) + len(origin.heads) == before, origin.requests
+            return
         moved = wait_for(log, r"Starfish cache replay all .*?Starfish first picture advance pts=([0-9.]+)")
         assert held < moved <= held + .1, (held, moved)
         # With no back allowance the replay packets share the 24 MiB
@@ -84,7 +96,8 @@ def check(libmpv, film, log):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--libmpv", required=True)
+    parser.add_argument("--split-ao", help="Test a missing anchor with a separate, clocked audio output")
     parser.add_argument("film", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        check(args.libmpv, args.film, Path(directory) / "player.log")
+        check(args.libmpv, args.film, Path(directory) / "player.log", args.split_ao)

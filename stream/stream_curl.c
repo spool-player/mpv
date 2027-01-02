@@ -7503,8 +7503,11 @@ static void fill_dynamic(struct priv *p)
         };
         // A burst from eight idle sockets can overflow a nearby TV's
         // adapter even when a single socket easily carries the film.
+        // A short TCP path can still pay a long wait on every range.
+        // Allow two answers so a cold connection alone cannot rule it out.
         p->nearby = !sin.secondary && !sin.fixed_requests && sin.independent &&
-            measured_rtt_ms > 0 && measured_rtt_ms <= 10 && sin.demand_bps >= 75e6;
+            measured_rtt_ms > 0 && measured_rtt_ms <= 10 && sin.demand_bps >= 75e6 &&
+            sin.response_ms <= 20;
         p->selected_requests = p->nearby ? 1 : mp_curl_controller_startup_requests(&p->controller, &sin);
         if (overlap && p->next_schedule == p->primary_end && p->selected_requests > 1 &&
             !p->controller.preferred && p->ctx->media_bitrate > 0)

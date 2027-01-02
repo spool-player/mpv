@@ -3275,7 +3275,9 @@ static MP_THREAD_VOID curl_thread(void *arg)
             curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &ref);
             if (ref && ref->kind == CURL_HANDLE_PRECONNECT) {
                 struct preconnect *pre = (struct preconnect *)ref;
-                // A server can let it in and then not serve it.
+                // A server can let it in and then not serve it. Only silence
+                // leads to this check, never a 403. Many answer that for their
+                // root to anyone, so here it says nothing about connections.
                 long status = 0;
                 curl_easy_getinfo(pre->ref.handle, CURLINFO_RESPONSE_CODE, &status);
                 pre->refused = !status || status == 429 || status == 503 || status == 509;
@@ -8198,7 +8200,9 @@ static bool retry_transfer(struct curl_handle_ref *ref, struct range_desc *range
     if (closed && ref->received && !p->learning_active)
         p->retry.peer_served = false;
     // The server can let in the try of busy_wait() and end the connection in
-    // use for it, in the middle of a reply.
+    // use for it, in the middle of a reply. One lost by chance just then looks
+    // the same. The limit then stays for its 180 s, which costs less than
+    // another reply cut by a further try.
     if (p->busy && p->lane_limit > p->busy_lanes && status == 206 && is_recoverable_error(code)) {
         limit_lanes(p, p->busy_lanes, now);
         p->busy = 0;

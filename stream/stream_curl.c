@@ -7242,6 +7242,20 @@ static struct range_desc *held_range(struct priv *p, int64_t now, bool *holding)
     return range;
 }
 
+// The late piece that starts here, unless it got its second try meanwhile.
+static struct range_desc *late_range(struct priv *p, uint64_t start)
+{
+    struct range_desc *late = NULL;
+    mp_mutex_lock(&p->mtx);
+    for (int n = 0; n < p->range_count && !late; n++) {
+        struct range_desc *range = &p->ranges[(p->range_head + n) % p->num_ranges];
+        if (range->start == start && range->request && !range->complete && !range->rescued && !range->challenger)
+            late = range;
+    }
+    mp_mutex_unlock(&p->mtx);
+    return late;
+}
+
 // A new connection needs three round trips for its first bytes. Leave the
 // front after a jump to those that only have to finish an old reply, and let
 // the new ones start behind it.
@@ -7486,7 +7500,7 @@ static void fill_dynamic(struct priv *p)
     bool wait_for_head = false;
     const struct mp_curl_playback_state *state = &p->ctx->playback_state;
     bool opening = !p->seek_pending && (!state->restart_complete || state->paused_for_cache);
-    struct range_desc *holes[4] = {0};
+    uint64_t holes[4]; // where they start, as a split moves them
     int missing = 0;
     bool passed = false;
     if (scheduled && !p->retry.pending && !p->control_phase) {
@@ -7518,7 +7532,7 @@ static void fill_dynamic(struct priv *p)
                     p->served_ranges - r->served_at_start >= lanes / 2)
                     head->overtaken_ns = now;
                 if (!unread || p->range_grant)
-                    holes[missing++] = head;
+                    holes[missing++] = head->start;
             }
         }
     }
@@ -7551,8 +7565,9 @@ static void fill_dynamic(struct priv *p)
             continue;
         }
         for (int i = 0; i < missing && !request->ref.pool; i++) {
-            if (holes[i] && rescue_head(p, request, holes[i], now, passed))
-                holes[i] = NULL;
+            struct range_desc *late = late_range(p, holes[i]);
+            if (late)
+                rescue_head(p, request, late, now, passed);
         }
         if (request->ref.pool) {
             scheduled++;

@@ -6693,8 +6693,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
 static void grow_ranges(struct priv *p)
 {
     int count = p->num_ranges;
-    if (p->copying || count >= 4096 || p->ordered_pos != p->queue_pos ||
-        mp_curl_budget_raw_available(&p->ctx->budget) <= MPMIN(1 << 20, p->ctx->budget.baseline / 4))
+    if (p->copying || count >= 4096)
         return;
     struct range_desc *ranges = ta_znew_array(NULL, struct range_desc, 2 * count);
     if (!ranges)
@@ -7187,23 +7186,33 @@ static bool hold_ends(struct priv *p, int64_t since, int64_t now)
            (!soon && !warm_requests(p));
 }
 
-// Cut a piece off the start of a range nobody has asked for yet.
-static void split_range(struct priv *p, struct range_desc *range, uint64_t bytes)
+// Cut a piece off the start of a range nobody has asked for yet. Pointers to
+// other ranges do not survive this.
+static struct range_desc *split_range(struct priv *p, struct range_desc *range, uint64_t bytes)
 {
     uint64_t size = range->end - range->start;
     struct mp_curl_range piece = {0}, rest = {0};
     if (bytes >= size || !mp_curl_range_init(&piece, bytes))
-        return;
+        return range;
     bool split = mp_curl_range_init(&rest, size - bytes);
     mp_mutex_lock(&p->mtx);
+    while (p->copying && p->range_count == p->num_ranges) {
+        p->copy_waiter = true;
+        mp_cond_wait(&p->cond, &p->mtx);
+    }
+    p->copy_waiter = false;
+    int at = (range - p->ranges + p->num_ranges - p->range_head) % p->num_ranges;
+    // Without room here one connection would get the whole front.
+    if (split && p->range_count == p->num_ranges)
+        grow_ranges(p);
+    range = &p->ranges[(p->range_head + at) % p->num_ranges];
     if (!split || p->range_count == p->num_ranges) {
         mp_mutex_unlock(&p->mtx);
         mp_curl_range_release(&piece, piece.size);
         mp_curl_range_release(&rest, rest.size);
-        return;
+        return range;
     }
     release_range(p, &p->ranges[(p->range_head + p->range_count) % p->num_ranges]);
-    int at = (range - p->ranges + p->num_ranges - p->range_head) % p->num_ranges;
     for (int n = p->range_count++; n > at; n--) {
         struct range_desc *to = &p->ranges[(p->range_head + n) % p->num_ranges];
         struct range_desc *from = &p->ranges[(p->range_head + n - 1) % p->num_ranges];
@@ -7219,6 +7228,7 @@ static void split_range(struct priv *p, struct range_desc *range, uint64_t bytes
     behind->data = rest;
     range->end = behind->start = range->start + bytes;
     mp_mutex_unlock(&p->mtx);
+    return range;
 }
 
 // The next piece of the front after a jump, for a connection that got free.
@@ -7238,8 +7248,7 @@ static struct range_desc *held_range(struct priv *p, int64_t now, bool *holding)
     // What it carries at once. The picture waits for the last of these pieces.
     uint64_t flight = next_flight(p, now, MP_TIME_MS_TO_NS(MPMAX(1, shortest_rtt_ms(p))), 1, NULL, NULL);
     uint64_t bytes = (flight + 65535) / 65536 * 65536;
-    split_range(p, range, MPCLAMP(bytes, 64 << 10, p->opts->max_request_size));
-    return range;
+    return split_range(p, range, MPCLAMP(bytes, 64 << 10, p->opts->max_request_size));
 }
 
 // The late piece that starts here, unless it got its second try meanwhile.
@@ -7493,7 +7502,9 @@ static void fill_dynamic(struct priv *p)
     // refill a whole batch. Trickling one range per consumed range would
     // measure one transfer while reporting the selected count.
     mp_mutex_lock(&p->mtx);
-    if (!p->retry.pending && p->num_ranges - p->range_count < p->selected_requests - scheduled)
+    if (!p->retry.pending && p->num_ranges - p->range_count < p->selected_requests - scheduled &&
+        p->ordered_pos == p->queue_pos &&
+        mp_curl_budget_raw_available(&p->ctx->budget) > MPMIN(1 << 20, p->ctx->budget.baseline / 4))
         grow_ranges(p);
     int room = p->num_ranges - p->range_count;
     uint64_t unread = p->ordered_pos - p->queue_pos;

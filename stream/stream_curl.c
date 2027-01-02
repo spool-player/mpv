@@ -7616,9 +7616,10 @@ static void fill_dynamic(struct priv *p)
             double due = (p->next_schedule - p->ordered_pos) * 8.0 / MPMAX(1, p->ctx->media_bitrate) +
                          p->ctx->buffer_seconds;
             // After a jump some connections are missing. A new one takes three
-            // round trips to its first bytes and brings few of them. Give it
-            // film behind the front, and keep that for those that are open.
-            double reach = 3 * MP_TIME_NS_TO_S(rtt);
+            // round trips to its first bytes and up to three more for a small
+            // piece. Give it film behind the front, and keep that for those
+            // that are open.
+            double reach = 6 * MP_TIME_NS_TO_S(rtt);
             if (p->jumped_ns && now - p->jumped_ns < 3 * rtt && !idle && !fresh &&
                 due < reach && open_connections(p))
             {

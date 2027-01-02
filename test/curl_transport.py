@@ -3035,6 +3035,31 @@ class CurlTransport(unittest.TestCase):
             pieces = [peer in before for _, peer in sorted(asked_from(last))]
             self.assertTrue(pieces[0], pieces)
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc") and shutil.which("openssl"),
+                         "needs TLS and a network of its own")
+    def test_a_large_opening_spreads_the_first_ranges(self):
+        if self.repeated_far_away(400):
+            return
+        with self.distant_tls_film(64 << 20, **{"curl-parallel-requests": "16"}) as (origin, options), \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            arrivals = []
+
+            def record(handler, start, end):
+                if start:
+                    with origin.lock:
+                        arrivals.append(time.monotonic())
+                return False
+
+            origin.range_response = record
+            player.configure(1, max_requests=16, direct_file=True, delivery_bitrate=150000000.)
+            self.assertGreaterEqual(player.transport_control(
+                {"format": 2, "op": 1, "playback-epoch": 1, "joint-extra-grant-bytes": 96 << 20}), 0)
+            player.play(origin.url, timeout=30, until=lambda m: len(arrivals) >= 8)
+            # The first eight parallel ranges would reach a warm pool in
+            # one burst. Allow half of their nominal 7/16 RTT spread.
+            self.assertGreaterEqual(len(arrivals), 8)
+            self.assertGreater(arrivals[7] - arrivals[0], .4 * 7 / 32, arrivals[:8])
+
     def test_a_distant_opening_goes_out_before_the_file_is_open(self):
         # The player lends once a second, here after the first answer. No
         # packet has been read by then, for the head of the file is still

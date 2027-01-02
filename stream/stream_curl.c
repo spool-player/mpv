@@ -7165,10 +7165,13 @@ static bool rescue_head(struct priv *p, struct dynamic_request *spare,
         wait = MPMAX(wait, 50);
     int64_t quiet = now - r->ref.last_progress_ns;
     if (!p->heavy_path && rtt > 0 && rtt < .25) {
-        // A trickle keeps resetting the inactivity clock. Give it two
-        // response times to deliver at least a quarter of the body.
+        // A trickle keeps resetting the inactivity clock. Race a slow
+        // first quarter only if the rest at this rate will outlast the film in hand.
+        int64_t body = now - r->ref.first_byte_ns;
         bool trickle = faster && r->ref.first_byte_ns && r->fetch_pos < r->length / 4 &&
-                       now - r->ref.first_byte_ns >= MP_TIME_MS_TO_NS(wait);
+                       body >= MP_TIME_MS_TO_NS(wait) &&
+                       (r->length - r->fetch_pos) * MP_TIME_NS_TO_S(body) >
+                           r->ref.received * p->ctx->buffer_seconds;
         if (!trickle && !mp_curl_near_race(MP_TIME_NS_TO_S(quiet), wait / 1000,
                                            p->ctx->buffer_seconds))
             return false;

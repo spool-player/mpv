@@ -3456,6 +3456,40 @@ class CurlTransport(unittest.TestCase):
             later = [end - start for start, end in origin.requests if start >= 9 << 20]
             self.assertLessEqual(max(later), 512 << 10)
 
+    def test_a_short_pause_in_one_of_eight_replies_uses_the_reserve(self):
+        # A short prefix followed by a delay can look like a trickle.
+        # The other seven lanes overtake it, but the film has time to spare.
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
+                   "ao-null-untimed": "no", "demuxer-max-bytes": "24MiB",
+                   "demuxer-readahead-secs": "30", "curl-buffer-size": "4MiB",
+                   "curl-max-request-size": "128KiB"}
+        with Origin(size=20 << 20, latency=.003, per_lane=1 << 20, etag='"film"', nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            delayed = []
+
+            def pause(handler, start, end):
+                if start < 4 << 20 or start // (128 << 10) % 24 or end - start < 65536:
+                    return False
+                delayed.append(start)
+                handler.send_response(206)
+                handler.send_header("ETag", origin.etag)
+                handler.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(origin.payload)}")
+                handler.send_header("Content-Length", str(end - start))
+                handler.end_headers()
+                handler.wfile.write(origin.payload[start:start + 4096])
+                time.sleep(.24)
+                handler.wfile.write(origin.payload[start + 4096:end])
+                return True
+
+            origin.range_response = pause
+            player.configure(1, max_requests=16, fixed_requests=8, http_mode=2, delivery_bitrate=60000000)
+            metrics = player.play(origin.url, timeout=15,
+                                  until=lambda m: m["consumer-delivered-bytes"] >= 16 << 20)["metrics"]
+            self.assertGreater(len(delayed), 2)
+            self.assertEqual(metrics["competing-requests"], 0)
+            self.assertLessEqual(len(set(origin.peers)), 8)
+
     def test_ordinary_reordering_does_not_replace_the_pool(self):
         # Delayed tails let later ranges finish first. A duplicate would
         # still be waiting for its own headers when the original finishes.

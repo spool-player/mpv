@@ -1257,6 +1257,52 @@ class CurlTransport(unittest.TestCase):
                            check=True, timeout=40)
         return True
 
+    def test_a_lost_connect_gets_a_second_try(self):
+        # TCP repeats a lost first packet after a whole second. Nearby the
+        # piece behind it is there long before that by another connection.
+        if self.run_with_network_hook():
+            return
+        network = ctypes.CDLL(None)
+        with contextlib.ExitStack() as stack:
+            # A full waiting queue drops the packet without a word.
+            deaf = stack.enter_context(socket.socket())
+            deaf.bind(("127.0.0.1", 0))
+            deaf.listen(0)
+            for _ in range(2):
+                waiting = stack.enter_context(socket.socket())
+                waiting.setblocking(False)
+                waiting.connect_ex(deaf.getsockname())
+            for jump in (False, True):
+                options = {"curl-fixed-requests": 1 if jump else 4, "curl-http-mode": "http1",
+                           "curl-max-request-size": "1MiB", "demuxer": "rawaudio",
+                           "demuxer-rawaudio-rate": 48000, "demuxer-max-bytes": "1MiB"}
+                with self.subTest(jump=jump), \
+                        Origin(size=24 << 20, latency=.002, per_lane=4 << 20, etag='"file"', nagle=False) as origin, \
+                        contextlib.closing(Player(LIBRARY, **options)) as player:
+                    origin.payload = origin.pcm
+                    origin.single_use = jump
+                    place = 256 << 10
+                    if not jump:
+                        network.lose_connect(1, deaf.getsockname()[1])
+                    player.configure(1, max_requests=4, http_mode=2, direct_file=True)
+                    player.command("loadfile", origin.url)
+                    deadline = time.monotonic() + 10
+                    if jump:
+                        while not (player.get("time-pos") or 0) > 0:
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(.01)
+                        place = 20 << 20
+                        network.lose_connect(0, deaf.getsockname()[1])
+                        player.command("seek", place / (48000 * 4), "absolute+exact")
+                    while not network.connect_lost():
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.002)
+                    lost = time.monotonic()
+                    while not any(start <= place < end for start, end in list(origin.requests)):
+                        self.assertLess(time.monotonic(), lost + 8)
+                        time.sleep(.002)
+                    self.assertLess(time.monotonic() - lost, 1)
+
     def test_old_path_closes_while_the_new_one_serves(self):
         if self.run_with_network_hook():
             return
@@ -2145,6 +2191,31 @@ class CurlTransport(unittest.TestCase):
                 time.sleep(.02)
             self.assertGreaterEqual(during[1], 4)
             self.assertLessEqual(during[2], 2)
+
+    def test_a_nearby_jump_waits_for_the_rest_of_the_first_reply(self):
+        # A start elsewhere leaves the beginning after its head, as does an
+        # index at the end. Closing the connection would cost a new one.
+        options = {"curl-http-mode": "http1", "curl-max-request-size": "1MiB", "curl-parallel-requests": "8",
+                   "demuxer": "rawaudio", "demuxer-rawaudio-rate": 48000, "start": "60"}
+        with Origin(size=24 << 20, per_lane=16 << 20, latency=.001, etag='"v1"', nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            place = 60 * 48000 * 4
+            there = []
+
+            def note(handler, start, end):
+                if start >= place // 2:
+                    there.append(origin.connections)
+                return False
+
+            origin.range_response = note
+            player.configure(1, max_requests=8, http_mode=2, direct_file=True, delivery_bitrate=150e6)
+            player.command("loadfile", origin.url)
+            deadline = time.monotonic() + 20
+            while not there:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            self.assertEqual(there[0], 1, origin.requests)
 
     def test_a_film_goes_on_without_its_index_request(self):
         # The one request beside the film fails. Its bytes are then asked for

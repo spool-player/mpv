@@ -422,6 +422,7 @@ struct curl_handle_ref {
     bool fresh_connection;
     int64_t last_progress_ns;
     int64_t doubt_ns; // the loop was away, no sign of life has come since
+    int64_t connecting_ns; // since the loop first saw it without an address
     bool asked_anew;  // because of that, and never twice without a byte
     uint64_t pause_serial;
     uint64_t generation;
@@ -664,6 +665,7 @@ struct priv {
     int64_t serving_connection; // newest curl connection that delivered a body
     int64_t rejoined;           // the same, when the film went back to it alone
     bool unanswered;            // and the others had given no sign at all
+    bool reconnected; // the first request got a second connection, one is enough
     bool check_due;             // see struct preconnect
     int64_t checked_ns;         // the last one
     int busy, busy_lanes;       // see busy_wait()
@@ -709,6 +711,7 @@ struct priv {
     size_t tail_pos;
     bool reading_tail;
     bool tail_failed; // once is enough, the server may always refuse it
+    bool leaving; // a jump waits for the end of the first reply, under mtx
 
     // Shared state, protected by mtx.
     mp_mutex mtx;
@@ -1861,7 +1864,7 @@ static CURLMcode start_transfer(struct curl_handle_ref *ref)
     curl_multi_setopt(p->pool, CURLMOPT_MAXCONNECTS, connections);
     curl_easy_setopt(ref->handle, CURLOPT_FRESH_CONNECT, (long)ref->fresh_connection);
     ref->fresh_connection = false;
-    ref->doubt_ns = 0;
+    ref->doubt_ns = ref->connecting_ns = 0;
     ref->asked_anew = false;
     CURLMcode result = curl_multi_add_handle(p->pool, ref->handle);
     if (result != CURLM_OK)
@@ -2350,6 +2353,7 @@ static void seek_stream(void *arg)
         atomic_store(&p->ctx->restart_guard_ms, 0);
     stop_stream(p, p->lane_limit > 1);
     mp_mutex_lock(&p->mtx);
+    p->leaving = false;
     p->seek_reader_start = p->delivered_bytes;
     p->head = p->tail = p->count = 0;
     p->paused = false;
@@ -2365,7 +2369,7 @@ static void seek_stream(void *arg)
         p->refreshing = false;
     p->retry_count = 0;
     p->rejoined = 0;
-    p->unanswered = false;
+    p->unanswered = p->reconnected = false;
     p->retry = (struct server_retry) {
         .deadline_ns = deadline, .pending = !!deadline, .primary = !!deadline,
     };
@@ -6593,14 +6597,43 @@ static bool silent_reuse(struct curl_handle_ref *ref, int64_t now)
     return !status && ready > 0;
 }
 
+// TCP waits a whole second before it repeats the first packet of a
+// connection. On a short path ask elsewhere long before that.
+static bool connect_overdue(struct curl_handle_ref *ref, int64_t now)
+{
+    struct priv *p = ref->p;
+    double rtt_ms = shortest_rtt_ms(p);
+    if (!ref->pool || ref->first_byte_ns || !(rtt_ms > 0 && rtt_ms <= 100) ||
+        p->requests_before_refusal || p->lane_limit < p->opts->parallel_requests)
+        return false;
+    // No address yet: the name is looked up, or the request waits for room.
+    char *local = NULL;
+    curl_off_t resolved = 0;
+    curl_easy_getinfo(ref->handle, CURLINFO_LOCAL_IP, &local);
+    curl_easy_getinfo(ref->handle, CURLINFO_NAMELOOKUP_TIME_T, &resolved);
+    if (!resolved || (local && local[0]))
+        return false;
+    // A slow machine can be long in starting it. Count from the first look.
+    int64_t wait = MP_TIME_MS_TO_NS(MPMAX(100, 4 * rtt_ms));
+    if (!ref->connecting_ns) {
+        ref->connecting_ns = now;
+        p->next_service_ns = MPMIN(p->next_service_ns, now + wait);
+    }
+    return now - ref->connecting_ns >= wait;
+}
+
 static void rescue_primary(struct priv *p, int64_t now)
 {
-    if (p->stream_error || atomic_load(&p->aborted) ||
-        (p->probed && !p->seekable) || !silent_reuse(&p->primary_ref, now))
+    if (p->stream_error || atomic_load(&p->aborted) || (p->probed && !p->seekable))
         return;
-    retire_stale_batch(&p->primary_ref);
+    bool overdue = !p->reconnected && connect_overdue(&p->primary_ref, now);
+    if (!overdue && !silent_reuse(&p->primary_ref, now))
+        return;
+    if (!overdue)
+        retire_stale_batch(&p->primary_ref);
+    p->reconnected = overdue;
     cut_transfer(&p->primary_ref);
-    p->primary_ref.fresh_connection = true;
+    p->primary_ref.fresh_connection = !overdue;
     p->ctx->retry_attempts++;
     start_request(p);
 }
@@ -6660,11 +6693,13 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
     // evidence that other ranges finished while this one was waiting.
     // One that has served before is admitted. A router may have dropped
     // it while it was idle, so replace it well before that timeout.
-    if (silent_reuse(&request->ref, now)) {
-        retire_stale_batch(&request->ref);
+    bool overdue = connect_overdue(&request->ref, now);
+    if (overdue || silent_reuse(&request->ref, now)) {
+        if (!overdue)
+            retire_stale_batch(&request->ref);
         head->rescued = true;
         cut_transfer(&request->ref);
-        request->ref.fresh_connection = true;
+        request->ref.fresh_connection = !overdue;
         p->ctx->retry_attempts++;
         start_range_transfer(request, head);
         return;
@@ -7360,6 +7395,8 @@ static void hold_front(struct priv *p, int64_t now)
 
 static void fill_dynamic(struct priv *p)
 {
+    if (p->leaving)
+        return;
     // Several replies can end at once. Until all are handled curl has more
     // idle connections than is known here, and takes another than expected.
     if (p->ctx->in_completions && p->heavy_path) {
@@ -8772,6 +8809,13 @@ static void on_done(struct priv *p, CURLcode code)
             // still without an answer now may be waiting for its connection.
             if (p->dynamic_started && p->primary_done)
                 p->served_ranges++;
+            if (p->leaving && p->primary_done) {
+                mp_mutex_lock(&p->mtx);
+                p->leaving = false;
+                mp_cond_broadcast(&p->cond);
+                mp_mutex_unlock(&p->mtx);
+                return;
+            }
             if (!p->dynamic_started)
                 start_dynamic(p);
             if (p->dynamic_started) {
@@ -9152,6 +9196,34 @@ static bool seek_beside(struct priv *p, int64_t pos)
 
 static int curl_seek(struct stream *s, int64_t pos);
 
+// Whether a jump should let the reply end that uses the only connection.
+static void leave_reply(void *arg)
+{
+    struct priv *p = arg;
+    double rtt_ms = shortest_rtt_ms(p);
+    uint64_t left = p->primary_end - p->request_start - p->request_received;
+    bool alone = p->primary_ref.pool && p->response_ok;
+    for (struct curl_handle_ref *ref = p->ctx->handles; ref; ref = ref->next)
+        alone &= ref->p != p || ref == &p->primary_ref;
+    mp_mutex_lock(&p->mtx);
+    p->leaving = alone && p->main_playback && p->dynamic_supported && !p->paused && !p->stream_error &&
+        p->primary_ref.http_version == 11 && rtt_ms > 0 && rtt_ms <= 10 &&
+        left <= 256 << 10 && left <= p->buffer_size - p->count;
+    mp_mutex_unlock(&p->mtx);
+}
+
+// Nearby these bytes are here sooner than a new connection. Its first packet
+// could also get lost behind them, and that costs a second.
+static void finish_reply(struct priv *p)
+{
+    mp_dispatch_run(p->ctx->dispatch, leave_reply, p);
+    int64_t until = mp_time_ns() + MP_TIME_MS_TO_NS(50);
+    mp_mutex_lock(&p->mtx);
+    while (p->leaving && !atomic_load(&p->aborted) && mp_time_ns() < until)
+        mp_cond_timedwait_until(&p->cond, &p->mtx, until);
+    mp_mutex_unlock(&p->mtx);
+}
+
 static int read_tail(struct priv *p, void *buffer, int max_len)
 {
     struct tail_request *tail = p->beside;
@@ -9298,6 +9370,7 @@ static int curl_seek(struct stream *s, int64_t pos)
     s->read_error = 0;
     if (seek_beside(p, pos))
         return 1;
+    finish_reply(p);
     TA_FREEP(&p->opening);
     p->opening_size = p->opening_pos = 0;
     p->reading_tail = false;

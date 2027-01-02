@@ -5558,6 +5558,12 @@ class CurlTransport(unittest.TestCase):
         with contextlib.suppress(OSError, ValueError):
             connection.shutdown(socket.SHUT_RDWR)
 
+    def wait(self, condition, seconds):
+        end = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), end, "nothing happened in time")
+            time.sleep(.02)
+
     def serve_one_connection(self, origin, way, now=lambda: True):
         """Let in one connection at a time. Returns when each other one came."""
         lock, inside, kept, extra = threading.Lock(), [], [], []
@@ -5616,6 +5622,24 @@ class CurlTransport(unittest.TestCase):
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_server_that_ignores_other_connections_plays_over_the_first(self):
         self.check_one_connection_server("silent", 5)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_a_jump_while_the_other_connections_are_silent(self):
+        # Before the film is back on the first one. The request at the new
+        # place joins the silent ones and needs the same way back.
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        if self.repeated_far_away(120):
+            return
+        with self.distant_tls_film(60 << 20, **{"ao-null-untimed": "no"}) as (origin, options):
+            extra = self.serve_one_connection(origin, "silent")
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.configure(1, max_requests=8, delivery_bitrate=60000000.)
+                player.command("loadfile", origin.url)
+                self.wait(lambda: extra, 10)
+                time.sleep(.3)
+                player.command("seek", 40, "absolute+exact")
+                self.wait(lambda: (player.get("time-pos") or 0) > 40.2, 6)
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_server_that_drops_the_older_connection_plays_over_one(self):

@@ -3418,11 +3418,12 @@ static MP_THREAD_VOID curl_thread(void *arg)
                 if (tail_running(p) && service_now - p->beside->ref.last_progress_ns >=
                     MP_TIME_MS_TO_NS(MPMAX(3000, 6 * shortest_rtt_ms(p))))
                     fail_tail(p);
+                if (!doubt)
+                    leave_unanswered_connections(p, service_now);
                 if (p->dynamic_started) {
                     if (!doubt) {
                         if (p->check_due)
                             check_connections(p);
-                        leave_unanswered_connections(p, service_now);
                         release_queued_connections(p, service_now);
                         rescue_stalled_range(p, service_now);
                     }
@@ -6396,22 +6397,24 @@ static bool old_path(struct curl_handle_ref *ref)
 // timeout takes longer than the viewer waits.
 static void leave_unanswered_connections(struct priv *p, int64_t now)
 {
-    if (!only_first_served(p) || p->retry.pending || p->primary_ref.pool ||
+    if (!only_first_served(p) || p->retry.pending ||
         p->ctx->playback_paused || p->stream_error)
         return;
     bool tls = !strncmp(p->url, "https://", 8);
     bool waiting = false, connected = false;
     int64_t started = 0;
-    for (int n = 0; n < p->num_requests; n++) {
-        struct dynamic_request *r = &p->requests[n];
-        if (!r->ref.pool)
+    // The first request after a jump (-1) goes there like the others.
+    for (int n = -1; n < p->num_requests; n++) {
+        struct dynamic_request *r = n < 0 ? NULL : &p->requests[n];
+        struct curl_handle_ref *ref = r ? &r->ref : &p->primary_ref;
+        if (!ref->pool)
             continue;
-        if (!r->range || r->range->challenger || r->ref.first_byte_ns)
+        if ((r && (!r->range || r->range->challenger)) || ref->first_byte_ns)
             return;
         curl_off_t done = 0;
-        curl_easy_getinfo(r->ref.handle, tls ? CURLINFO_APPCONNECT_TIME_T : CURLINFO_CONNECT_TIME_T, &done);
+        curl_easy_getinfo(ref->handle, tls ? CURLINFO_APPCONNECT_TIME_T : CURLINFO_CONNECT_TIME_T, &done);
         connected |= done > 0;
-        started = MPMAX(started, r->ref.started_ns);
+        started = MPMAX(started, ref->started_ns);
         waiting = true;
     }
     // Connected ones may only wait for a slow disk. Opening a connection takes
@@ -6433,8 +6436,18 @@ static void leave_unanswered_connections(struct priv *p, int64_t now)
         p->retry.pending++;
         p->ctx->retry_attempts++;
     }
+    bool primary = p->primary_ref.pool;
+    if (primary) {
+        cut_transfer(&p->primary_ref);
+        if (!p->retry.primary)
+            p->retry.pending++;
+        p->retry.primary = true;
+        p->ctx->retry_attempts++;
+    }
     p->unanswered = true;
     rejoin_first_connection(p, now);
+    if (primary)
+        start_request(p);
 }
 
 // Some HTTP/1.1 servers queue new sockets behind an existing keep-alive

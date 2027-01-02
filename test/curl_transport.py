@@ -5989,6 +5989,20 @@ class CurlTransport(unittest.TestCase):
                 self.assertGreaterEqual(len(origin.heads), 7)
                 self.assertGreaterEqual(len(set(origin.peers[1:9]) & set(origin.heads)), 7)
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc") and shutil.which("openssl"),
+                         "needs TLS and a network of its own")
+    def test_an_unknown_distant_file_warms_only_the_first_step(self):
+        if self.repeated_far_away(300):
+            return
+        with self.distant_tls_film(24 << 20) as (origin, options), \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.head_status = 403
+            player.configure(1, max_requests=8, direct_file=True)
+            player.play(origin.url, timeout=30, until=lambda m: len(origin.peers) >= 4)
+            self.assertTrue(set(origin.heads) & set(origin.peers[1:4]))
+            # One more film request, the index and a spare for the change of protocol.
+            self.assertLessEqual(len(origin.heads), 3)
+
     @contextlib.contextmanager
     def distant_tls_film(self, size, **options):
         with tempfile.TemporaryDirectory() as directory:

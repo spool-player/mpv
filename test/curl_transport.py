@@ -5641,6 +5641,45 @@ class CurlTransport(unittest.TestCase):
                 player.command("seek", 40, "absolute+exact")
                 self.wait(lambda: (player.get("time-pos") or 0) > 40.2, 6)
 
+    def check_unanswered_connections(self, head_delay, most):
+        # Only the first one is served. That the others finish their
+        # handshake says nothing, so they are not all tried again and again.
+        if not shutil.which("openssl"):
+            self.skipTest("openssl is required to create a test certificate")
+        if self.repeated_far_away(120):
+            return
+        with self.distant_tls_film(64 << 20) as (origin, options):
+            origin.server.handle_error = lambda *_: None
+            origin.head_delay = head_delay
+            served, unanswered = [], []
+
+            def silent(handler, start):
+                with origin.lock:
+                    if not served or served[0] not in origin.sockets:
+                        served[:] = [handler.request]
+                    if handler.request is served[0]:
+                        return False
+                    unanswered.append(start)
+                    return True
+
+            origin.silent = silent
+            with contextlib.closing(Player(LIBRARY, **options)) as player:
+                player.configure(1, max_requests=8, delivery_bitrate=60000000.)
+                result = player.play(origin.url, timeout=45)
+            self.assertLess(result["first-progress-seconds"], 7)
+            self.assertGreater(result["seconds"], 15)
+            self.assertEqual(result["metrics"]["selected-requests"], 1)
+            self.assertLessEqual(len(unanswered), most)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_connections_let_in_but_never_answered(self):
+        self.check_unanswered_connections(math.inf, 9)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
+    def test_connections_let_in_and_answered_only_the_check(self):
+        # The check brings all of them back once, and then not again.
+        self.check_unanswered_connections(0, 18)
+
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_a_server_that_drops_the_older_connection_plays_over_one(self):
         self.check_one_connection_server("older", 5)

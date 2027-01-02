@@ -658,6 +658,7 @@ struct priv {
     int64_t rejoined;           // the same, when the film went back to it alone
     bool unanswered;            // and the others had given no sign at all
     bool check_due;             // see struct preconnect
+    int64_t checked_ns;         // the last one
     int busy, busy_lanes;       // see busy_wait()
     char serving_local[64];
     double connect_rtt_ms;
@@ -1674,7 +1675,10 @@ static void retry_succeeded(struct priv *p, bool *pending)
                 p->retry.refusal_ns = 0;
                 p->retry.outage = false;
                 origin_count(p, 1, mp_time_ns());
-                p->check_due = p->unanswered; // not from within a callback of curl
+                // Not from within a callback of curl. A server can also answer
+                // the check and then none of the film's requests.
+                p->check_due = p->unanswered &&
+                    (!p->checked_ns || mp_time_ns() - p->checked_ns > MP_TIME_S_TO_NS(180));
                 // Requests can share this one.
                 if (p->primary_ref.http_version >= 20) {
                     p->lane_limit = p->retry.lanes;
@@ -3267,7 +3271,10 @@ static MP_THREAD_VOID curl_thread(void *arg)
             curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &ref);
             if (ref && ref->kind == CURL_HANDLE_PRECONNECT) {
                 struct preconnect *pre = (struct preconnect *)ref;
-                pre->refused = !pre->ready_ns;
+                // A server can let it in and then not serve it.
+                long status = 0;
+                curl_easy_getinfo(pre->ref.handle, CURLINFO_RESPONSE_CODE, &status);
+                pre->refused = !status || status == 429 || status == 503 || status == 509;
                 finish_preconnect(ctx, pre, msg->data.result == CURLE_OK);
                 continue;
             }
@@ -4413,6 +4420,7 @@ static void check_connections(struct priv *p)
 {
     struct curl_ctx *ctx = p->ctx;
     p->check_due = false;
+    p->checked_ns = mp_time_ns();
     for (struct preconnect *pre = ctx->preconnects; pre; pre = pre->next) {
         if (pre->check && !strcmp(pre->origin, p->origin))
             return;
@@ -6397,8 +6405,7 @@ static bool old_path(struct curl_handle_ref *ref)
 // timeout takes longer than the viewer waits.
 static void leave_unanswered_connections(struct priv *p, int64_t now)
 {
-    if (!only_first_served(p) || p->retry.pending ||
-        p->ctx->playback_paused || p->stream_error)
+    if (!only_first_served(p) || p->ctx->playback_paused || p->stream_error)
         return;
     bool tls = !strncmp(p->url, "https://", 8);
     bool waiting = false, connected = false;
@@ -6455,7 +6462,8 @@ static void leave_unanswered_connections(struct priv *p, int64_t now)
 // connection which did deliver can pick them up in order.
 static void release_queued_connections(struct priv *p, int64_t now)
 {
-    if (film_version(p) != 11 || p->selected_requests < 2 ||
+    // With none of them served, leave_unanswered_connections() decides.
+    if (film_version(p) != 11 || p->selected_requests < 2 || only_first_served(p) ||
         p->ctx->playback_paused || p->retry.pending || p->stream_error)
         return;
     int64_t wait = MP_TIME_MS_TO_NS(MPMAX(1500, 6 * MPMAX(p->ttfb_ms, p->connect_rtt_ms)));

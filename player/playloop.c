@@ -295,6 +295,8 @@ void set_starfish_preroll(struct MPContext *mpctx, bool enable)
     mpctx->starfish_preroll = enable && sf && mpctx->demuxer &&
         mpctx->demuxer->is_network && mpctx->opts->cache_pause &&
         mpctx->play_dir > 0 && mpctx->opts->cache_pause_wait > 0;
+    if (enable && sf && mpctx->demuxer)
+        demux_set_replay_anchor(mpctx->demuxer, mpctx->starfish_preroll, MP_NOPTS_VALUE);
     if (sf)
         vo_control(mpctx->video_out, VOCTRL_SET_STARFISH_PREROLL, &mpctx->starfish_preroll);
     if (mpctx->starfish_preroll_wait) {
@@ -374,6 +376,17 @@ static double calculate_framestep_pts(MPContext *mpctx, double current_time, int
     return current_time + pts;
 }
 
+static double exact_seek_offset(MPContext *mpctx)
+{
+    double offset = mpctx->opts->hr_seek_demuxer_offset;
+    for (int n = 0; n < mpctx->num_tracks; n++) {
+        struct track *track = mpctx->tracks[n];
+        if (!track->is_external)
+            offset = MPMAX(offset, -get_track_seek_offset(mpctx, track));
+    }
+    return offset;
+}
+
 static void mp_seek(MPContext *mpctx, struct seek_params seek, bool replay)
 {
     struct MPOpts *opts = mpctx->opts;
@@ -433,19 +446,13 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek, bool replay)
         demux_flags |= SEEK_SATAN;
 
     if (hr_seek) {
-        double hr_seek_offset = opts->hr_seek_demuxer_offset;
+        double hr_seek_offset = exact_seek_offset(mpctx);
         // Always try to compensate for possibly bad demuxers in "special"
         // situations where we need more robustness from the hr-seek code, even
         // if the user doesn't use --hr-seek-demuxer-offset.
         // The value is arbitrary, but should be "good enough" in most situations.
         if (hr_seek_very_exact)
             hr_seek_offset = MPMAX(hr_seek_offset, 0.5); // arbitrary
-        for (int n = 0; n < mpctx->num_tracks; n++) {
-            double offset = 0;
-            if (!mpctx->tracks[n]->is_external)
-                offset += get_track_seek_offset(mpctx, mpctx->tracks[n]);
-            hr_seek_offset = MPMAX(hr_seek_offset, -offset);
-        }
         demux_pts -= hr_seek_offset * play_dir;
         demux_flags = (demux_flags | SEEK_HR) & ~SEEK_FORWARD;
         // For HR seeks in backward playback mode, the correct seek rounding
@@ -459,8 +466,15 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek, bool replay)
 
     demux_flags |= SEEK_BLOCK;
 
-    if (!(replay && demux_replay_cached(mpctx->demuxer, demux_pts)) &&
-        !demux_seek(mpctx->demuxer, demux_pts, demux_flags)) {
+    if (replay) {
+        // An exact network seek would discard the very data we waited for.
+        // If a track changed or lost its anchor, resume the existing queues.
+        if (!demux_replay_cached(mpctx->demuxer, demux_pts)) {
+            MP_INFO(mpctx, "Starfish cache resume in place at %.3f\n", seek_pts);
+            return;
+        }
+        MP_INFO(mpctx, "Starfish cache replay all at %.3f\n", seek_pts);
+    } else if (!demux_seek(mpctx->demuxer, demux_pts, demux_flags)) {
         if (!mpctx->demuxer->seekable) {
             MP_ERR(mpctx, "Cannot seek in this stream.\n");
             MP_ERR(mpctx, "You can force it with '--force-seekable=yes'.\n");
@@ -479,7 +493,10 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek, bool replay)
                 main_new_pos += get_track_seek_offset(mpctx, track);
             if (demux_flags & SEEK_FACTOR)
                 main_new_pos = seek_pts;
-            demux_seek(track->demuxer, main_new_pos, demux_flags & (SEEK_SATAN | SEEK_BLOCK));
+            int flags = demux_flags & (SEEK_SATAN | SEEK_BLOCK);
+            if (replay)
+                flags |= SEEK_CACHED;
+            demux_seek(track->demuxer, main_new_pos, flags);
         }
     }
 
@@ -839,7 +856,6 @@ static void replay_starfish_cache(struct MPContext *mpctx)
     double pts = mpctx->starfish_cache_pts;
     // The sound may have drained well beyond the last picture during a
     // stall. Rebuild both queues at one target, also for a separate AO.
-    MP_INFO(mpctx, "Starfish cache replay all at %.3f\n", pts);
     mp_seek(mpctx, (struct seek_params) {
         .type = MPSEEK_ABSOLUTE, .amount = pts, .exact = MPSEEK_EXACT,
     }, true);
@@ -954,6 +970,13 @@ static void handle_update_cache(struct MPContext *mpctx)
         if (mpctx->starfish_preroll && !opts->pause)
             mp_set_timeout(mpctx, 0.040);
     } else if (starfish && opts->cache_pause && mpctx->play_dir > 0) {
+        // Use the sampled picture, never the projected clock or the last
+        // packet fed. A paused SDK invalidates its clock, so keep the anchor.
+        if (!mpctx->starfish_cache_hold && now >= mpctx->next_cache_update) {
+            struct voctrl_external_video_clock clock = {0};
+            if (vo_control(mpctx->video_out, VOCTRL_GET_EXTERNAL_VIDEO_CLOCK, &clock) == VO_TRUE)
+                demux_set_replay_anchor(mpctx->demuxer, true, clock.pts - exact_seek_offset(mpctx));
+        }
         // Starfish may already display real frames while mpv is waiting
         // for its first stable clock. The VO still rejects static preroll.
         if (mpctx->starfish_cache_hold) {
@@ -977,6 +1000,7 @@ static void handle_update_cache(struct MPContext *mpctx)
             if (vo_control(mpctx->video_out, VOCTRL_ARM_STARFISH_CACHE_HOLD, &cache) == VO_TRUE) {
                 mpctx->playback_pts = cache.pts;
                 mpctx->starfish_cache_pts = cache.pts;
+                demux_set_replay_anchor(mpctx->demuxer, true, cache.pts - exact_seek_offset(mpctx));
                 reserve = starfish_reserve(reserve, s.ts_info.end, cache.pts);
                 mpctx->starfish_delivery.count = 0;
                 target = starfish_wait_target(mpctx, now, reserve);

@@ -223,6 +223,8 @@ struct demux_internal {
     size_t max_bytes;
     size_t max_bytes_bw;
     bool distant;               // stream->distant, for threads that hold the lock
+    bool retain_replay;
+    double replay_pts;
     bool seekable_cache;
     bool using_network_cache_opts;
     char *record_filename;
@@ -510,13 +512,19 @@ static uint64_t get_forward_buffered_bytes(struct demux_stream *ds)
     return ds->queue->tail_cum_pos - ds->reader_head->cum_pos;
 }
 
+// Packets kept for replay beyond the backward allowance occupy forward
+// space. Charge them both to demux prefetch and to curl's range planner.
+static uint64_t cache_used(struct demux_internal *in, uint64_t fw_bytes)
+{
+    uint64_t back = MPMIN(in->total_bytes - fw_bytes, in->max_bytes_bw);
+    return in->total_bytes - back;
+}
+
 static void update_cache_room(struct demux_internal *in, uint64_t fw_bytes)
 {
     if (!in->d_thread->stream)
         return;
-    // The backward cache can borrow unused forward bytes too.
-    uint64_t back = MPMIN(in->total_bytes - fw_bytes, in->max_bytes_bw);
-    uint64_t used = in->total_bytes - back;
+    uint64_t used = cache_used(in, fw_bytes);
     in->d_thread->stream->cache_room = in->max_bytes - MPMIN(used, in->max_bytes);
     // Decoders prune too, and the stream belongs to this thread.
     in->distant = in->d_thread->stream->distant;
@@ -905,6 +913,7 @@ static void clear_reader_state(struct demux_internal *in,
         ds_clear_reader_state(in->streams[n]->ds, clear_back_state);
     in->last_reader_ts = MP_NOPTS_VALUE;
     in->warned_queue_overflow = false;
+    in->replay_pts = MP_NOPTS_VALUE;
     in->d_user->filepos = -1; // implicitly synchronized
     in->blocked = false;
     in->need_back_seek = false;
@@ -2480,6 +2489,18 @@ static bool read_packet(struct demux_internal *in)
 
     MP_TRACE(in, "bytes=%zd, read_more=%d prefetch_more=%d, refresh_more=%d\n",
              (size_t)total_fw_bytes, read_more, prefetch_more, refresh_more);
+    if (in->retain_replay && cache_used(in, total_fw_bytes) >= in->max_bytes &&
+        total_fw_bytes < in->max_bytes)
+    {
+        if (!read_more)
+            return false;
+        // An unusually long GOP can exceed the entire cache. Let the
+        // decoder make progress and resume in place if replay then misses.
+        in->retain_replay = false;
+        prune_old_packets(in);
+        in->retain_replay = true;
+        update_cache_room(in, total_fw_bytes);
+    }
     if (total_fw_bytes >= in->max_bytes) {
         // if we hit the limit just by prefetching, simply stop prefetching
         if (!read_more) {
@@ -2590,6 +2611,56 @@ static bool read_packet(struct demux_internal *in)
     return true;
 }
 
+// Keep the other selected streams from the same video keyframe, even
+// though replay may choose a later audio packet close to the picture.
+static double replay_start(struct demux_internal *in, double pts)
+{
+    if (pts == MP_NOPTS_VALUE || !in->current_range)
+        return pts;
+    double start = pts;
+    for (int n = 0; n < in->num_streams; n++) {
+        struct demux_stream *ds = in->streams[n]->ds;
+        if (ds->selected && ds->eager && ds->type == STREAM_VIDEO) {
+            struct demux_packet *pkt = find_seek_target(ds->queue, pts, SEEK_HR);
+            if (pkt) {
+                double ts = MP_PTS_OR_DEF(pkt->pts, pkt->dts);
+                if (ts != MP_NOPTS_VALUE)
+                    start = MPMIN(start, ts);
+            }
+        }
+    }
+    return start;
+}
+
+void demux_set_replay_anchor(struct demuxer *d, bool enabled, double pts)
+{
+    struct demux_internal *in = d->in;
+    mp_mutex_lock(&in->lock);
+    in->retain_replay = enabled;
+    in->replay_pts = replay_start(in, MP_ADD_PTS(pts, -in->ts_offset));
+    if (in->current_range && in->total_bytes >= in->max_bytes) {
+        size_t before = in->total_bytes;
+        prune_old_packets(in);
+        if (in->total_bytes < before)
+            mp_cond_signal(&in->wakeup);
+    }
+    mp_mutex_unlock(&in->lock);
+}
+
+static bool replay_needs_head(struct demux_internal *in, struct demux_queue *q)
+{
+    if (!in->retain_replay || q->range != in->current_range ||
+        !q->ds->selected || !q->ds->eager)
+        return false;
+
+    // Use exactly the rewind's keyframe selection, including audio preroll
+    // and the unfinished GOP. The decoder can be well ahead of the screen.
+    if (in->replay_pts == MP_NOPTS_VALUE)
+        return true;
+    struct demux_packet *pkt = find_seek_target(q, in->replay_pts, SEEK_HR);
+    return !pkt || pkt == q->head;
+}
+
 static void prune_old_packets(struct demux_internal *in)
 {
     mp_assert(in->current_range == in->ranges[in->num_ranges - 1]);
@@ -2625,7 +2696,8 @@ static void prune_old_packets(struct demux_internal *in)
             struct demux_queue *queue = range->streams[n];
             struct demux_stream *ds = queue->ds;
 
-            if (queue->head && queue->head != ds->reader_head) {
+            if (queue->head && queue->head != ds->reader_head &&
+                !replay_needs_head(in, queue)) {
                 struct demux_packet *dp = queue->head;
                 double ts = queue->seek_start;
                 // If the ts is NOPTS, the queue has no retainable packets, so
@@ -2661,7 +2733,8 @@ static void prune_old_packets(struct demux_internal *in)
                 // Also, if the first packet was _not_ a keyframe, we want it
                 // to remove all preceding non-keyframe packets first, before
                 // re-evaluating what to prune next.
-                if ((kf_was_pruned || non_kf_prune) && in->seekable_cache)
+                if ((kf_was_pruned || non_kf_prune) &&
+                    (in->seekable_cache || in->retain_replay))
                     break;
                 kf_was_pruned = true;
             }
@@ -4344,6 +4417,7 @@ bool demux_replay_cached(struct demuxer *d, double pts)
 
     clear_reader_state(in, true);
     execute_cache_seek(in, in->current_range, pts, SEEK_HR);
+    in->replay_pts = replay_start(in, pts);
     in->blocked = true;
     ok = true;
 done:

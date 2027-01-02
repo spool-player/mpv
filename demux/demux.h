@@ -368,6 +368,9 @@ bool demux_cancel_test(struct demuxer *demuxer);
 bool demux_read_interrupted(struct demuxer *demuxer);
 
 void demux_flush(struct demuxer *demuxer);
+// Retain the packets needed to rewind to the displayed frame. Until the
+// first clock sample, the decoder may still be showing the first packet.
+void demux_set_replay_anchor(struct demuxer *d, bool enabled, double pts);
 // Rewind selected readers in the current range, including its unfinished GOP.
 // On success readers remain blocked until demux_block_reading(d, false).
 bool demux_replay_cached(struct demuxer *d, double pts);

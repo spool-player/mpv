@@ -580,6 +580,18 @@ static void a_faster_idle_connection_alone_does_not_justify_a_race(void)
     assert(mp_curl_near_race(.150, .100, .100));
 }
 
+static void a_full_line_is_not_silence(void)
+{
+    const int64_t rtt = 2 * SECOND / 5;
+    assert(!mp_curl_reply_silent(rtt, rtt, rtt));
+    assert(mp_curl_reply_silent(rtt * 3 / 2, rtt, rtt));
+    // With a queue on the line the next flight takes that much longer.
+    assert(!mp_curl_reply_silent(rtt * 7 / 4, rtt, rtt * 3 / 2));
+    assert(mp_curl_reply_silent(rtt * 9 / 4, rtt, rtt * 3 / 2));
+    // A server that needed seconds to begin does not get them again.
+    assert(mp_curl_reply_silent(3 * rtt, rtt, 10 * rtt));
+}
+
 static void a_race_goes_to_a_connection_that_has_shown_more(void)
 {
     const int64_t rtt = 2 * SECOND / 5;
@@ -1874,6 +1886,7 @@ int main(void)
     a_cache_stop_hides_the_deficit_in_the_buffer_slope();
     widen_only_for_independent_sockets_on_a_distant_path();
     a_faster_idle_connection_alone_does_not_justify_a_race();
+    a_full_line_is_not_silence();
     a_race_goes_to_a_connection_that_has_shown_more();
     a_lost_packet_makes_the_next_pieces_smaller();
     a_piece_fits_the_window_of_its_connection();

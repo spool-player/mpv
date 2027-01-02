@@ -7133,6 +7133,14 @@ static const struct mp_curl_flight *flight_of(struct priv *p, const struct curl_
     return NULL;
 }
 
+// From the request to the first byte, without the time to connect.
+static int64_t reply_time(const struct curl_handle_ref *ref)
+{
+    curl_off_t ready = 0;
+    curl_easy_getinfo(ref->handle, CURLINFO_PRETRANSFER_TIME_T, &ready);
+    return ref->first_byte_ns ? ref->first_byte_ns - ref->started_ns - ready * 1000 : 0;
+}
+
 // Give the first free lane to a missing prefix once other
 // replies have beaten it by the time for another reply. Keep the original
 // alive so a wrong prediction never discards work.
@@ -7159,7 +7167,7 @@ static bool rescue_head(struct priv *p, struct dynamic_request *spare,
         next_flight(p, now, rtt_ns, 1, NULL, &idle);
         // A sender hears of a loss at the end of its reply only from its timer.
         // Do not wait for that when half a round trip more brought nothing.
-        bool silent = now - r->ref.last_progress_ns >= rtt_ns * 3 / 2;
+        bool silent = mp_curl_reply_silent(now - r->ref.last_progress_ns, rtt_ns, reply_time(&r->ref));
         faster = r->ref.received && (silent || mp_curl_second_way(flight_of(p, &r->ref), now, rtt_ns,
                                                                   r->length - r->fetch_pos, idle));
         if (!idle || (r->ref.received && !faster))

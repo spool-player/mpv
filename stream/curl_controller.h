@@ -180,6 +180,9 @@ void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint
 void mp_curl_flight_lost(struct mp_curl_flight *f, int64_t now, int64_t rtt);
 uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64_t rtt);
 bool mp_curl_near_race(double quiet, double wait, double buffer);
+// Nothing for longer than the pause between two flights. A full line makes its
+// round trip longer, and that is how long this reply waited for its first byte.
+bool mp_curl_reply_silent(int64_t quiet, int64_t rtt, int64_t first_byte);
 // What the connection can carry. Small pieces do not fill its window in every
 // round trip, so the best one of the last ten says more than the latest.
 uint64_t mp_curl_flight_best(const struct mp_curl_flight *f, int64_t now, int64_t rtt);

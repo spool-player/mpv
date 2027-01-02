@@ -246,6 +246,13 @@ static double rounds_left(const struct mp_curl_flight *flight, int64_t now, int6
     return grows ? log2(1 + flights) : flights;
 }
 
+bool mp_curl_reply_silent(int64_t quiet, int64_t rtt, int64_t first_byte)
+{
+    // A slow server answers late as well. Do not wait for ever on that account.
+    int64_t trip = first_byte > 2 * rtt ? 2 * rtt : first_byte > rtt ? first_byte : rtt;
+    return quiet >= trip * 3 / 2;
+}
+
 // A just-started request can look slower than any idle connection.
 // Wait for an actual gap in delivery that the reserve cannot cover.
 bool mp_curl_near_race(double quiet, double wait, double buffer)

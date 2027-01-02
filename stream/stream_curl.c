@@ -7434,9 +7434,13 @@ static void fill_dynamic(struct priv *p)
         if (p->ctx->stream_id == p->stream_id)
             p->ctx->selected_requests = p->selected_requests;
     }
-    // With a piece that nobody fetches yet, never a second copy of one.
+    // With a piece that nobody fetches yet, never a second copy of one. A
+    // refusal costs some round trips and that piece once more, which the film
+    // must have in hand. One that never gets there needs the others most.
     bool busy_try = p->busy && p->lane_limit == p->busy_lanes && !p->startup &&
-                    p->next_schedule < dynamic_limit(p);
+                    p->next_schedule < dynamic_limit(p) &&
+                    (p->ctx->buffer_seconds >= 1 + 6 * shortest_rtt_ms(p) / 1000 ||
+                     now - p->recover_lane_ns >= MP_TIME_S_TO_NS(5));
     if (p->lane_limit < p->opts->parallel_requests && now >= p->recover_lane_ns &&
         !p->retry.pending && !p->ctx->playback_paused &&
         (p->ctx->buffer_seconds >= 8 || busy_try))

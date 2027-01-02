@@ -672,6 +672,7 @@ struct priv {
     int phase_completed;
     uint64_t served_ranges;
     bool phase_blocked;
+    bool phase_raced; // the order of the bytes says nothing, but all of them still do
     int64_t capacity_samples;
     size_t paused_bytes;
     uint64_t generation;
@@ -1554,7 +1555,11 @@ static void end_measurement(struct curl_handle_ref *ref, bool succeeded)
         // only this phase's own requests can disqualify it. One that waited
         // for a full ring is not capacity evidence, but a full ring is what
         // a settled stream looks like, not a reason to distrust the phase.
-        p->phase_blocked = true;
+        if (ref->kind == CURL_HANDLE_DYNAMIC && !((struct dynamic_request *)ref)->range) {
+            p->phase_raced = true; // the other one finished the piece
+        } else {
+            p->phase_blocked = true;
+        }
     }
 }
 
@@ -5484,7 +5489,7 @@ static uint64_t dynamic_limit(const struct priv *p)
 static void reset_phase(struct priv *p, int64_t now)
 {
     p->phase_completed = 0;
-    p->phase_blocked = false;
+    p->phase_blocked = p->phase_raced = false;
     p->phase_active_ns = 0;
     p->learning_updated_ns = learning_time(p->ctx, now);
     p->phase_wall_ns = now;
@@ -5533,7 +5538,8 @@ static struct mp_curl_observation stream_observation(struct priv *p, int64_t now
         .network_wait_available = p->phase_wall_ns && now > p->phase_wall_ns,
         .network_wait_ratio = MP_TIME_NS_TO_S(ctx->poll_ns - p->phase_poll_ns) / wall,
         .storage_ratio = MP_TIME_NS_TO_S(ctx->ring_wait.active_ns - p->phase_ring_ns) / wall,
-        .blocked = p->phase_blocked || p->phase_invalid,
+        .blocked = p->phase_blocked || p->phase_invalid || p->phase_raced,
+        .raced = p->heavy_path && p->phase_raced && !p->phase_blocked && !p->phase_invalid,
         .ordered_bytes = p->total_ordered, .next_offset = p->next_schedule,
         .playable_progress = ctx->buffer_seconds > 0,
         .rtt_ms = -1, .ttfb_ms = p->ttfb_ms, .slow_origin = p->slow_origin,
@@ -6667,7 +6673,7 @@ static void rescue_stalled_range(struct priv *p, int64_t now)
                 spare->ref.fresh_connection = false;
                 if (start_range_transfer(spare, head)) {
                     head->rescued = true;
-                    p->phase_invalid = true;
+                    p->phase_raced = true;
                     p->last_reason = MP_CURL_REASON_HOL;
                     p->ctx->competing_requests++;
                 }
@@ -7110,7 +7116,7 @@ static bool rescue_head(struct priv *p, struct dynamic_request *spare,
     head->rescued = true;
     if (head->start < p->restart_end)
         p->restart_rescued = true;
-    p->phase_invalid = true;
+    p->phase_raced = true;
     p->last_reason = MP_CURL_REASON_HOL;
     p->ctx->competing_requests++;
     return true;
@@ -7157,7 +7163,7 @@ static bool rescue_restart(struct priv *p, struct dynamic_request *spare, int64_
         return false;
     late->rescued = true;
     p->restart_rescued = true;
-    p->phase_invalid = true;
+    p->phase_raced = true;
     p->ctx->competing_requests++;
     return true;
 }
@@ -7434,7 +7440,7 @@ static void fill_dynamic(struct priv *p)
                 now - p->startup_ns >= MP_TIME_S_TO_NS(1) &&
                 ctx->buffer_seconds < .5 && ctx->media_bitrate > 0 &&
                 !ctx->background_network && !ctx->playback_paused && !ctx->playback_seeking &&
-                !p->phase_blocked && !p->phase_invalid && !probe->blocked && p->learning_active)
+                !p->phase_blocked && !p->phase_invalid && !p->phase_raced && !probe->blocked && p->learning_active)
             {
                 uint64_t ordered = probe->received + (p->ordered_pos - p->primary_end);
                 if (ordered) {

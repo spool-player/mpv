@@ -116,6 +116,7 @@ struct mp_curl_observation {
     bool slow_origin, reader_starved, building_reserve, waiting_for_cache;
     bool protect_playback; // the main reader has reported its playback state
     bool worker_cpu_available, network_wait_available;
+    bool raced; // blocked only for a second try, which leaves received_per_second as it is
     bool foreign, blocked, paused, explore, seeking, eof, retrying, overlap;
     bool memory_pressure, underrun, buffer_valid, cache_target_reached;
     bool reorder_growing, playable_progress, prefix_incomplete, consumer_wanted;

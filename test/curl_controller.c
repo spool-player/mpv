@@ -719,6 +719,26 @@ static void widen_only_for_independent_sockets_on_a_distant_path(void)
     }
 }
 
+static void second_tries_do_not_hide_a_slow_line(void)
+{
+    // With loss one piece or the other is always asked for twice.
+    for (int raced = 0; raced < 2; raced++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(28);
+        o.profile.connections = 28;
+        o.max_requests = 32;
+        o.demand_bps = 150e6;
+        o.rtt_ms = 400;
+        o.buffer_seconds = 1;
+        o.capacity = o.received_per_second = 28 * 3e6 / 8;
+        o.blocked = true;
+        o.raced = raced;
+        mp_curl_controller_tick(&c, &o);
+        assert(c.action == (raced ? MP_CURL_RESTORE : MP_CURL_HOLD));
+        assert(!raced || c.target_requests == 32);
+    }
+}
+
 static void a_raised_count_leaves_room_behind_a_gap(void)
 {
     for (uint64_t ring = 4 * MIB; ring <= 8 * MIB; ring *= 2) {
@@ -1859,6 +1879,7 @@ int main(void)
     the_count_covers_the_densest_scenes();
     sixteen_cold_sockets_can_cover_a_distant_remux();
     distant_playback_needs_more_than_the_opening_batch();
+    second_tries_do_not_hide_a_slow_line();
     a_raised_count_leaves_room_behind_a_gap();
     restart_covers_decoder_and_cache();
     only_recent_delivery_earns_a_larger_piece();

@@ -4144,14 +4144,21 @@ class CurlTransport(unittest.TestCase):
             self.assertEqual(order, sorted(order, reverse=True))
             self.assertEqual(result["metrics"]["competing-requests"], 0, origin.requests[-5:])
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_an_idle_connection_finishing_during_a_trial(self):
+        if self.repeated_far_away(20):
+            return
+        # Keep enough film to admit a trial. A 429 holds the two-socket
+        # limit through it, while a 503 invites an early third probe.
         # Hold the reply behind the slow piece until an adaptive trial
         # starts. Its rate belongs to the connection, not to the new phase.
         options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "192000",
-                   "curl-max-request-size": "384KiB", "cache-pause": "no",
+                   "ao-null-untimed": "no", "demuxer-max-bytes": "2MiB",
+                   "demuxer-readahead-secs": "10",
+                   "curl-max-request-size": "512KiB", "cache-pause": "no",
                    "initial_requests": 3, "curl-parallel-requests": 3, "delivery_bitrate": 48000000}
         with Origin(size=12 << 20, latency=.015, etag='"film"', per_lane=1536 << 10,
-                    nagle=False, fault="slow-peer", fault_after=6 << 20, connection_limit=2) as origin, \
+                    nagle=False, fault="slow-peer", fault_after=4 << 20, connection_limit=2, excess=429) as origin, \
                 contextlib.closing(Player(LIBRARY, **options)) as player:
             origin.payload = origin.pcm
             trial = threading.Event()
@@ -7806,25 +7813,35 @@ class CurlTransport(unittest.TestCase):
             finally:
                 player.close()
 
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_cached_bursts_still_learn_and_downshift(self):
+        if self.repeated_far_away(20):
+            return
         # A timed consumer spends most wall time with a full ring. Capacity
         # must accumulate actual active transfers across those idle gaps.
+        # Leave enough film for all three phases while the reader drains
+        # the ring, and capture the published trial before closing the file.
         # A hiccup of the machine while three requests are compared with four
         # rightly leaves four in place, and the film may end before the next
         # comparison. Give it another film then.
         for _attempt in range(3):
-            with Origin(size=12 << 20, latency=0.02, per_lane=256 << 10) as origin:
+            with Origin(size=16 << 20, latency=0.02, per_lane=256 << 10) as origin:
                 player = Player(LIBRARY, **{"ao-null-untimed": "no",
-                                           "initial_requests": "4",
+                                           "demuxer-max-bytes": "2MiB", "demuxer-readahead-secs": "15",
+                                           "curl-buffer-size": "6MiB", "initial_requests": "4",
                                            "delivery_bitrate": "1536000"})
+
+                trial = None
+
                 def decided(metrics, player=player):
-                    return metrics["selected-requests"] < 4 and \
-                        "trial" in (player.get("curl-link-readings") or {})
+                    nonlocal trial
+                    if metrics["selected-requests"] < 4:
+                        trial = (player.get("curl-link-readings") or {}).get("trial")
+                    return trial is not None
 
                 try:
                     result = player.play(origin.url, until=decided,
                         loaded=lambda current: current.configure(2, delivery_bitrate=1536000.0))
-                    trial = player.get("curl-link-readings")["trial"]
                 finally:
                     player.close()
             metrics = result["metrics"]
@@ -7836,6 +7853,7 @@ class CurlTransport(unittest.TestCase):
             if metrics["selected-requests"] < 4:
                 break
         self.assertLess(metrics["selected-requests"], 4)
+        self.assertIsNotNone(trial)
         self.assertNotEqual(trial["connections"], trial["trial-connections"])
         for when in ("before", "during", "after"):
             self.assertGreater(trial[f"bytes-per-second-{when}"], 128 << 10)

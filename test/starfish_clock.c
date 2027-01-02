@@ -93,44 +93,57 @@ static void test_cache(void)
     assert_true(starfish_refill(1, 1.5, 0.5) == 10);
     struct starfish_delivery d = {0};
     starfish_sample(&d, 0, 0.5, 1, 0, 0, 8000);
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 1);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_PLAY) == 1);
     d.nearby = true;
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 0.5);
-    assert_true(starfish_wait_seconds(&d, 1, 2, true) == 1);
-    assert_true(starfish_wait_seconds(&d, 0.2, 1, true) == 0.2);
-    assert_true(starfish_wait_seconds(&d, 1, 1, false) == 1);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_PLAY) == 0.5);
+    assert_true(starfish_wait_seconds(&d, 1, 2, SF_PREROLL_PLAY) == 1);
+    assert_true(starfish_wait_seconds(&d, 0.2, 1, SF_PREROLL_PLAY) == 0.2);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_OFF) == 1);
     starfish_sample(&d, 0.5, 0.5, 1, 0, 0, 8000);
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 10);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_PLAY) == 10);
     // An immediate first look after a seek, then R4a's release window.
     // Measure the reserve from the stationary seek target in both cases.
     d = (struct starfish_delivery){0};
     starfish_sample(&d, 0, 1.4, 1, 0, 1289, 8000);
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 2);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_SEEK) == 2);
     starfish_sample(&d, 1, 2.366, 1, 450, 1749, 8000);
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 2);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_SEEK) == 2);
     // Recorded opening decisions. A second of film blocked behind the
     // front is enough to make one window's burst suspect on M2.
     d.nearby = false;
     d.reordered = 1.3;
     d.received_rate = 1.73;
     d.rate = 1.23;
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) > 1.501); // M2
-    assert_true(starfish_wait_seconds(&d, 1, 1, false) == 1);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_PLAY) > 1.501); // M2
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_OFF) == 1);
     d.rate = 2.13;
     d.received_rate = 1.90;
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) <= 1.335); // L1
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_PLAY) <= 1.335); // L1
     d.rate = 1.09;
     d.received_rate = 0.62;
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) <= 2.502); // L2
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_PLAY) <= 2.502); // L2
     d.rate = 0.84;
     d.received_rate = 0.52;
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) <= 2.336); // M1
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_PLAY) <= 2.336); // M1
     d.rate = 0.5;
     d.received_rate = 0.5;
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 5);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_PLAY) == 5);
     d.reordered = 0;
     d.rate = 1.23;
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 1);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_PLAY) == 1);
+    // A fast window after a distant seek can be followed by a second stop.
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_SEEK) == 2);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_OFF) == 1);
+    d.nearby = true;
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_SEEK) == 1);
+    d.rate = -1;
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_SEEK) == 0.5);
+    d.nearby = false;
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_SEEK) == 2);
+    assert_true(starfish_wait_seconds(&d, 1, 1.5, SF_PREROLL_SEEK) == 3);
+    assert_true(starfish_wait_seconds(&d, 0, 1, SF_PREROLL_SEEK) == 0);
+    d.rate = 0.5;
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_SEEK) == 5);
     // A burst unlocks two seconds of old data but the line has stopped.
     // A trickle then resumes while the next gap grows. Only real forward
     // progress can use the received rate, and never to reduce a replay.
@@ -138,14 +151,14 @@ static void test_cache(void)
     starfish_sample(&d, 0, 0, 1, 0, 3500, 8000);
     starfish_sample(&d, 1, 1.5, 1, 2000, 1500, 8000);
     assert_true(d.rate == 2 && d.received_rate == 0);
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 2);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_PLAY) == 2);
     starfish_sample(&d, 2, 1.5, 1, 2000, 2600, 8000);
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 10);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_PLAY) == 10);
     starfish_sample(&d, 3, 2, 1, 2100, 3500, 8000);
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 2);
-    assert_true(starfish_wait_seconds(&d, 1, 1, false) == 9);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_PLAY) == 2);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_OFF) == 9);
     starfish_sample(&d, 4, 2.1, 1, 2200, 3900, 8000);
-    assert_true(starfish_wait_seconds(&d, 1, 1, true) == 5);
+    assert_true(starfish_wait_seconds(&d, 1, 1, SF_PREROLL_PLAY) == 5);
     d = (struct starfish_delivery){0};
     for (int i = 0; i <= 40; i++)
         starfish_sample(&d, i * 0.25, 0, 1, 0, 0, 8000);

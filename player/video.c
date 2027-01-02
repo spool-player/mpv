@@ -305,7 +305,7 @@ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
     bool expect_audio = audio ? !audio->ao || is_starfish_audio_out(mpctx)
                               : !!mpctx->current_track[0][STREAM_AUDIO];
     set_starfish_audio_expected(mpctx, expect_audio);
-    set_starfish_preroll(mpctx, true);
+    set_starfish_preroll(mpctx, SF_PREROLL_PLAY);
 
     struct vo_chain *vo_c = talloc_zero(NULL, struct vo_chain);
     mpctx->vo_chain = vo_c;

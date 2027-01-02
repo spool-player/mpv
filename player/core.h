@@ -469,7 +469,7 @@ typedef struct MPContext {
     bool paused_for_cache;
     bool starfish_cache_hold;
     struct starfish_delivery starfish_delivery;
-    bool starfish_preroll;
+    enum starfish_preroll starfish_preroll;
     bool starfish_preroll_wait;
     double starfish_cache_pts;
     bool starfish_audio_replay;
@@ -556,7 +556,7 @@ struct mp_abort_entry {
 // audio.c
 void reset_audio_state(struct MPContext *mpctx);
 void clear_starfish_rates(struct MPContext *mpctx);
-void set_starfish_preroll(struct MPContext *mpctx, bool enable);
+void set_starfish_preroll(struct MPContext *mpctx, enum starfish_preroll mode);
 void mark_starfish_audio_sync_seek(struct MPContext *mpctx);
 void prepare_starfish_audio_resume(struct MPContext *mpctx);
 void reinit_audio_chain(struct MPContext *mpctx);

@@ -7867,7 +7867,7 @@ static void fill_dynamic(struct priv *p)
         // stall stays hidden.
         if (!p->validator && (p->nearby || p->nearby_requests)) {
             double second = p->ctx->media_bitrate > 0 ? p->ctx->media_bitrate / 8 : 256 << 10;
-            bytes = MPMIN(bytes, (uint64_t)MPCLAMP(second, 64 << 10, 1 << 20));
+            bytes = MPMIN(bytes, (uint64_t)MPMAX(second, 64 << 10));
         }
         if (p->range_grant && p->next_schedule - p->primary_end < (uint64_t)lanes * (1 << 20))
             bytes = MPMIN(bytes, 1 << 20);

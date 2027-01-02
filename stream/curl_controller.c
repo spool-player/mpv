@@ -148,13 +148,28 @@ static bool cold(const struct mp_curl_flight *f, int64_t now, int64_t rtt)
     return !f->last_ns || (now - f->last_ns > SECOND / 5 && now - f->last_ns > 2 * rtt);
 }
 
+// What the round under way says about the next ones.
+static uint64_t current_round(const struct mp_curl_flight *f, int64_t rtt)
+{
+    return f->lost_ns && f->start_ns < f->lost_ns + rtt ? f->current * 7 / 10 : f->current;
+}
+
+void mp_curl_flight_lost(struct mp_curl_flight *f, int64_t now, int64_t rtt)
+{
+    if (!f->last_ns || (f->lost_ns && now - f->lost_ns < rtt))
+        return;
+    f->lost_ns = now;
+    for (int n = 0; n < 10; n++)
+        f->rounds[n] = f->rounds[n] * 7 / 10;
+}
+
 void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint64_t bytes)
 {
     if (cold(f, now, rtt)) {
         *f = (struct mp_curl_flight){.start_ns = now};
     } else if (now - f->start_ns >= rtt) {
         bool next = now - f->start_ns < 2 * rtt;
-        f->rounds[f->round++ % 10] = f->current;
+        f->rounds[f->round++ % 10] = current_round(f, rtt);
         f->older = next ? f->previous : 0;
         f->previous = next ? f->current : 0;
         f->current = 0;
@@ -186,7 +201,7 @@ uint64_t mp_curl_flight_best(const struct mp_curl_flight *f, int64_t now, int64_
 {
     if (!f || !f->last_ns)
         return 14600;
-    uint64_t bytes = f->current;
+    uint64_t bytes = current_round(f, rtt);
     for (int n = 0; n < 10; n++)
         bytes = f->rounds[n] > bytes ? f->rounds[n] : bytes;
     return after_idle(f, bytes, now, rtt);
@@ -541,6 +556,13 @@ static bool reserve_full(const struct mp_curl_observation *o)
     return o->cache_target_reached || o->buffer_seconds >= ample_buffer_seconds;
 }
 
+// Whether received_per_second says nothing. On a lossy path second tries are
+// so frequent that it has to count with them.
+static bool arrivals_blocked(const struct mp_curl_observation *o)
+{
+    return o->blocked && !o->raced;
+}
+
 // Do not undo a refill on the strength of an old burst. Count only
 // fully busy seconds, once each. The lower quartile must cover demand
 // even at the smaller count, and the reserve must have recovered.
@@ -549,7 +571,7 @@ static void review_refill(struct mp_curl_controller *c, const struct mp_curl_obs
     if (!c->refill_floor)
         return;
     bool usable = o->buffer_valid && !o->paused && !o->seeking && !o->retrying &&
-        !o->foreign && !o->blocked && !o->overlap && !o->memory_pressure;
+        !o->foreign && !arrivals_blocked(o) && !o->overlap && !o->memory_pressure;
     int64_t second = o->now_ns / SECOND;
     if (second == c->lane_second)
         return;
@@ -620,7 +642,7 @@ static bool undo_refill(struct mp_curl_controller *c, const struct mp_curl_obser
         return true;
     }
     if (o->now_ns - c->step_ns < 4 * SECOND || o->now_ns / SECOND == c->step_second ||
-        !(o->received_per_second > 0) || o->retrying || o->foreign || o->blocked ||
+        !(o->received_per_second > 0) || o->retrying || o->foreign || arrivals_blocked(o) ||
         !o->resources_valid || c->state != MP_CURL_OBSERVE)
         return false;
     c->step_second = o->now_ns / SECOND;
@@ -652,7 +674,7 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
     // The restored count may have just one lane. A full second on
     // that lane can disprove an old limit even above playback demand.
     double received = o->received_per_second;
-    bool changed = received > 0 && !o->blocked && !o->paused && !o->seeking &&
+    bool changed = received > 0 && !arrivals_blocked(o) && !o->paused && !o->seeking &&
         !o->retrying && !o->overlap && !o->foreign && o->resources_valid &&
         o->now_ns - c->refill_ns >= 2 * SECOND &&
         (received <= .67 * c->line_rate || received >= 1.5 * c->line_rate);
@@ -677,7 +699,7 @@ static void refill(struct mp_curl_controller *c, const struct mp_curl_observatio
     if (c->line_rate || !hungry || (!measured && !(o->capacity > 0)) ||
         !o->consumer_wanted || !o->buffer_valid || o->eof ||
         (!shared && o->fixed_requests) || o->paused || o->seeking || o->retrying || o->overlap ||
-        o->blocked || o->memory_pressure || o->foreign || !o->resources_valid ||
+        (measured ? arrivals_blocked(o) : o->blocked) || o->memory_pressure || o->foreign || !o->resources_valid ||
         !o->network_wait_available || o->network_wait_ratio < .5 || o->storage_ratio >= .05 ||
         (o->worker_cpu_available && o->worker_cpu >= .7) ||
         o->requests < 1 || (!shared && o->requests >= o->max_requests) || o->max_requests > MP_CURL_MAX_LANES ||

@@ -231,13 +231,13 @@ static double rounds_left(const struct mp_curl_flight *flight, int64_t now, int6
     return grows ? log2(1 + flights) : flights;
 }
 
-// Whether a part still missing comes earlier over an idle connection, whose
-// last flight is given. That one has to answer a request first.
+// Whether a part still missing comes earlier over an idle connection. That
+// one has to answer a request first, and may be the narrower of the two.
 bool mp_curl_second_way(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
-                        uint64_t remaining, uint64_t idle)
+                        uint64_t remaining, const struct mp_curl_flight *idle)
 {
     return idle && rounds_left(flight, now, rtt, remaining) >
-        1.5 + log2(1 + (double)remaining / idle);
+        1.5 + rounds_left(idle, now, rtt, remaining);
 }
 
 // Another connection has brought the piece. A new one in place of this one

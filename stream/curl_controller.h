@@ -177,7 +177,7 @@ uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64
 // round trip, so the best one of the last ten says more than the latest.
 uint64_t mp_curl_flight_best(const struct mp_curl_flight *f, int64_t now, int64_t rtt);
 bool mp_curl_second_way(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
-                        uint64_t remaining, uint64_t idle);
+                        uint64_t remaining, const struct mp_curl_flight *idle);
 bool mp_curl_drain_loser(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
                          uint64_t remaining);
 uint64_t mp_curl_window_piece(uint64_t limit, uint64_t flight, double rounds);

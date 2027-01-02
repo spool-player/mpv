@@ -7922,6 +7922,26 @@ static void fill_dynamic(struct priv *p)
             }
         }
     }
+    // Without a validator a piece plays only once it is complete. Near by ask
+    // for half a second of film in a piece, and for three of them at once.
+    // More keeps the first one waiting on a slow line, and hides what arrives
+    // before a stall. The pieces of a dense film are smaller than that.
+    uint64_t light = 0, on_the_way = 0;
+    double rtt_ms = shortest_rtt_ms(p);
+    if (!p->validator && p->main_playback && !p->opts->fixed_requests && !p->control_phase &&
+        film_version(p) == 11 && rtt_ms > 0 && rtt_ms <= 10 && p->ctx->media_bitrate > 0)
+    {
+        // Where every answer takes long, a piece has to last until the next.
+        double wait = 1.25 * shorter(p->least_ttfb_ms, p->least_ttfb_before_ms) / 1000;
+        light = MPMAX(p->ctx->media_bitrate / 8 * MPCLAMP(wait, .5, 1), 64 << 10);
+        if (!p->primary_done)
+            on_the_way = p->primary_end - p->request_start - p->request_received;
+        for (int n = 0; n < p->range_count; n++) {
+            const struct range_desc *range = &p->ranges[(p->range_head + n) % p->num_ranges];
+            if (!range->complete)
+                on_the_way += range->end - range->start;
+        }
+    }
     mp_mutex_unlock(&p->mtx);
 
     // Avoid filling the old ring while its replacement needs the link.
@@ -7995,12 +8015,12 @@ static void fill_dynamic(struct priv *p)
             }
         }
         uint64_t bytes = p->segment_size;
-        // Without a validator a piece plays only once it is complete. Near by
-        // ask for about a second of a light film, or what arrives before a
-        // stall stays hidden.
-        if (!p->validator && (p->nearby || p->nearby_requests)) {
-            double second = p->ctx->media_bitrate > 0 ? p->ctx->media_bitrate / 8 : 256 << 10;
-            bytes = MPMIN(bytes, (uint64_t)MPMAX(second, 64 << 10));
+        if (light) {
+            bytes = MPMIN(bytes, light);
+            if (on_the_way && on_the_way + bytes > 3 * light && !p->retry.pending)
+                break;
+        } else if (!p->validator && p->nearby) {
+            bytes = MPMIN(bytes, 256 << 10);
         }
         if (p->range_grant && p->next_schedule - p->primary_end < (uint64_t)lanes * (1 << 20))
             bytes = MPMIN(bytes, 1 << 20);
@@ -8100,6 +8120,7 @@ static void fill_dynamic(struct priv *p)
             break;
         }
         end_ring_wait(p);
+        on_the_way += range->end - range->start;
         if (fresh || (!p->range_grant && scheduled + 1 == p->selected_requests && open_spare(p, now)))
             request->ref.fresh_connection = true;
         if (!start_range_transfer(request, range))

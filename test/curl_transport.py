@@ -3233,6 +3233,26 @@ class CurlTransport(unittest.TestCase):
                 wait(lambda: player.get("time-pos") > stopped + 1.5)
                 sent[0] = len(origin.payload)
 
+    def test_a_light_film_nearby_asks_for_little_at_once(self):
+        # A server of 1.2 Mbit/s in all and a film of 1 Mbit/s, without an ETag
+        # or a date. Much asked for at once keeps the piece in front waiting.
+        options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": "31250", "ao-null-untimed": "no",
+                   "cache-pause-initial": "no", "cache-pause-wait": "1", "curl-buffer-size": "8MiB",
+                   "curl-max-request-size": "4MiB", "curl-parallel-requests": "16"}
+        with Origin(size=6 << 20, latency=.002, per_lane=0, shared=150000, nagle=False) as origin, \
+                contextlib.closing(Player(LIBRARY, **options)) as player:
+            origin.payload = origin.pcm
+            most = []
+            origin.before_body = lambda start: most.append(origin.active)
+            player.configure(1, max_requests=16, http_mode=2, direct_file=True, delivery_bitrate=1000000.)
+            player.command("loadfile", origin.url)
+            started = time.monotonic()
+            while time.monotonic() - started < 14:
+                player.lib.mpv_wait_event(player.handle, .05)
+            self.assertGreater(player.get("time-pos"), 12, origin.requests)
+            self.assertLessEqual(max(most), 3)
+            self.assertLessEqual(max(b - a for a, b in origin.requests[1:]), 64 << 10)
+
     def check_nearby_playback(self, bitrate, latency, per_lane, shared=50000000, etag='"film"'):
         options = {"demuxer": "rawaudio", "demuxer-rawaudio-rate": str(round(bitrate / (16 * 32))),
                    "demuxer-rawaudio-channels": "16", "demuxer-rawaudio-format": "s32le",

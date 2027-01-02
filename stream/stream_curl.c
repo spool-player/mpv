@@ -852,7 +852,10 @@ static int origin_count(struct priv *p, int limit, int64_t now)
             entry->busy = p->busy;
             entry->probe_ns = now + (p->busy ? busy_wait(p->busy)
                                              : MPMAX(MP_TIME_S_TO_NS(60), p->probe_wait_ns));
-        } else if (entry->connections && !entry->busy && now >= entry->probe_ns) {
+        } else if (entry->connections && !entry->busy && now >= entry->probe_ns &&
+                   (entry->connections > 1 || !entry->close_limit_ns)) {
+            // A single one it did not refuse in words holds until it expires:
+            // from HTTP/2, which shares it, all requests would leave at once.
             entry->connections++;
             entry->probe_ns = now + MP_TIME_S_TO_NS(60);
         }

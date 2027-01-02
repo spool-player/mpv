@@ -5814,7 +5814,7 @@ class CurlTransport(unittest.TestCase):
                     self.drop(end)
                     end.close()
 
-    def check_one_http2_connection(self, way, seconds):
+    def check_one_http2_connection(self, way, seconds, later=0):
         # The film begins over HTTP/2 and would move to several HTTP/1.1
         # connections. All requests can share the one that is let in.
         if not shutil.which("nghttpx") or not shutil.which("openssl"):
@@ -5837,13 +5837,16 @@ class CurlTransport(unittest.TestCase):
                 self.assertLess(result["first-progress-seconds"], seconds)
                 self.assertLessEqual(len(extra), 24)
                 tried = len(extra)
+                time.sleep(later)
                 player.configure(2, max_requests=8, delivery_bitrate=60000000.)
                 player.play(url, timeout=40)
                 self.assertLessEqual(len(extra) - tried, 1)
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_an_http2_server_that_resets_other_connections_plays_over_the_first(self):
-        self.check_one_http2_connection("reset", 5)
+        # A film over HTTP/1.1 tries one more connection after a minute. From
+        # HTTP/2 all requests would leave, and all but one be refused again.
+        self.check_one_http2_connection("reset", 5, later=61)
 
     @unittest.skipUnless(shutil.which("unshare") and shutil.which("tc"), "needs a network of its own")
     def test_an_http2_server_that_ignores_other_connections_plays_over_the_first(self):
@@ -6902,7 +6905,7 @@ SECONDS = {
     "a_server_that_drops_the_older_connection_plays_over_one": 14,
     "an_http2_server_that_drops_the_older_connection_plays_over_one": 27,
     "an_http2_server_that_ignores_other_connections_plays_over_the_first": 13,
-    "an_http2_server_that_resets_other_connections_plays_over_the_first": 13,
+    "an_http2_server_that_resets_other_connections_plays_over_the_first": 74,
     "a_film_closed_early_still_teaches_the_next_one": 9,
 }
 # On a busy machine a fast server looks slow, and the player is right to open

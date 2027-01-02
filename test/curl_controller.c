@@ -460,6 +460,43 @@ static void seek_leaves_the_old_trial_behind(void)
     assert(!c.last_trial.ended_ns && !c.counts[1].rejected_ns);
 }
 
+static void jump_keeps_the_open_lanes(void)
+{
+    // A fast sample at 27 preceded the jump. The first batch has
+    // already opened 28, with no useful reserve at the new position.
+    struct mp_curl_observation o = observation(28);
+    o.max_requests = 28;
+    o.seeking = true;
+    o.protect_playback = true;
+    o.rtt_ms = 400;
+    o.buffer_seconds = 0;
+    struct mp_curl_controller c = {0};
+    c.counts[26] = (struct mp_curl_count_evidence){
+        .samples = 1, .playback_samples = 1, .capacity = 20000000, .profile = o.profile,
+    };
+    assert(mp_curl_controller_decide(&c, &o) == 28);
+    assert(c.reason == MP_CURL_REASON_STARTUP && !c.experiment);
+    o.now_ns += SECOND;
+    o.fixed_requests = 27;
+    assert(mp_curl_controller_decide(&c, &o) == 27);
+}
+
+static void playback_needs_time_for_all_three_batches(void)
+{
+    struct mp_curl_observation o = observation(4);
+    o.protect_playback = true;
+    o.rtt_ms = 400;
+    o.buffer_seconds = 1;
+    struct mp_curl_controller c = {0};
+    assert(mp_curl_controller_decide(&c, &o) == 4);
+    assert(!c.experiment && c.reason == MP_CURL_REASON_HEADROOM && !c.last_trial_ns);
+    o.now_ns += SECOND;
+    o.buffer_seconds = 20;
+    o.underrun = true;
+    mp_curl_controller_decide(&c, &o);
+    assert(c.experiment);
+}
+
 static void seeks_bound_speculative_bytes(void)
 {
     // A 27 ms path delivering 20 MB/s carries 540000 bytes per RTT.
@@ -480,6 +517,238 @@ static void a_refill_divides_the_same_bytes_across_more_lanes(void)
     assert(mp_curl_range_share(MIB / 2, 16, 8) == MIB);
     assert(mp_curl_range_share(MIB, 8, 13) == 10 * 65536);
     assert(mp_curl_range_share(65536, 2, 8) == 65536);
+}
+
+static void distant_playback_needs_more_than_the_opening_batch(void)
+{
+    // One batch at 60 Mbit/s, 300 ms. Even a very large receive
+    // window must not leave more batches behind a single lost piece.
+    const double demand = 60e6 / 8;
+    uint64_t piece = 2 * MIB;
+    for (int n = 8; n <= 16; n += 4) {
+        struct mp_curl_range_plan plan = mp_curl_playback_range(
+            demand, .3, n, 4 * MIB, 64 * MIB);
+        assert(plan.batch == n * piece && plan.piece == piece);
+    }
+    assert(mp_curl_playback_range(demand, .3, 8, MIB, 64 * MIB).batch == 8 * MIB);
+    for (int room = 4; room <= 32; room *= 2) {
+        struct mp_curl_range_plan plan = mp_curl_playback_range(
+            demand, .3, 8, 4 * MIB, room * MIB);
+        assert(plan.batch == 16 * MIB);
+        assert(plan.piece == (room < 16 ? room * MIB / 8 : piece));
+    }
+    // Waiting for a nearby origin is not distance.
+    assert(!mp_curl_playback_range(23e6 / 8, .027, 8, 4 * MIB, 64 * MIB).batch);
+    assert(!mp_curl_playback_range(23e6 / 8, .1, 8, 4 * MIB, 64 * MIB).batch);
+    assert(!mp_curl_playback_range(200e6 / 8, .002, 8, 4 * MIB, 64 * MIB).batch);
+}
+
+static void sixteen_cold_sockets_can_cover_a_distant_remux(void)
+{
+    struct mp_curl_startup_input in = {
+        .max_requests = 16, .independent = true,
+        .demand_bps = 150e6, .rtt_ms = 400, .receive_window_bytes = 3 * MIB,
+    };
+    // 7.5 MB per round trip. IW10 after five doublings on sixteen
+    // sockets is 7.48 MB. One shared socket cannot do this.
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 16);
+    in.independent = false;
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 8);
+    in.independent = true;
+    in.max_requests = 7;
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 7);
+    in.max_requests = 16;
+    in.demand_bps = 60e6;
+    in.rtt_ms = 300;
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 16);
+    const int rooms[] = {36, 72, 128};
+    for (int i = 0; i < 3; i++) {
+        int room = rooms[i];
+        struct mp_curl_range_plan plan = mp_curl_playback_range(
+            150e6 / 8, .4, 16, 4 * MIB, room * MIB);
+        assert(plan.batch == 32 * MIB && plan.piece == 2 * MIB);
+    }
+}
+
+static void a_faster_idle_connection_alone_does_not_justify_a_race(void)
+{
+    // Another request has finished, but this reply is still progressing.
+    assert(!mp_curl_near_race(.010, .100, 0));
+    // A delay already covered by playable data costs the viewer nothing.
+    assert(!mp_curl_near_race(.150, .100, 2));
+    assert(mp_curl_near_race(.150, .100, 0));
+    assert(mp_curl_near_race(.150, .100, .100));
+}
+
+static void a_full_line_is_not_silence(void)
+{
+    const int64_t rtt = 2 * SECOND / 5;
+    assert(!mp_curl_reply_silent(rtt, rtt, rtt));
+    assert(mp_curl_reply_silent(rtt * 3 / 2, rtt, rtt));
+    // With a queue on the line the next flight takes that much longer.
+    assert(!mp_curl_reply_silent(rtt * 7 / 4, rtt, rtt * 3 / 2));
+    assert(mp_curl_reply_silent(rtt * 9 / 4, rtt, rtt * 3 / 2));
+    // A server that needed seconds to begin does not get them again.
+    assert(mp_curl_reply_silent(3 * rtt, rtt, 10 * rtt));
+}
+
+static void a_race_goes_to_a_connection_that_has_shown_more(void)
+{
+    const int64_t rtt = 2 * SECOND / 5;
+    struct mp_curl_flight grows = {0}, stays = {0}, wide = {0}, thin = {0};
+    for (int n = 0; n < 4; n++) {
+        mp_curl_flight_add(&grows, SECOND + n * rtt, rtt, 14600 << n);
+        mp_curl_flight_add(&stays, SECOND + n * rtt, rtt, 60000);
+        mp_curl_flight_add(&wide, SECOND + n * rtt, rtt, MIB);
+        mp_curl_flight_add(&thin, SECOND + n * rtt, rtt, 30000);
+    }
+    int64_t now = SECOND + 3 * rtt + rtt / 2;
+    // None is free, or only one as small as this. Wait for the next.
+    assert(!mp_curl_second_way(&stays, now, rtt, 60000, NULL));
+    assert(!mp_curl_second_way(&stays, now, rtt, 3 * 60000, &stays));
+    // Half as wide and no longer growing: it would take twice as long.
+    assert(!mp_curl_second_way(&stays, now, rtt, 3 * MIB, &thin));
+    // It has lost a packet. A wide one brings the rest in two round trips.
+    assert(mp_curl_second_way(&stays, now, rtt, 2 * MIB, &wide));
+    assert(!mp_curl_second_way(&stays, now, rtt, 60000, &wide));
+    // This one still doubles and is as soon as another.
+    assert(!mp_curl_second_way(&grows, now, rtt, 256 * 1024, &wide));
+    // Nothing for two round trips is no growth.
+    assert(mp_curl_second_way(&grows, now + 2 * rtt, rtt, MIB, &wide));
+    // A loser that grows is worth its rest. One that stands still is not.
+    assert(mp_curl_drain_loser(&grows, now, rtt, 2 * MIB));
+    assert(mp_curl_drain_loser(&stays, now, rtt, 4 * 60000));
+    assert(!mp_curl_drain_loser(&stays, now, rtt, 2 * MIB));
+    assert(!mp_curl_drain_loser(NULL, now, rtt, 1024));
+}
+
+static void a_lost_packet_makes_the_next_pieces_smaller(void)
+{
+    const int64_t rtt = 2 * SECOND / 5;
+    struct mp_curl_flight flight = {0}, moved = {0};
+    for (int n = 0; n < 4; n++) {
+        mp_curl_flight_add(&flight, SECOND + n * rtt, rtt, MIB);
+        mp_curl_flight_add(&moved, SECOND + n * rtt, rtt, MIB);
+    }
+    int64_t now = SECOND + 3 * rtt + rtt / 2;
+    assert(mp_curl_flight_best(&flight, now, rtt) == MIB);
+    // Once for all the packets missing in one round trip.
+    mp_curl_flight_lost(&flight, now, rtt);
+    mp_curl_flight_lost(&flight, now + rtt / 4, rtt);
+    assert(mp_curl_flight_best(&flight, now + rtt / 4, rtt) == MIB * 7 / 10);
+    // What was sent before the sender knew does not bring the old window back.
+    mp_curl_flight_add(&flight, SECOND + 4 * rtt, rtt, MIB);
+    mp_curl_flight_add(&flight, SECOND + 5 * rtt, rtt, MIB * 7 / 10);
+    assert(mp_curl_flight_best(&flight, SECOND + 5 * rtt + rtt / 2, rtt) == MIB * 7 / 10);
+    // And it can grow again.
+    mp_curl_flight_add(&flight, SECOND + 6 * rtt, rtt, MIB * 9 / 10);
+    assert(mp_curl_flight_best(&flight, SECOND + 6 * rtt + rtt / 2, rtt) == MIB * 9 / 10);
+    // Packets that only change places look the same. Each round counts once.
+    for (int n = 4; n < 40; n++) {
+        mp_curl_flight_add(&moved, SECOND + n * rtt, rtt, MIB);
+        mp_curl_flight_lost(&moved, SECOND + n * rtt + rtt / 2, rtt);
+    }
+    assert(mp_curl_flight_best(&moved, SECOND + 39 * rtt + rtt / 2, rtt) >= MIB * 7 / 10);
+}
+
+static void a_piece_fits_the_window_of_its_connection(void)
+{
+    assert(mp_curl_window_piece(2 * MIB, 0, 9) == MIB / 4);
+    assert(mp_curl_window_piece(2 * MIB, 14600, 9) == MIB / 4);
+    // Four windows at most: a jump has to wait for what is left of it.
+    assert(mp_curl_window_piece(2 * MIB, 128 * 1024, 9) == 512 * 1024);
+    assert(mp_curl_window_piece(2 * MIB, 512 * 1024, 9) == 2 * MIB);
+    assert(mp_curl_window_piece(2 * MIB, 2 * MIB, 9) == 4 * MIB);
+    assert(mp_curl_window_piece(64 * 1024, 14600, 9) == 64 * 1024);
+    // Close to the front a narrow one must not hold the picture up.
+    assert(mp_curl_window_piece(2 * MIB, 192 * 1024, 0) == 384 * 1024);
+    assert(mp_curl_window_piece(2 * MIB, 192 * 1024, 3) == 576 * 1024);
+    // Spread a full cache's next round of useful data across the lanes.
+    assert(mp_curl_refill_piece(17500000, .4, 28, 2 * MIB) == 250000);
+    assert(mp_curl_refill_piece(17500000, .4, 4, MIB) == MIB);
+    assert(mp_curl_refill_piece(1000000, .4, 28, MIB) == 65536);
+    assert(!mp_curl_refill_piece(17500000, 0, 28, MIB));
+    assert(!mp_curl_refill_piece(0, .4, 28, MIB));
+    assert(!mp_curl_refill_piece(17500000, .4, 0, MIB));
+}
+
+static void refill_counts_the_space_already_promised_to_ranges(void)
+{
+    // A 400 MiB cache with 310 MiB ready and 50 MiB of ranges already
+    // reserved has just the intended 10% free. Start pacing now.
+    assert(mp_curl_refill_rate(10 * MIB, 310 * MIB, 400 * MIB, 40 * MIB, false) == 10 * MIB);
+    assert(!mp_curl_refill_rate(10 * MIB, 310 * MIB, 400 * MIB, 90 * MIB, false));
+    assert(mp_curl_refill_rate(10 * MIB, 310 * MIB, 400 * MIB, 30 * MIB, false) == 5 * MIB);
+    assert(mp_curl_refill_rate(10 * MIB, 310 * MIB, 400 * MIB, 90 * MIB, true) == 15 * MIB);
+    // A hole can leave a small playable reserve behind a full range queue.
+    assert(!mp_curl_refill_rate(10 * MIB, 8 * MIB, 128 * MIB, 0, true));
+    assert(!mp_curl_refill_rate(10 * MIB, 0, 0, 0, false));
+}
+
+static void the_count_covers_the_densest_scenes(void)
+{
+    struct mp_curl_startup_input in = {.max_requests = 32, .independent = true, .rtt_ms = 400};
+    const double rates[] = {60e6, 90e6, 150e6};
+    for (int i = 0; i < 3; i++) {
+        in.demand_bps = rates[i];
+        assert(mp_curl_controller_startup_requests(NULL, &in) == 28);
+        assert(mp_curl_playback_limit(32, 28, rates[i], 400, true) == 32);
+    }
+    in.demand_bps = 23e6;
+    assert(mp_curl_controller_startup_requests(NULL, &in) <= 16);
+}
+
+static void widen_only_for_independent_sockets_on_a_distant_path(void)
+{
+    struct mp_curl_startup_input in = {
+        .max_requests = 32, .independent = true,
+        .demand_bps = 150e6, .rtt_ms = 400, .receive_window_bytes = 256 * 1024,
+    };
+    assert(mp_curl_controller_startup_requests(NULL, &in) == 28);
+    assert(mp_curl_playback_limit(32, 8, 150e6, 400, true) == 16);
+    assert(mp_curl_playback_limit(32, 16, 150e6, 400, false) == 16);
+    assert(mp_curl_playback_limit(32, 16, 150e6, 100, true) == 16);
+    assert(mp_curl_playback_limit(32, 16, 23e6, 400, true) == 16);
+    assert(mp_curl_playback_limit(17, 16, 150e6, 400, true) == 17);
+    assert(mp_curl_playback_limit(12, 12, 150e6, 400, true) == 12);
+    for (int sockets = 16; sockets <= 32; sockets += 4) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(sockets);
+        o.demand_bps = 150e6;
+        o.rtt_ms = 400;
+        o.capacity = o.received_per_second = 10e6;
+        o.buffer_seconds = 1;
+        o.max_requests = mp_curl_playback_limit(32, sockets, o.demand_bps, o.rtt_ms, true);
+        assert(o.max_requests == (sockets < 32 ? sockets + 4 : 32));
+        mp_curl_controller_tick(&c, &o);
+        if (sockets < 32)
+            assert(c.action == MP_CURL_RESTORE && c.target_requests == sockets + 4);
+        else
+            assert(c.action == MP_CURL_HOLD);
+        struct mp_curl_range_plan plan = mp_curl_playback_range(
+            150e6 / 8, .4, sockets, 4 * MIB, 128 * MIB);
+        assert(plan.piece == 2 * MIB && plan.batch == sockets * plan.piece);
+    }
+}
+
+static void second_tries_do_not_hide_a_slow_line(void)
+{
+    // With loss one piece or the other is always asked for twice.
+    for (int raced = 0; raced < 2; raced++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(28);
+        o.profile.connections = 28;
+        o.max_requests = 32;
+        o.demand_bps = 150e6;
+        o.rtt_ms = 400;
+        o.buffer_seconds = 1;
+        o.capacity = o.received_per_second = 28 * 3e6 / 8;
+        o.blocked = true;
+        o.raced = raced;
+        mp_curl_controller_tick(&c, &o);
+        assert(c.action == (raced ? MP_CURL_RESTORE : MP_CURL_HOLD));
+        assert(!raced || c.target_requests == 32);
+    }
 }
 
 static void a_raised_count_leaves_room_behind_a_gap(void)
@@ -532,21 +801,29 @@ static void only_recent_delivery_earns_a_larger_piece(void)
     uint64_t busy = mp_curl_flight_bytes(&flight, SECOND + rtt, rtt);
     uint64_t idle = mp_curl_flight_bytes(NULL, SECOND, rtt);
     assert(busy == 256 * 1024 && idle == 14600);
+    assert(mp_curl_drain_tail(&flight, SECOND + 2 * rtt, rtt, busy * 4, SECOND));
+    assert(!mp_curl_drain_tail(&flight, SECOND + 2 * rtt, rtt, busy * 4 + 1, SECOND));
+    assert(!mp_curl_drain_tail(&flight, SECOND + 4 * rtt, rtt, 1024, SECOND));
+    // It has rested, and a round trip ago it was asked again.
+    assert(mp_curl_drain_tail(&flight, SECOND + 4 * rtt, rtt, 1024, SECOND + 3 * rtt));
+    // The server may think for more than a round trip before it answers.
+    assert(mp_curl_drain_tail(&flight, SECOND + 4 * rtt, rtt, 1024, SECOND + 3 * rtt / 2));
+    assert(mp_curl_restart_piece(2 * MIB, MIB, busy, busy + 15 * idle, 16) == 64 * 1024);
     assert(mp_curl_flight_bytes(&flight, SECOND + 2 * rtt, rtt) == busy);
     assert(mp_curl_flight_bytes(&flight, SECOND + 4 * rtt, rtt) == busy / 2);
     assert(mp_curl_flight_bytes(&flight, SECOND + 5 * rtt, rtt) == busy / 4);
     assert(mp_curl_flight_bytes(&flight, SECOND + 11 * rtt, rtt) == idle);
     assert(mp_curl_flight_bytes(&flight, SECOND + 11 * rtt, 3 * rtt) == busy / 2);
     // Seven cold lanes have to cover the whole decoder and cache reserve.
-    uint64_t share = mp_curl_restart_piece(4 * MIB, 9 * MIB, idle, 7 * idle);
+    uint64_t share = mp_curl_restart_piece(4 * MIB, 9 * MIB, idle, 7 * idle, 7);
     assert(share * 7 >= 9 * MIB && share * 6 < 9 * MIB);
-    uint64_t fast = mp_curl_restart_piece(2 * MIB, 8 * MIB, busy, busy + idle);
-    uint64_t slow = mp_curl_restart_piece(2 * MIB, 8 * MIB, idle, busy + idle);
+    uint64_t fast = mp_curl_restart_piece(2 * MIB, 8 * MIB, busy, busy + idle, 2);
+    uint64_t slow = mp_curl_restart_piece(2 * MIB, 8 * MIB, idle, busy + idle, 2);
     assert(fast > slow && fast <= 2 * MIB && slow <= 512 * 1024);
     // Where the picture depends on part of one more range, fetch a
     // whole small piece. It must not wait behind another large transfer.
-    assert(mp_curl_restart_piece(2 * MIB, 230000, busy, busy) == 256 * 1024);
-    assert(mp_curl_restart_piece(64 * 1024, 230000, busy, busy) == 64 * 1024);
+    assert(mp_curl_restart_piece(2 * MIB, 230000, busy, busy, 1) == 256 * 1024);
+    assert(mp_curl_restart_piece(64 * 1024, 230000, busy, busy, 1) == 64 * 1024);
     mp_curl_flight_add(&flight, SECOND + 5 * rtt, rtt, 1000);
     assert(mp_curl_flight_bytes(&flight, SECOND + 5 * rtt, rtt) == idle);
 }
@@ -1352,6 +1629,53 @@ static void a_short_reserve_needs_at_least_one_full_step(void)
     assert(c.target_requests == 16 && c.refill_floor == 16);
 }
 
+static void a_cache_stop_hides_the_deficit_in_the_buffer_slope(void)
+{
+    // Eight sockets at 6 Mbit/s on a 60 Mbit/s film. The cache is
+    // growing only because the picture is stopped. Later pieces have
+    // overtaken the front, but even all arrivals are short of demand.
+    struct mp_curl_controller c = {0};
+    struct mp_curl_observation o = observation(8);
+    o.max_requests = 16;
+    o.demand_bps = 60e6;
+    o.capacity = 5e6;
+    o.buffer_seconds = .25;
+    o.waiting_for_cache = o.prefix_incomplete = o.reorder_growing = true;
+    mp_curl_controller_tick(&c, &o);
+    o.now_ns += SECOND;
+    o.ordered_bytes += 5000000;
+    o.buffer_seconds += 5.0 / 7.5;
+    o.received_per_second = 8 * 750000;
+    mp_curl_controller_tick(&c, &o);
+    assert(c.buffer_slope > 0);
+    assert(c.target_requests == 16 && c.action == MP_CURL_RESTORE && !c.experiment);
+}
+
+static void a_thin_cache_needs_more_than_playback_rate(void)
+{
+    enum { THIN, WAITING, NO_GAIN, FAST, ENOUGH };
+    for (int kind = THIN; kind <= ENOUGH; kind++) {
+        struct mp_curl_controller c = {0};
+        struct mp_curl_observation o = observation(8);
+        o.max_requests = 16;
+        o.demand_bps = 96000000;
+        o.buffer_seconds = kind == WAITING || kind == ENOUGH ? 3 : 1;
+        o.waiting_for_cache = kind == WAITING;
+        o.reorder_growing = o.prefix_incomplete = true;
+        int steps = 0;
+        double line = kind == NO_GAIN ? 13200000 : 1e9;
+        double lane = kind == FAST ? 2000000 : 1650000;
+        int count = play_on_line(&c, &o, line, lane, 16, &steps);
+        if (kind == FAST || kind == ENOUGH) {
+            assert(count == 8 && !steps);
+        } else if (kind == NO_GAIN) {
+            assert(count == 8 && steps == 2 && c.line_rate > 0);
+        } else {
+            assert(count == 16 && steps == 1);
+        }
+    }
+}
+
 static void a_rising_reserve_is_not_yet_full(void)
 {
     struct mp_curl_observation o = observation(16);
@@ -1550,12 +1874,27 @@ int main(void)
     a_refill_does_not_need_another_copy_of_the_old_batch();
     a_restored_count_can_refill_before_the_next_trial();
     a_short_reserve_needs_at_least_one_full_step();
+    a_thin_cache_needs_more_than_playback_rate();
     a_rising_reserve_is_not_yet_full();
     recovery_cannot_restore_a_smaller_burst_count();
     interrupted_trial_must_serve_the_reader();
     seek_leaves_the_old_trial_behind();
+    jump_keeps_the_open_lanes();
+    playback_needs_time_for_all_three_batches();
     seeks_bound_speculative_bytes();
     a_refill_divides_the_same_bytes_across_more_lanes();
+    a_cache_stop_hides_the_deficit_in_the_buffer_slope();
+    widen_only_for_independent_sockets_on_a_distant_path();
+    a_faster_idle_connection_alone_does_not_justify_a_race();
+    a_full_line_is_not_silence();
+    a_race_goes_to_a_connection_that_has_shown_more();
+    a_lost_packet_makes_the_next_pieces_smaller();
+    a_piece_fits_the_window_of_its_connection();
+    refill_counts_the_space_already_promised_to_ranges();
+    the_count_covers_the_densest_scenes();
+    sixteen_cold_sockets_can_cover_a_distant_remux();
+    distant_playback_needs_more_than_the_opening_batch();
+    second_tries_do_not_hide_a_slow_line();
     a_raised_count_leaves_room_behind_a_gap();
     restart_covers_decoder_and_cache();
     only_recent_delivery_earns_a_larger_piece();

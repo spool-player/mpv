@@ -3,6 +3,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define MP_CURL_MAX_LANES 32
+
 // Pure transport policy. Curl, clocks, admission and publication stay with the
 // worker. A decision describes bytes the worker must reserve before applying it.
 enum mp_curl_controller_state {
@@ -76,7 +78,7 @@ struct mp_curl_trial {
     double before, during, after; // bytes/s
 };
 struct mp_curl_controller {
-    struct mp_curl_count_evidence counts[16];
+    struct mp_curl_count_evidence counts[MP_CURL_MAX_LANES];
     struct mp_curl_trial last_trial;
     int state, reason, baseline, candidate, action, target_requests;
     int64_t epoch, profile_generation, last_trial_ns, started_ns, last_now_ns;
@@ -112,7 +114,9 @@ struct mp_curl_observation {
     double hol_ratio, worker_cpu, network_wait_ratio, storage_ratio;
     double phase_seconds, prefix_lag_seconds, rtt_ms, ttfb_ms;
     bool slow_origin, reader_starved, building_reserve, waiting_for_cache;
+    bool protect_playback; // the main reader has reported its playback state
     bool worker_cpu_available, network_wait_available;
+    bool raced; // blocked only for a second try, which leaves received_per_second as it is
     bool foreign, blocked, paused, explore, seeking, eof, retrying, overlap;
     bool memory_pressure, underrun, buffer_valid, cache_target_reached;
     bool reorder_growing, playable_progress, prefix_incomplete, consumer_wanted;
@@ -146,23 +150,55 @@ void mp_curl_controller_tick(struct mp_curl_controller *c, const struct mp_curl_
 int mp_curl_controller_decide(struct mp_curl_controller *c, const struct mp_curl_observation *o);
 int mp_curl_controller_best(const struct mp_curl_controller *c, int maximum);
 double mp_curl_path_rtt_ms(double tcp_rtt_ms, double connect_rtt_ms, double ttfb_ms);
+// Additional independent sockets are for long paths that need them.
+int mp_curl_playback_limit(int maximum, int serving, double demand_bps, double rtt_ms,
+                           bool independent);
 // Keep the batch volume when the same path uses a different lane count.
 uint64_t mp_curl_range_share(uint64_t size, int before, int after);
 // The piece for this many requests. before is the count that the size belongs
 // to, 0 while the first one is still being found.
 uint64_t mp_curl_range_for_count(uint64_t size, int before, int lanes,
                                  uint64_t room, uint64_t maximum);
-// Recent body delivery in two successive round trips on one socket.
+// One batch wanted on the path and the piece affordable now. Both zero
+// when the ordinary startup and short-path rules suffice.
+struct mp_curl_range_plan {
+    uint64_t batch, piece;
+};
+struct mp_curl_range_plan mp_curl_playback_range(double demand, double rtt, int lanes,
+                                                uint64_t maximum, uint64_t room);
+// Recent body delivery in three successive round trips on one socket.
 struct mp_curl_flight {
     int64_t start_ns, last_ns;
-    uint64_t current, previous;
+    uint64_t current, previous, older;
+    uint64_t rounds[10]; // the last complete ones
+    unsigned round;
+    int64_t lost_ns; // when a packet was last missing
 };
 void mp_curl_flight_add(struct mp_curl_flight *f, int64_t now, int64_t rtt, uint64_t bytes);
+// A packet is missing. The sender now takes its window down to 70 percent, and
+// what it sent before that still arrives for one more round trip.
+void mp_curl_flight_lost(struct mp_curl_flight *f, int64_t now, int64_t rtt);
 uint64_t mp_curl_flight_bytes(const struct mp_curl_flight *f, int64_t now, int64_t rtt);
+bool mp_curl_near_race(double quiet, double wait, double buffer);
+// Nothing for longer than the pause between two flights. A full line makes its
+// round trip longer, and that is how long this reply waited for its first byte.
+bool mp_curl_reply_silent(int64_t quiet, int64_t rtt, int64_t first_byte);
+// What the connection can carry. Small pieces do not fill its window in every
+// round trip, so the best one of the last ten says more than the latest.
+uint64_t mp_curl_flight_best(const struct mp_curl_flight *f, int64_t now, int64_t rtt);
+bool mp_curl_second_way(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
+                        uint64_t remaining, const struct mp_curl_flight *idle);
+bool mp_curl_drain_loser(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
+                         uint64_t remaining);
+uint64_t mp_curl_window_piece(uint64_t limit, uint64_t flight, double rounds);
+double mp_curl_refill_rate(double rate, int64_t forward, int64_t limit, uint64_t room, bool full);
+uint64_t mp_curl_refill_piece(double rate, double rtt, int lanes, uint64_t limit);
 int mp_curl_restart_guard_ms(int64_t rtt_us, int64_t before, int64_t after);
 uint64_t mp_curl_restart_bytes(double rate, double wait, double fps,
                                uint64_t decoder, uint64_t room);
-uint64_t mp_curl_restart_piece(uint64_t limit, uint64_t left, uint64_t flight, uint64_t sum);
+uint64_t mp_curl_restart_piece(uint64_t limit, uint64_t left, uint64_t flight, uint64_t sum, int lanes);
+bool mp_curl_drain_tail(const struct mp_curl_flight *flight, int64_t now, int64_t rtt,
+                        uint64_t remaining, int64_t asked_ns);
 // The player needs this prefix for the next picture. Start it in offset
 // order as soon as the seek probe validates the new position.
 uint64_t mp_curl_seek_batch(uint64_t size, uint64_t scheduled, int lanes, uint64_t target);

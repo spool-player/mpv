@@ -70,7 +70,15 @@ bool mp_curl_has_streams(struct mpv_global *global);
 // Seconds of media to keep behind the first picture after a distant TCP gap.
 double mp_curl_restart_guard(struct mpv_global *global);
 
-#define MP_CURL_MAX_LANES 16
+// Only the contiguous prefix of the measured film, excluding racing replies.
+struct mp_curl_ordered {
+    int64_t stream_id;
+    uint64_t bytes;
+    uint64_t reordered;
+    double bitrate;
+    bool nearby;
+};
+struct mp_curl_ordered mp_curl_get_ordered(struct mpv_global *global);
 
 struct mp_curl_lane_metrics {
     int64_t received_bytes;
@@ -129,12 +137,12 @@ struct mp_curl_protocol_metrics {
 struct mp_curl_sample {
     int requests, http_version, source, winner;
     int64_t range_bytes, ordered_bps, updated_ms, samples, demand_bps;
-    double ttfb_ms;
+    double ttfb_ms, path_rtt_ms;
 };
 
 struct mp_curl_metrics {
     int64_t baseline_raw_bytes, allocated_raw_bytes, reserved_socket_bytes;
-    int64_t desired_extra_bytes, committed_extra_bytes;
+    int64_t desired_extra_bytes, committed_extra_bytes, range_grant_bytes;
     bool primary_origin_match;
     int num_samples;
     struct mp_curl_sample samples[MP_CURL_MAX_SAMPLES];
@@ -145,10 +153,11 @@ struct mp_curl_metrics {
     int64_t requests_per_stream;
     int64_t range_bytes;
     int64_t ring_bytes;
+    int64_t outstanding_range_bytes;
     int64_t started_requests;
     int64_t finished_requests;
     int64_t failed_requests;
-    int64_t retry_attempts, competing_requests;
+    int64_t retry_attempts, competing_requests, rescues_won, rescues_lost;
     int64_t received_bytes;
     int64_t ordered_available_bytes, consumer_delivered_bytes;
     int64_t readable_bytes, retained_bytes, reorder_bytes;

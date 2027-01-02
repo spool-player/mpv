@@ -140,6 +140,11 @@ starfish_ctx_pop_video_frame(struct starfish_ctx *ctx,
                              struct starfish_video_frame *frame);
 STARFISH_CTX_API bool starfish_ctx_resume(struct starfish_ctx *ctx);
 STARFISH_CTX_API bool starfish_ctx_pause(struct starfish_ctx *ctx);
+STARFISH_CTX_API void starfish_ctx_set_preroll(struct starfish_ctx *ctx, bool hold);
+STARFISH_CTX_API bool starfish_ctx_get_preroll(struct starfish_ctx *ctx, double *target);
+STARFISH_CTX_API void starfish_ctx_show_preroll(struct starfish_ctx *ctx);
+// Latch and return the last displayed frame when the downstream queue is nearly empty.
+STARFISH_CTX_API bool starfish_ctx_arm_cache_hold(struct starfish_ctx *ctx, bool audio_empty, double *pts);
 STARFISH_CTX_API bool starfish_ctx_set_seek_target(struct starfish_ctx *ctx,
                                                    double pts);
 STARFISH_CTX_API bool starfish_ctx_flush(struct starfish_ctx *ctx, double pts);
@@ -169,11 +174,12 @@ STARFISH_CTX_API bool starfish_ctx_get_osd_pts(struct starfish_ctx *ctx,
 // Real Starfish video-master clock. The session worker samples
 // StarfishMediaAPIs::getCurrentPlaytime() periodically; this returns the most
 // recent valid sample without blocking on the SDK. Provisional samples
-// during preroll can verify the requested rate but must not start audio.
+// cannot be projected. Only a confirmed frame advance can release trimmed sound.
 STARFISH_CTX_API bool starfish_ctx_get_video_clock(struct starfish_ctx *ctx,
                                                    double *pts,
                                                    int64_t *host_time_ns,
-                                                   bool *provisional, bool *buffering);
+                                                   bool *provisional, bool *buffering,
+                                                   bool *advanced);
 STARFISH_CTX_API bool
 starfish_ctx_get_audio_status(struct starfish_ctx *ctx,
                               struct starfish_audio_status *status);

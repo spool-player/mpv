@@ -43,6 +43,7 @@
 #include "command.h"
 #include "core.h"
 #include "starfish_sync.h"
+#include "starfish_cache.h"
 
 enum {
     AD_OK = 0,
@@ -976,8 +977,8 @@ static void sync_audio_to_starfish_clock(struct MPContext *mpctx)
 
     double av_diff = audio_pts - video_pts + opts->audio_delay;
     if (mpctx->starfish_audio_sync_resync_pending) {
-        MP_VERBOSE(
-            mpctx, "Starfish post-seek sync check audio=%f video=%f diff=%f\n", audio_pts, video_pts, av_diff);
+        MP_INFO(mpctx, "Starfish post-seek sync check audio=%f video=%f diff=%f\n",
+                audio_pts, video_pts, av_diff);
         mpctx->starfish_audio_sync_resync_pending = false;
     }
 
@@ -1090,9 +1091,27 @@ static bool get_sync_pts(struct MPContext *mpctx, double *pts, bool require_live
             return true;
         }
 
+        // A buffered start and a cache replay both have a known trim
+        // target. Start sound on a real advance, before rate estimation.
+        if (require_live_starfish_clock && mpctx->starfish_trimmed_start && split_clock) {
+            struct voctrl_external_video_clock clock = {0};
+            bool valid = vo_control(mpctx->video_out, VOCTRL_GET_EXTERNAL_VIDEO_CLOCK,
+                                    &clock) == VO_TRUE;
+            if (starfish_audio_ready(valid && clock.advanced, clock.pts, mpctx->starfish_cache_pts)) {
+                *pts = clock.pts - audio_start_delay;
+                return true;
+            }
+            mp_set_timeout(mpctx, 0.010);
+        }
+
         if (!require_live_starfish_clock || !split_clock) {
             if (mpctx->hrseek_active && mpctx->hrseek_pts != MP_NOPTS_VALUE) {
                 *pts = mpctx->hrseek_pts - audio_start_delay;
+                if (split_clock && (mpctx->starfish_preroll || mpctx->starfish_trimmed_start) &&
+                    !mpctx->starfish_audio_start_realign_done && mpctx->vo_chain) {
+                    *pts = starfish_audio_prime_pts(mpctx->hrseek_pts, audio_start_delay,
+                                                    mpctx->vo_chain->filter->container_fps);
+                }
                 return true;
             }
             if (split_clock && mpctx->playback_pts != MP_NOPTS_VALUE) {
@@ -1246,6 +1265,13 @@ void audio_start_ao(struct MPContext *mpctx)
         }
     }
 
+    if (mpctx->starfish_trimmed_start && split_clock)
+        MP_INFO(mpctx, "Starfish %s audio release picture=%.6f audio=%.6f delay=%.6f diff=%.6f\n",
+                mpctx->starfish_audio_replay ? "cache" : "preroll",
+                desired_pts + mpctx->opts->audio_delay, apts, mpctx->opts->audio_delay,
+                apts - desired_pts);
+    mpctx->starfish_audio_replay = false;
+    mpctx->starfish_trimmed_start = false;
     MP_VERBOSE(mpctx, "starting audio playback after live video clock\n");
     ao_c->delaying_audio_start = false;
     ao_start(ao_c->ao);

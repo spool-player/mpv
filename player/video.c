@@ -165,6 +165,8 @@ static void vo_chain_uninit(struct vo_chain *vo_c)
 void uninit_video_chain(struct MPContext *mpctx)
 {
     if (mpctx->vo_chain) {
+        if (mpctx->demuxer && is_starfish_video_out(mpctx))
+            demux_set_replay_anchor(mpctx->demuxer, false, MP_NOPTS_VALUE);
         reset_video_state(mpctx);
         vo_chain_uninit(mpctx->vo_chain);
         mpctx->vo_chain = NULL;
@@ -303,6 +305,7 @@ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
     bool expect_audio = audio ? !audio->ao || is_starfish_audio_out(mpctx)
                               : !!mpctx->current_track[0][STREAM_AUDIO];
     set_starfish_audio_expected(mpctx, expect_audio);
+    set_starfish_preroll(mpctx, SF_PREROLL_PLAY);
 
     struct vo_chain *vo_c = talloc_zero(NULL, struct vo_chain);
     mpctx->vo_chain = vo_c;

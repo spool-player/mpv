@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -22,8 +23,8 @@ void simulate_sleep(void)
 
 int clock_gettime(clockid_t clock, struct timespec *ts)
 {
-    int (*real_clock)(clockid_t, struct timespec *) = dlsym(RTLD_NEXT, "clock_gettime");
-    int result = real_clock(clock, ts);
+    // ASan reads the clock inside malloc, where dlsym may not allocate.
+    int result = syscall(SYS_clock_gettime, clock, ts);
     if (!result && clock == CLOCK_BOOTTIME)
         ts->tv_sec += atomic_load(&suspended);
     return result;
@@ -98,10 +99,38 @@ void switch_after(int connections)
     atomic_store(&remaining, connections);
 }
 
+static atomic_int lost_after = -1, lost_port, lose, lost;
+
+// The first packets of some connections get lost: after this many others they
+// go to a port that never answers.
+void lose_connects(int others, int port, int count)
+{
+    atomic_store(&lost_port, port);
+    atomic_store(&lose, count);
+    atomic_store(&lost, 0);
+    atomic_store(&lost_after, others);
+}
+
+int connects_lost(void)
+{
+    return atomic_load(&lost);
+}
+
 int connect(int fd, const struct sockaddr *dest, socklen_t len)
 {
     int (*real_connect)(int, const struct sockaddr *, socklen_t) =
         dlsym(RTLD_NEXT, "connect");
+    if (dest && dest->sa_family == AF_INET && on_curl_thread() && atomic_load(&lost_after) >= 0) {
+        int others = atomic_load(&lost_after);
+        if (others)
+            atomic_store(&lost_after, others - 1);
+        if (!others && atomic_load(&lost) < atomic_load(&lose)) {
+            atomic_fetch_add(&lost, 1);
+            struct sockaddr_in addr = *(const struct sockaddr_in *)dest;
+            addr.sin_port = htons(atomic_load(&lost_port));
+            return real_connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+        }
+    }
     if (atomic_load(&connect_seconds) && on_curl_thread())
         sleep(atomic_load(&connect_seconds));
     if (dest && dest->sa_family == AF_INET &&

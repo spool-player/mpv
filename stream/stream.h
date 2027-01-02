@@ -77,6 +77,7 @@ enum stream_ctrl {
     STREAM_CTRL_AVSEEK,
     STREAM_CTRL_HAS_AVSEEK,
     STREAM_CTRL_GET_METADATA,
+    STREAM_CTRL_SET_FILE_BITRATE,     // double*, bits/s from file size and container duration
     STREAM_CTRL_PROMOTE,              // prefetched file becomes the playing file
     STREAM_CTRL_JUMP,                 // the seeks from here on belong to one jump
 
@@ -317,6 +318,8 @@ typedef struct stream {
     int eof; // valid only after read calls that returned a short result
     int read_error; // negative mpv error for a terminal short read
     struct demuxer *reader; // interruptible packet read, on the reader thread
+    size_t cache_room; // packet cache still available to read ahead
+    bool distant; // and a jump needs all of it at once
     int mode; //STREAM_READ or STREAM_WRITE
     int stream_origin; // any STREAM_ORIGIN_*
     void *priv; // used for DVD, TV, RTSP etc

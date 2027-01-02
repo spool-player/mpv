@@ -1691,6 +1691,8 @@ static int mp_property_demuxer_cache_state(void *ctx, struct m_property *prop,
     node_map_add_flag(r, "idle", s.idle);
     node_map_add_int64(r, "total-bytes", s.total_bytes);
     node_map_add_int64(r, "fw-bytes", s.fw_bytes);
+    if (s.keyframe_interval > 0)
+        node_map_add_double(r, "video-keyframe-interval", s.keyframe_interval);
     if (s.file_cache_bytes >= 0)
         node_map_add_int64(r, "file-cache-bytes", s.file_cache_bytes);
     if (s.bytes_per_second > 0)
@@ -1807,6 +1809,7 @@ static int mp_property_curl_transport_metrics(void *ctx,
     node_map_add_int64(result, "baseline-raw-bytes", metrics.baseline_raw_bytes);
     node_map_add_int64(result, "allocated-raw-bytes", metrics.allocated_raw_bytes);
     node_map_add_int64(result, "reserved-manual-socket-bytes", metrics.reserved_socket_bytes);
+    node_map_add_int64(result, "requested-range-grant-bytes", metrics.range_grant_bytes);
     node_map_add_int64(result, "desired-joint-extra-grant-bytes", metrics.desired_extra_bytes);
     node_map_add_int64(result, "committed-joint-extra-grant-bytes", metrics.committed_extra_bytes);
     node_map_add_int64(result, "active-requests", metrics.active_requests);
@@ -1819,11 +1822,14 @@ static int mp_property_curl_transport_metrics(void *ctx,
                        metrics.requests_per_stream);
     node_map_add_int64(result, "range-bytes", metrics.range_bytes);
     node_map_add_int64(result, "ring-bytes", metrics.ring_bytes);
+    node_map_add_int64(result, "outstanding-range-bytes", metrics.outstanding_range_bytes);
     node_map_add_int64(result, "started-requests", metrics.started_requests);
     node_map_add_int64(result, "finished-requests", metrics.finished_requests);
     node_map_add_int64(result, "failed-requests", metrics.failed_requests);
     node_map_add_int64(result, "retry-attempts", metrics.retry_attempts);
     node_map_add_int64(result, "competing-requests", metrics.competing_requests);
+    node_map_add_int64(result, "rescues-won", metrics.rescues_won);
+    node_map_add_int64(result, "rescues-lost", metrics.rescues_lost);
     node_map_add_int64(result, "received-bytes", metrics.received_bytes);
     node_map_add_int64(result, "ordered-available-bytes", metrics.ordered_available_bytes);
     node_map_add_int64(result, "consumer-delivered-bytes", metrics.consumer_delivered_bytes);
@@ -2011,6 +2017,8 @@ static int mp_property_curl_transport_metrics(void *ctx,
         node_map_add_int64(entry, "demand-bps", sample->demand_bps);
         node_map_add_int64(entry, "winner", sample->winner);
         node_map_add_double(entry, "ttfb-ms", sample->ttfb_ms);
+        if (sample->path_rtt_ms > 0)
+            node_map_add_double(entry, "path-rtt-ms", sample->path_rtt_ms);
         node_map_add_int64(entry, "updated-at-ms", sample->updated_ms);
         node_map_add_int64(entry, "source", sample->source);
         node_map_add_int64(entry, "samples", sample->samples);
@@ -2130,18 +2138,21 @@ static int mp_property_curl_link_readings(void *ctx, struct m_property *prop,
 static bool curl_sample_field(struct mpv_node *node, const char *key,
                               struct mp_curl_sample *sample)
 {
-    if (!strcmp(key, "ttfb-ms")) {
+    if (!strcmp(key, "ttfb-ms") || !strcmp(key, "path-rtt-ms")) {
         double value = node->format == MPV_FORMAT_DOUBLE ? node->u.double_
             : node->format == MPV_FORMAT_INT64 ? node->u.int64 : -1;
         if (!isfinite(value) || value < 0 || value > 600000)
             return false;
-        sample->ttfb_ms = value;
+        if (!strcmp(key, "path-rtt-ms"))
+            sample->path_rtt_ms = value;
+        else
+            sample->ttfb_ms = value;
         return true;
     }
     if (node->format != MPV_FORMAT_INT64 || node->u.int64 < 0)
         return false;
     int64_t value = node->u.int64;
-    if (!strcmp(key, "requests") && value >= 1 && value <= 16)
+    if (!strcmp(key, "requests") && value >= 1 && value <= MP_CURL_MAX_LANES)
         sample->requests = value;
     else if (!strcmp(key, "http-version") && (value == 0 || value == 11 || value == 20 || value == 30))
         sample->http_version = value;
@@ -2184,7 +2195,7 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
     }
     if (c->op == 1) {
         if (!strcmp(key, "joint-extra-grant-bytes")) {
-            if (!count || node->u.int64 > (128LL << 20))
+            if (!count || node->u.int64 > (512LL << 20))
                 return false;
             c->joint_extra_grant = node->u.int64;
             return true;
@@ -2206,9 +2217,9 @@ static bool curl_control_field(struct mpv_node *node, const char *key,
         if (!count)
             return false;
         int64_t restriction = node->u.int64;
-        if (!strcmp(key, "max-requests") && restriction >= 1 && restriction <= 16)
+        if (!strcmp(key, "max-requests") && restriction >= 1 && restriction <= MP_CURL_MAX_LANES)
             c->max_requests = restriction;
-        else if (!strcmp(key, "fixed-requests") && restriction <= 16)
+        else if (!strcmp(key, "fixed-requests") && restriction <= MP_CURL_MAX_LANES)
             c->fixed_requests = restriction;
         else if (!strcmp(key, "http-mode") && restriction <= 3)
             c->http_mode = restriction;
@@ -2339,7 +2350,8 @@ static int mp_property_paused_for_cache(void *ctx, struct m_property *prop,
     MPContext *mpctx = ctx;
     if (!mpctx->playback_initialized)
         return M_PROPERTY_UNAVAILABLE;
-    return m_property_bool_ro(action, arg, mpctx->paused_for_cache);
+    return m_property_bool_ro(action, arg, mpctx->paused_for_cache ||
+                              mpctx->starfish_preroll_wait || mpctx->starfish_replay_wait);
 }
 
 static int mp_property_cache_buffering(void *ctx, struct m_property *prop,

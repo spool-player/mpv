@@ -1510,6 +1510,9 @@ static int read_deferred_element(struct demuxer *demuxer,
         MP_WARN(demuxer, "Failed to seek when reading header element.\n");
         return 0;
     }
+    // Start filling the film while the index is on its way.
+    if (demuxer->params && elem->id == MATROSKA_ID_CUES)
+        demux_report_file_bitrate(demuxer);
     if (ebml_read_id(s) != elem->id) {
         MP_ERR(demuxer, "Expected element 0x%"PRIx32" not found\n",
                elem->id);
@@ -2365,6 +2368,18 @@ static void probe_if_image(demuxer_t *demuxer)
         if (!sh || sh->type != STREAM_VIDEO || sh->image)
             continue;
 
+        // An index of more than one picture tells as much without reading any.
+        int64_t indexed = -1;
+        bool moving = false;
+        for (size_t i = 0; i < mkv_d->num_indexes && !moving; i++) {
+            if (mkv_d->indexes[i].tnum != track->tnum)
+                continue;
+            moving = indexed >= 0 && mkv_d->indexes[i].timecode != indexed;
+            indexed = mkv_d->indexes[i].timecode;
+        }
+        if (moving)
+            continue;
+
         int64_t timecode = -1;
         // Arbitrary restriction on packet reading.
         for (size_t block = 0; block < 10000; block++) {
@@ -2397,6 +2412,13 @@ static void probe_x264_garbage(demuxer_t *demuxer)
             continue;
 
         if (sh->codec->codec && strcmp(sh->codec->codec, "h264") != 0)
+            continue;
+
+        // Only old x264 4:4:4 streams need the build number from the first
+        // picture. Keep probing if the AVC configuration record is missing.
+        const uint8_t *avcc = sh->codec->extradata;
+        if (sh->codec->extradata_size >= 7 && avcc[0] == 1 &&
+            avcc[1] != 244 && avcc[1] != 144)
             continue;
 
         struct block_info *block = NULL;
@@ -2576,6 +2598,7 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
     // Note: reading might increase ->num_headers.
     //       Likewise, ->headers might be reallocated.
     int only_cue = -1;
+    struct header_elem *small_cue = NULL;
     for (int n = 0; n < mkv_d->num_headers; n++) {
         struct header_elem *elem = &mkv_d->headers[n];
         if (elem->parsed)
@@ -2596,12 +2619,26 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
             continue;
         }
         only_cue = only_cue < 0 && elem->id == MATROSKA_ID_CUES;
+        if (only_cue && s->distant && end - elem->pos <= 64 * 1024)
+            small_cue = elem;
     }
 
-    // If there's only 1 needed element, and it's the cues, defer reading.
+    // If only the cues remain, we can usually defer reading them.
     if (only_cue == 1) {
-        // Read cues when they are needed, to avoid seeking on opening.
-        MP_VERBOSE(demuxer, "Deferring reading cues.\n");
+        // A small index can prove motion without reading two whole pictures.
+        // Avoid the extra seek if two average frames fit the opening 256 KiB.
+        // Either way probe_if_image() still checks for actual motion.
+        bool large_frames = false;
+        for (int n = 0; n < mkv_d->num_tracks; n++) {
+            mkv_track_t *track = mkv_d->tracks[n];
+            if (track->type == MATROSKA_TRACK_VIDEO && mkv_d->duration > 0 &&
+                end * track->default_duration / mkv_d->duration > 128 * 1024)
+                large_frames = true;
+        }
+        if (large_frames && small_cue && demuxer->opts->index_mode == 1)
+            read_deferred_element(demuxer, small_cue);
+        else
+            MP_VERBOSE(demuxer, "Deferring reading cues.\n");
     } else {
         // Read them by ascending position to reduce unneeded seeks.
         // O(n^2) because the number of elements is very low.
@@ -2635,6 +2672,8 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
     add_coverart(demuxer);
     process_tags(demuxer);
 
+    // The probes below can read whole pictures over a distant connection.
+    demux_report_file_bitrate(demuxer);
     probe_first_timestamp(demuxer);
     if (mkv_d->opts->probe_duration)
         probe_last_timestamp(demuxer, start_pos);
@@ -3779,6 +3818,18 @@ static void probe_last_timestamp(struct demuxer *demuxer, int64_t start_pos)
     mkv_d->cluster_start = mkv_d->cluster_end = 0;
 }
 
+static bool read_cluster_timecode(stream_t *s, uint64_t *num)
+{
+    if (ebml_read_id(s) != MATROSKA_ID_CLUSTER || ebml_read_length(s) == 0)
+        return false;
+    // The optional CRC-32 precedes the timecode in files written by FFmpeg.
+    uint32_t id = ebml_read_id(s);
+    if (id == 0xbf && ebml_read_length(s) == 4 &&
+        stream_read(s, (char[4]){0}, 4) == 4)
+        id = ebml_read_id(s);
+    return id == MATROSKA_ID_TIMECODE && ebml_read_uint(s, num);
+}
+
 static void probe_first_timestamp(struct demuxer *demuxer)
 {
     mkv_demuxer_t *mkv_d = demuxer->priv;
@@ -3786,9 +3837,21 @@ static void probe_first_timestamp(struct demuxer *demuxer)
     if (!mkv_d->opts->probe_start_time)
         return;
 
-    read_next_block_into_queue(demuxer);
-
-    demuxer->start_time = mkv_d->cluster_tc / 1e9;
+    // The time is at the head of the cluster. The block behind it can be a
+    // picture of several megabytes, round trips away from a distant server.
+    stream_t *s = demuxer->stream;
+    int64_t pos = stream_tell(s);
+    uint64_t num;
+    if (read_cluster_timecode(s, &num) &&
+        num <= INT64_MAX / mkv_d->tc_scale - INT16_MAX)
+    {
+        demuxer->start_time = num * mkv_d->tc_scale / 1e9;
+        stream_seek(s, pos);
+    } else {
+        stream_seek(s, pos);
+        read_next_block_into_queue(demuxer);
+        demuxer->start_time = mkv_d->cluster_tc / 1e9;
+    }
 
     if (demuxer->start_time)
         MP_VERBOSE(demuxer, "Start PTS: %f\n", demuxer->start_time);

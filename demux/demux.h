@@ -48,6 +48,7 @@ struct demux_reader_state {
     bool bof_cached, eof_cached;
     struct demux_ctrl_ts_info ts_info;
     struct demux_ctrl_ts_info ts_per_stream[STREAM_TYPE_COUNT];
+    double keyframe_interval; // recent video keyframe spacing, seconds
     double prepare_rate; // packet bytes/s from first to last packet
     int64_t prepare_bytes;
     int64_t total_bytes;
@@ -367,9 +368,16 @@ bool demux_cancel_test(struct demuxer *demuxer);
 bool demux_read_interrupted(struct demuxer *demuxer);
 
 void demux_flush(struct demuxer *demuxer);
+// Retain the packets needed to rewind to the displayed frame. Until the
+// first clock sample, the decoder may still be showing the first packet.
+void demux_set_replay_anchor(struct demuxer *d, bool enabled, double pts);
+// Rewind selected readers in the current range, including its unfinished GOP.
+// On success readers remain blocked until demux_block_reading(d, false).
+bool demux_replay_cached(struct demuxer *d, double pts);
 int demux_seek(struct demuxer *demuxer, double rel_seek_secs, int flags);
 void demux_set_ts_offset(struct demuxer *demuxer, double offset);
 
+void demux_report_file_bitrate(struct demuxer *demuxer);
 void demux_get_bitrate_stats(struct demuxer *demuxer, double *rates);
 // Wake once when the forward cache reaches seconds. Zero cancels.
 void demux_set_cache_wakeup(struct demuxer *demuxer, double seconds);

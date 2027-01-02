@@ -7950,12 +7950,17 @@ static void fill_dynamic(struct priv *p)
             break;
         if (p->restart_end && wait_for_reuse(p, scheduled, now))
             break;
-        // With no connection to add, the slot of that first reply still
-        // comes without one. Leave the front to the next that gets free.
-        if (!p->range_grant && full && scheduled && opening && p->main_playback && !p->retry.pending &&
-            !p->control_phase && film_version(p) == 11)
+        // At the connection limit the first HTTP/2 reply can leave slot
+        // zero without a socket in the new pool. The short first pieces
+        // may still be in flight, too early for connection_due to see.
+        bool left_h2 = n == 0 && p->primary_done && p->primary_ref.http_version == 20 &&
+                       (p->auto_prefer_h1 || p->split_h2) && p->served_ranges == 1;
+        if (full && scheduled && opening && p->main_playback && !p->retry.pending &&
+            !p->control_phase && (left_h2 || (!p->range_grant && film_version(p) == 11)))
         {
-            if (connection_due(p, now)) {
+            // Let the next connection that gets free take the front.
+            request->ref.fresh_connection = false;
+            if (left_h2 || connection_due(p, now)) {
                 // A trickle stays due for ever. Hold no piece for longer
                 // than one and a half round trips.
                 if (p->held_offset != p->next_schedule) {
@@ -7965,8 +7970,6 @@ static void fill_dynamic(struct priv *p)
                 if (now - p->held_ns < MP_TIME_MS_TO_NS(1.5 * shortest_rtt_ms(p)))
                     break;
             }
-            // Left from the change to separate connections, when none was free.
-            request->ref.fresh_connection = false;
         }
         uint64_t bytes = p->segment_size;
         // Without a validator a piece plays only once it is complete. Near by

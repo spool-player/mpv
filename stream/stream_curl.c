@@ -655,6 +655,8 @@ struct priv {
     bool played, cache_full;
     double refill_rate;
     int64_t refill_ns;
+    int64_t spread_start_ns, spread_next_ns;
+    int spread_sent;
     int answers; // in the newer ones
     int64_t path, connection; // of the newest connection
     int64_t serving_connection; // newest curl connection that delivered a body
@@ -2316,6 +2318,8 @@ static void seek_stream(void *arg)
     p->played = p->cache_full = false;
     p->refill_rate = 0;
     p->refill_ns = 0;
+    p->spread_next_ns = p->spread_start_ns = 0;
+    p->spread_sent = 0;
     p->restart_end = 0;
     p->restart_rescued = false;
     p->scrub_end = 0;
@@ -3398,6 +3402,10 @@ static MP_THREAD_VOID curl_thread(void *arg)
                     }
                     fill_dynamic(p);
                 }
+            }
+            if (p->spread_next_ns > service_now) {
+                p->next_service_ns = MPMIN(p->next_service_ns, p->spread_next_ns);
+                next_retry = MPMIN(next_retry, p->spread_next_ns);
             }
             if (p->refill_rate && p->refill_ns > service_now) {
                 p->next_service_ns = MPMIN(p->next_service_ns, p->refill_ns);
@@ -7563,6 +7571,14 @@ static void fill_dynamic(struct priv *p)
         // more connection. Ask for what this one can bring in time.
         bool fresh = false;
         uint64_t whole = bytes;
+        // Bursts from a large pool can make the sender leave slow start
+        // early. Start the front immediately and spread the first group
+        // over one round trip. A jump gets a fresh schedule.
+        bool spread = p->main_playback && !scrubbing && !p->retry.pending &&
+                      !p->played && film_version(p) == 11 &&
+                      lanes >= 14 && p->spread_sent < lanes && shortest_rtt_ms(p) > 0;
+        if (spread && now < p->spread_next_ns)
+            break;
         if (p->refill_rate && p->refill_ns > now)
             break;
         if (p->range_grant && !p->retry.pending && !p->refill_rate) {
@@ -7647,6 +7663,15 @@ static void fill_dynamic(struct priv *p)
         if (!start_range_transfer(request, range))
             break;
         scheduled++;
+        if (spread) {
+            if (!p->spread_sent)
+                p->spread_start_ns = now;
+            p->spread_sent++;
+            p->spread_next_ns = p->spread_start_ns +
+                MP_TIME_MS_TO_NS(shortest_rtt_ms(p)) * p->spread_sent / lanes;
+            if (p->spread_sent < lanes)
+                break;
+        }
         if (p->refill_rate) {
             p->refill_ns = now + MP_TIME_S_TO_NS((range->end - range->start) / p->refill_rate);
             break;
